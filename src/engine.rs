@@ -6,7 +6,7 @@ use crate::catalog::{Catalog, Row, Schema};
 use crate::error::{DbError, Result};
 use crate::storage::schema_from_defs;
 use crate::value::{DataType, Value};
-use crate::wal::{TxnId, Wal};
+use crate::wal::{failpoints, CommitSnapshot, TxnId, Wal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultKind {
@@ -49,11 +49,33 @@ pub struct Engine {
 
 impl Engine {
     pub fn open(data_dir: &Path) -> Result<Engine> {
-        unimplemented!("TODO(ENGINE): create dir, wal::recover, Wal::open; see spec/interfaces.md section 4.4")
+        std::fs::create_dir_all(data_dir)?;
+        let wal_path = data_dir.join("geekdb.wal");
+        let outcome = crate::wal::recover(&wal_path)?;
+        let wal = Wal::open(&wal_path)?;
+        Ok(Engine {
+            committed: outcome.catalog.clone(),
+            working: outcome.catalog,
+            active_txn: None,
+            wal,
+            next_txn_id: outcome.next_txn_id,
+            faulted: false,
+        })
     }
 
     pub fn execute(&mut self, stmt: &Statement) -> Result<QueryResult> {
-        unimplemented!("TODO(ENGINE): dispatch per spec/interfaces.md section 7")
+        if self.faulted && rejects_when_faulted(stmt) {
+            return Err(DbError::DatabaseFaulted);
+        }
+        match stmt {
+            Statement::Begin => self.begin(),
+            Statement::Commit => self.commit(),
+            Statement::Rollback => self.rollback(),
+            Statement::Select { table, projection, filter } => {
+                select(table, projection, filter.as_ref(), &self.working)
+            }
+            _ => self.execute_mutation(stmt),
+        }
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -65,23 +87,113 @@ impl Engine {
     }
 
     fn begin(&mut self) -> Result<QueryResult> {
-        unimplemented!("TODO(ENGINE): see spec/semantics.md section 7")
+        if self.active_txn.is_some() {
+            return Err(DbError::TransactionAlreadyActive);
+        }
+        let txn_id = self.next_txn_id;
+        self.next_txn_id += 1;
+        self.active_txn = Some(txn_id);
+        self.working = self.committed.clone();
+        Ok(QueryResult::empty(ResultKind::Begin))
     }
 
     fn commit(&mut self) -> Result<QueryResult> {
-        unimplemented!("TODO(ENGINE): WAL before visibility, see spec/semantics.md section 8")
+        let txn_id = self.active_txn.ok_or(DbError::NoActiveTransaction)?;
+        match self.persist(txn_id) {
+            Ok(()) => {
+                self.active_txn = None;
+                commit_response_failpoint();
+                Ok(QueryResult::empty(ResultKind::Commit))
+            }
+            Err(e) => {
+                // persist() already set `faulted` on I/O errors. Roll the
+                // working state back to the last committed snapshot and drop
+                // the transaction: a faulted database must never let SELECT see
+                // unpersisted changes.
+                self.working = self.committed.clone();
+                self.active_txn = None;
+                Err(e)
+            }
+        }
     }
 
     fn rollback(&mut self) -> Result<QueryResult> {
-        unimplemented!("TODO(ENGINE): working = committed, no WAL record")
+        self.active_txn.ok_or(DbError::NoActiveTransaction)?;
+        self.working = self.committed.clone();
+        self.active_txn = None;
+        Ok(QueryResult::empty(ResultKind::Rollback))
     }
 
     fn execute_mutation(&mut self, stmt: &Statement) -> Result<QueryResult> {
-        unimplemented!("TODO(ENGINE): snapshot/restore statement atomicity + autocommit persist")
+        let before = self.working.clone();
+        let affected = match apply_mutation(stmt, &mut self.working) {
+            Ok(affected) => affected,
+            Err(e) => {
+                self.working = before;
+                return Err(e);
+            }
+        };
+
+        if self.active_txn.is_none() {
+            let txn_id = self.next_txn_id;
+            self.next_txn_id += 1;
+            if let Err(e) = self.persist(txn_id) {
+                self.working = before;
+                return Err(e);
+            }
+            commit_response_failpoint();
+        }
+
+        Ok(QueryResult {
+            kind: mutation_kind(stmt),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected,
+        })
     }
 
     fn persist(&mut self, txn_id: TxnId) -> Result<()> {
-        unimplemented!("TODO(ENGINE): append_commit then committed = working; fault on Io error")
+        let snapshot = CommitSnapshot { txn_id, catalog: self.working.clone() };
+        match self.wal.append_commit(&snapshot) {
+            Ok(()) => {
+                self.committed = self.working.clone();
+                Ok(())
+            }
+            Err(e) => {
+                if matches!(&e, DbError::Io(_)) {
+                    self.faulted = true;
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+fn rejects_when_faulted(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::CreateTable { .. }
+            | Statement::Insert { .. }
+            | Statement::Update { .. }
+            | Statement::Delete { .. }
+            | Statement::Begin
+            | Statement::Commit
+    )
+}
+
+fn mutation_kind(stmt: &Statement) -> ResultKind {
+    match stmt {
+        Statement::CreateTable { .. } => ResultKind::CreateTable,
+        Statement::Insert { .. } => ResultKind::Insert,
+        Statement::Update { .. } => ResultKind::Update,
+        Statement::Delete { .. } => ResultKind::Delete,
+        _ => unreachable!("mutation_kind called on a non-mutation statement"),
+    }
+}
+
+fn commit_response_failpoint() {
+    if failpoints::is_active("before_commit_response") {
+        failpoints::crash("before_commit_response");
     }
 }
 
@@ -920,5 +1032,335 @@ mod engine_sql {
             Err(DbError::Internal(_))
         ));
         assert_eq!(catalog, before);
+    }
+}
+
+#[cfg(test)]
+mod engine_txn {
+    use super::*;
+    use crate::Database;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "geekdb_engine_txn_{}_{}_{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open_db(dir: &Path) -> Database {
+        Database::open(dir).unwrap()
+    }
+
+    fn create_users(db: &mut Database) {
+        db.execute("CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT)")
+            .unwrap();
+    }
+
+    fn insert_user(db: &mut Database, id: i64, name: &str) {
+        let sql = format!("INSERT INTO users VALUES ({id}, '{name}')");
+        db.execute(&sql).unwrap();
+    }
+
+    fn select_all(db: &mut Database) -> QueryResult {
+        db.execute("SELECT * FROM users").unwrap()
+    }
+
+    fn row(id: i64, name: &str) -> Row {
+        vec![Value::BigInt(id), Value::Text(name.into())]
+    }
+
+    #[test]
+    fn engine_txn_begin_commit_rollback_and_read_your_writes() {
+        let dir = temp_dir("cycle");
+        let mut db = open_db(&dir);
+        create_users(&mut db);
+
+        let res = db.execute("INSERT INTO users VALUES (1, 'alice')").unwrap();
+        assert_eq!(res.kind, ResultKind::Insert);
+        assert_eq!(res.affected, 1);
+        assert!(!db.in_transaction());
+
+        db.execute("BEGIN").unwrap();
+        assert!(db.in_transaction());
+        insert_user(&mut db, 2, "bob");
+
+        // Uncommitted changes are visible to the owning transaction.
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice"), row(2, "bob")]);
+
+        db.execute("ROLLBACK").unwrap();
+        assert!(!db.in_transaction());
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice")]);
+
+        db.execute("BEGIN").unwrap();
+        insert_user(&mut db, 3, "carol");
+        db.execute("COMMIT").unwrap();
+        assert!(!db.in_transaction());
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice"), row(3, "carol")]);
+    }
+
+    #[test]
+    fn engine_txn_statement_error_rolls_back_only_that_statement_and_keeps_transaction() {
+        let dir = temp_dir("statement_atomicity");
+        let mut db = open_db(&dir);
+        create_users(&mut db);
+
+        db.execute("BEGIN").unwrap();
+        insert_user(&mut db, 1, "alice");
+        assert_eq!(
+            db.execute("INSERT INTO users VALUES (1, 'duplicate')").unwrap_err(),
+            DbError::PrimaryKeyViolation { table: "users".into(), key: Value::BigInt(1) }
+        );
+
+        // Transaction is still active and the earlier statement is intact.
+        assert!(db.in_transaction());
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice")]);
+
+        insert_user(&mut db, 2, "bob");
+        db.execute("COMMIT").unwrap();
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice"), row(2, "bob")]);
+    }
+
+    #[test]
+    fn engine_txn_transaction_control_errors_leave_state_unchanged() {
+        let dir = temp_dir("control_errors");
+        let mut db = open_db(&dir);
+
+        assert_eq!(db.execute("COMMIT").unwrap_err(), DbError::NoActiveTransaction);
+        assert_eq!(db.execute("ROLLBACK").unwrap_err(), DbError::NoActiveTransaction);
+
+        db.execute("BEGIN").unwrap();
+        assert!(db.in_transaction());
+        assert_eq!(
+            db.execute("BEGIN").unwrap_err(),
+            DbError::TransactionAlreadyActive
+        );
+        assert!(db.in_transaction());
+
+        db.execute("ROLLBACK").unwrap();
+        assert!(!db.in_transaction());
+    }
+
+    #[test]
+    fn engine_txn_autocommit_statement_failure_is_atomic() {
+        let dir = temp_dir("autocommit_atomicity");
+        let mut db = open_db(&dir);
+        create_users(&mut db);
+        insert_user(&mut db, 1, "alice");
+
+        assert_eq!(
+            db.execute("INSERT INTO users VALUES (1, 'duplicate')").unwrap_err(),
+            DbError::PrimaryKeyViolation { table: "users".into(), key: Value::BigInt(1) }
+        );
+        assert!(!db.in_transaction());
+        assert!(!db.is_faulted());
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice")]);
+    }
+
+    #[test]
+    fn engine_txn_commit_persists_and_recovery_applies_committed_state() {
+        let dir = temp_dir("recovery");
+        {
+            let mut db = open_db(&dir);
+            create_users(&mut db);
+            insert_user(&mut db, 1, "alice");
+
+            db.execute("BEGIN").unwrap();
+            insert_user(&mut db, 2, "bob");
+            db.execute("COMMIT").unwrap();
+        }
+
+        // Reopening recovers the last committed, fully synced snapshot.
+        let mut db = open_db(&dir);
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice"), row(2, "bob")]);
+        assert!(!db.in_transaction());
+        assert!(!db.is_faulted());
+
+        // Recovery also resumes txn allocation: writes continue without gaps.
+        insert_user(&mut db, 3, "carol");
+        drop(db);
+
+        let mut db = open_db(&dir);
+        assert_eq!(
+            select_all(&mut db).rows,
+            vec![row(1, "alice"), row(2, "bob"), row(3, "carol")]
+        );
+    }
+
+    #[test]
+    fn engine_txn_script_is_batch_parsed_and_stops_at_first_error() {
+        let dir = temp_dir("script");
+        let mut db = open_db(&dir);
+
+        let err = db
+            .execute_script(
+                "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT); SELECT broken",
+            )
+            .unwrap_err();
+        assert!(matches!(err, DbError::Syntax(_)));
+        // Batch parsing means nothing at all executed.
+        assert_eq!(
+            db.execute("SELECT * FROM users").unwrap_err(),
+            DbError::UnknownTable("users".into())
+        );
+
+        // A later runtime error stops the script; earlier statements stay applied.
+        let err = db
+            .execute_script(
+                "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT); \
+                 INSERT INTO users VALUES (1, 'alice'); \
+                 INSERT INTO users VALUES (1, 'duplicate')",
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DbError::PrimaryKeyViolation { table: "users".into(), key: Value::BigInt(1) }
+        );
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice")]);
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn failpoint_child_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("GEEKDB_TEST_DATA_DIR").map(std::path::PathBuf::from)
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn spawn_failpoint(failpoint: &str, helper: &str, dir: &Path) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(helper)
+            .arg("--nocapture")
+            .env("GEEKDB_FAILPOINT", failpoint)
+            .env("GEEKDB_TEST_DATA_DIR", dir)
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn committed_users(dir: &Path) {
+        let mut db = Database::open(dir).unwrap();
+        create_users(&mut db);
+        insert_user(&mut db, 1, "alice");
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn engine_txn_failpoint_child_commit() {
+        let Some(dir) = failpoint_child_dir() else {
+            return;
+        };
+        let mut db = Database::open(&dir).unwrap();
+        db.execute("BEGIN").unwrap();
+        insert_user(&mut db, 2, "bob");
+        db.execute("COMMIT").unwrap();
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn engine_txn_failpoint_child_sync_error() {
+        let Some(dir) = failpoint_child_dir() else {
+            return;
+        };
+        let mut db = Database::open(&dir).unwrap();
+        db.execute("BEGIN").unwrap();
+        insert_user(&mut db, 2, "bob");
+
+        assert!(matches!(db.execute("COMMIT"), Err(DbError::Io(_))));
+        assert!(db.is_faulted());
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice")]);
+        assert_eq!(
+            db.execute("INSERT INTO users VALUES (3, 'carol')").unwrap_err(),
+            DbError::DatabaseFaulted
+        );
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn engine_txn_failpoint_wal_mid_write_recovers_previous_commit() {
+        let dir = temp_dir("wal_mid_write");
+        committed_users(&dir);
+
+        let output = spawn_failpoint(
+            "wal_mid_write",
+            "engine::engine_txn::engine_txn_failpoint_child_commit",
+            &dir,
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("GEEKDB_FAILPOINT:wal_mid_write"), "{stderr}");
+
+        let mut db = open_db(&dir);
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice")]);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn engine_txn_failpoint_after_wal_sync_recovers_committed_transaction() {
+        let dir = temp_dir("after_wal_sync");
+        committed_users(&dir);
+
+        let output = spawn_failpoint(
+            "after_wal_sync",
+            "engine::engine_txn::engine_txn_failpoint_child_commit",
+            &dir,
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("GEEKDB_FAILPOINT:after_wal_sync"), "{stderr}");
+
+        let mut db = open_db(&dir);
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice"), row(2, "bob")]);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn engine_txn_failpoint_before_commit_response_recovers_committed_transaction() {
+        let dir = temp_dir("before_commit_response");
+        committed_users(&dir);
+
+        let output = spawn_failpoint(
+            "before_commit_response",
+            "engine::engine_txn::engine_txn_failpoint_child_commit",
+            &dir,
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("GEEKDB_FAILPOINT:before_commit_response"),
+            "{stderr}"
+        );
+
+        let mut db = open_db(&dir);
+        assert_eq!(select_all(&mut db).rows, vec![row(1, "alice"), row(2, "bob")]);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn engine_txn_failpoint_wal_sync_error_enters_fault_state() {
+        let dir = temp_dir("wal_sync_error");
+        committed_users(&dir);
+
+        let output = spawn_failpoint(
+            "wal_sync_error",
+            "engine::engine_txn::engine_txn_failpoint_child_sync_error",
+            &dir,
+        );
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("GEEKDB_FAILPOINT:wal_sync_error"),
+            "{stderr}"
+        );
     }
 }
