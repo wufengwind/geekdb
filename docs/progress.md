@@ -48,7 +48,7 @@
 | parser | `src/parser.rs` | `Token`、`tokenize`、`parse`、`parse_script` | 已实现 |
 | storage | `src/storage.rs` | `schema_from_defs`、`Schema::validate`、`Table::{new, validate_row, insert, update_row, delete_rows, find_by_pk}`、`Catalog::create_table` | 已实现 |
 | wal | `src/wal.rs` | 常量 `WAL_VERSION/FRAME_MAGIC/FRAME_HEADER_LEN/FRAME_CHECKSUM_LEN/MIN_FRAME_LEN`、`Wal::{open, append_commit, path}`、`CommitSnapshot`、`RecoveryOutcome`、`encode_frame`、`frame_checksum`、`encode_payload`、`decode_payload`、`recover`；`pub(crate) mod failpoints`（`is_active`、`crash`）：**模块本身始终编译**，`cfg(feature = "failpoints")` 只包住私有函数 `active()`（`src/wal.rs` 第 25–49 行）；feature 未启用时 `active()` 恒返回 `None`，因此不读 `GEEKDB_FAILPOINT`、不会触发任何故障注入，只有 feature 启用时才会按环境变量命中注入点 | 已实现并被 engine 调用 |
-| engine | `src/engine.rs` | `ResultKind`、`QueryResult::{empty, select}`、`Engine::{open, execute, in_transaction, is_faulted, begin, commit, rollback, execute_mutation, persist}`、`apply_mutation`、`select`、`eval`、`is_true` | 已实现（`unimplemented!()` 占位已全部移除，`src/` 中已无该宏） |
+| engine | `src/engine.rs` | `ResultKind`、`QueryResult::{empty, select}`、`Engine::{open, execute, in_transaction, is_faulted}`（`begin`/`commit`/`rollback`/`execute_mutation`/`persist` 为契约 §4.4 的私有方法）、`apply_mutation`、`select`、`eval`、`is_true` | 已实现（`unimplemented!()` 占位已全部移除，`src/` 中已无该宏） |
 | facade | `src/lib.rs` | `Database::{open, execute, execute_script, in_transaction, is_faulted}` + 各模块 re-export | 已接线，运行时可用；过期的 `TODO(ARCH)` 注释与 crate 级 allow 已于 `c7b1b1a` 删除 |
 | cli | `src/main.rs` | `main`、`USAGE`；选项 `--data-dir` / `--execute` / `--file` / `-h` 与 `--help`（支持 `--flag=VALUE`），默认数据目录 `./geekdb-data`，日志 `<data-dir>/geekdb.wal` | 已实现 |
 
@@ -71,7 +71,7 @@ parser 不依赖 storage/wal/engine，storage 不依赖 parser/wal/engine，wal 
 | `tests/acceptance_sql.rs`（QA-SQL） | 11 | 类型/NULL/NOT NULL/主键约束、三值逻辑真值表与 WHERE 只保留 TRUE、表达式优先级、主键非空且唯一（INSERT/UPDATE）、UPDATE 只改指定列与 affected 计数、多行变更的语句原子性、显式事务在语句/控制错误后仍可用、自动提交/提交/回滚/读己之写、仅已提交状态可重启恢复、标识符大小写不敏感与重复投影、全量删除后表仍持久存在 | `cargo test --test acceptance_sql` |
 | `tests/acceptance_recovery.rs`（QA-RECOVERY） | 11（不带 feature 6） | 真实 CLI 子进程 + `--data-dir` 指向系统 temp：干净提交后重启恢复可见状态、事务未提交退出后不恢复（WAL 字节不变）、`wal_mid_write` 残尾恰好截到上一完整帧边界且可续写、尾部 < 22 字节按物理截断处理、`after_wal_sync` 崩溃后已同步事务必须存在、`before_commit_response` 崩溃后事务存在且无成功回执、`wal_sync_error` 使 CLI 退出码 1 且绝不回报 committed、故障态拒绝后续写入（子进程走库 API）、完整帧校验和损坏与中间帧损坏均报 `WAL corrupted` 且不改动文件、`frame_len` 损坏不得误判为截尾 | `cargo test --test acceptance_recovery --features failpoints` |
 | lib 单元测试 `engine::engine_sql` | 10 | 比较的类型/NULL/顺序规则、三值真值表全覆盖、列绑定与 `IS [NOT] NULL`、CREATE/INSERT 的 schema 顺序与约束、SELECT 投影/重复列/只保留 TRUE、UPDATE 计数与行序保持、DELETE 顺序、多行更新主键冲突原子性、0 行仍校验列名、未知列与非变更语句拒绝 | `cargo test --lib` |
-| `tests/public_api.rs`（RELEASE 验证新增） | 11 | `spec/interfaces.md` 第 4 节冻结公开接口的逐条回归：`Error` 12 个变体与 `Display` / `From<io::Error>`、AST 枚举逐变体（`Value` 4、`Literal` 3、`CompareOp` 6、`Expr` 9、`Statement` 8）、parser 三入口与 `Tokens` 五方法、catalog / wal 常量取值与字节布局、`Wal` 三方法与编解码五函数、`Engine` 八方法与 facade 五方法、`Wal::recover` 四种结局、损坏日志报错且不改文件、第 7 节语义对齐条目（`validate_row` 跳过主键、`update_row` 排除自身、列下标越界） | `cargo test --test public_api` |
+| `tests/public_api.rs`（RELEASE 验证新增） | 11 | `spec/interfaces.md` 冻结公开接口的逐条回归（§3 公共类型、§4.1 parser、§4.2 storage、§4.3 wal、§4.4 engine/facade、§6 错误类型）：`DataType` 3 变体与 `Value` 4 变体辅助、`Row/Column/Schema/Table/Catalog` 与 `column_index`/`pk_index`/`new`/`get`/`get_mut`/`create_table`、`Token` 15 变体与 `tokenize`/`parse`/`parse_script`、`schema_from_defs`/`Schema::validate`/`Table::{new,validate_row,insert,update_row,delete_rows,find_by_pk}`、`DbError` 15 变体与 `Display`/`std::error::Error`/`From<io::Error>`、5 个 WAL 常量与 `Wal::{open,append_commit,path}` + `encode_frame`/`frame_checksum`/`encode_payload`/`decode_payload`/`recover`（截尾/损坏/不改文件）、`Engine::{open,execute,in_transaction,is_faulted}` + `apply_mutation`/`select`/`eval`/`is_true` + `Database::{open,execute,execute_script,in_transaction,is_faulted}` | `cargo test --test public_api` |
 | lib 单元测试 `engine::engine_txn`（默认） | 6 | BEGIN/COMMIT/ROLLBACK 与读己之写、事务内语句错误只回滚该语句且事务保持活动、事务控制错误不改状态、自动提交语句失败原子性、COMMIT 落盘且恢复应用已提交状态、脚本批式解析与首错即停 | `cargo test --lib` |
 | lib 单元测试 `engine::engine_txn`（failpoints） | +6 | 4 个中断点驱动 + 2 个子进程辅助：写帧中途崩溃（截尾、保留上一次提交）、`sync` 后应用前崩溃（事务被恢复）、响应前崩溃（事务被恢复）、`sync` 注入 I/O 错误进入故障态（`DatabaseFaulted` 拒绝写入、SELECT 只见已提交状态） | `cargo test --features failpoints --lib` |
 
@@ -208,7 +208,7 @@ cargo test --features failpoints / cargo test        # exit 0，191 / 180 passed
 cargo check --all-targets                            # exit 0，clean（修复前为 3 条告警）
 cargo check --all-targets --features failpoints      # exit 0，clean
 cargo build                                          # exit 0，无告警
-cargo test --test engine                             # exit 1：no test target named `engine`（第 3 节）
+cargo test --test engine                             # exit 101：no test target named `engine`（第 3 节）
 grep -rnE 'todo!|unimplemented!|TODO|FIXME|XXX' src/  # 无匹配（exit 1）
 grep -rn 'panic!("not implemented' src/               # 无匹配（exit 1）
 ```

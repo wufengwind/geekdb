@@ -1,8 +1,9 @@
 # GeekDB v0.1 — RELEASE 最终规定验证记录
 
-> 执行岗位：RELEASE（任务分支 `task/bad0a53bfc12`）。本文只记录**实际执行过的命令、退出码与
-> 观测结果**；未运行的检查一律不写成“已通过”。文档基线：`59c089f`（main = `652ba63`），
-> 验证对象树：本任务修复提交 `c7b1b1a`（本文所在提交只改文档，`src/` 与 `tests/` 与 `c7b1b1a` 一致）。
+> 执行岗位：RELEASE 返修（任务分支 `task/e33513bc4aa8`）。本文只记录**实际执行过的命令、退出码与
+> 观测结果**；未运行的检查一律不写成“已通过”。基线：`59c089f`（main = `652ba63`），
+> 验证对象树：合并上轮有效交付后的 `1704137`（已含修复提交 `c7b1b1a`，`src/` 与 `tests/`
+> 即其内容；本轮仅修正本文与 `docs/progress.md` 的失实验证记载，不改任何源码）。
 > 环境：rustc / cargo 1.100.1，Linux x86_64，`TMPDIR=/tmp`。所有 CLI 示例都在
 > `mktemp -d` 出来的临时目录里执行，仓库工作树执行前后均无 `geekdb-data/` 与 `*.wal` 残留。
 
@@ -28,10 +29,10 @@ quickstart 的 14 组示例输出逐字节一致。**验证中发现的三处代
 
 | 项 | 值 |
 |---|---|
-| 分支 | `task/bad0a53bfc12`（未合并、未推送） |
+| 分支 | `task/e33513bc4aa8`（未合并、未推送） |
 | 起点 | `59c089f`（合并 `652ba63` Docs: finalize v0.1 documentation and add release notes） |
-| 修复提交 | `c7b1b1a` chore(release): 清理过期骨架标记与 dead-code 告警，补公开接口回归测试 |
-| 改动 | `src/lib.rs`、`src/wal.rs`（注释与 lint 属性）、`tests/acceptance_recovery.rs`（测试辅助门控）、新增 `tests/public_api.rs`；随后为文档提交 |
+| 基线交付 | `1704137` docs(release): 记录 v0.1 最终规定验证并同步文档口径（含 `c7b1b1a` 的代码修复） |
+| 本轮改动 | 仅修正 `docs/final-validation.md` 与 `docs/progress.md` 的失实验证记载；`src/` 与 `tests/` 不变，仍与 `c7b1b1a` 一致 |
 | 源码规模 | `src/` 10 个文件共 3,201 行；`tests/` 8 个文件 |
 | Cargo.toml | `version = "0.1.0"`，可选 feature `failpoints`（默认关闭），无 vendored 依赖改动 |
 
@@ -77,7 +78,7 @@ quickstart 的 14 组示例输出逐字节一致。**验证中发现的三处代
 | `cargo test --test acceptance_sql` | 0 | 11 passed |
 | `cargo test --test acceptance_recovery --features failpoints` | 0 | 11 passed |
 | `cargo test --test acceptance_recovery` | 0 | 6 passed（中断类不编译） |
-| `cargo test --test engine` | 1 | `error: no test target named \`engine\``——`spec/interfaces.md` 第 8 节的字面命令仍不可执行，缺口按第 6 节口径处置，未自行改 spec |
+| `cargo test --test engine` | 101 | `error: no test target named \`engine\``——`spec/interfaces.md` 第 8 节的字面命令仍不可执行，缺口按第 6 节口径处置，未自行改 spec |
 
 ## 4. `docs/quickstart.md` 示例逐条实跑
 
@@ -104,12 +105,20 @@ quickstart 的 14 组示例输出逐字节一致。**验证中发现的三处代
 
 debug 构建 14/14 通过、release 构建 13/13 通过，脚本整体退出码 0。除上述块外还实跑了：
 
-- `COMMIT` / `ROLLBACK` 在无活动事务时 → `+ OK` + 一行告警，exit **0**（幂等回执）；
-- `BEGIN` 之后第二个 `BEGIN` → exit 1 `transaction error: a transaction is already active`，
-  第一个事务不受影响；
+- `COMMIT` / `ROLLBACK` 在无活动事务时 → `error: --execute: no active transaction`，
+  随后一行 `note: the failed statement was fully rolled back; earlier statements in this session stay applied`，
+  exit **1**（与 `docs/quickstart.md` 第 5 节、`spec/semantics.md` 第 6 节一致；`src/main.rs` 没有
+  `+ OK` 输出，也不存在“幂等回执”语义）；
+- `BEGIN` 之后第二个 `BEGIN` → `error: --execute: transaction already active`（同带 note 行），
+  exit **1**；第一个事务不受影响；
 - 空 stdin → 无输出、exit 0；终端下无任何输入源 → 用法错误 exit 2；
-- `SELECT * FROM users WHERE id = 1 OR name = 7`（BOOLEAN 列与整数比较）→
-  `Lt/Gt is not supported for BOOLEAN`；`WHERE id IS NOT NULL` 正常返回全部非 NULL 行；
+- `SELECT * FROM users WHERE id = 1 OR name = 7`：`id` 为 BIGINT、`name` 为 TEXT，`OR` 无短路、
+  先求值两侧操作数，`name = 7` 把 TEXT 与 BIGINT 比较 →
+  `error: --execute: type mismatch: expected TEXT, found BIGINT`，exit 1（含 1 行 `id = 1` 的表上实测）；
+  同一查询在空表上（行扫描不进入求值）→ 表头 + `(0 rows)`，exit 0。唯一产生
+  `invalid operation: Lt is not supported for BOOLEAN` 的是 `active < TRUE` 这类**同类型 BOOLEAN
+  排序比较**（`Gt`/`Le`/`Ge` 同型时会报同名错误，仅操作符不同）；
+- `WHERE id IS NOT NULL` 正常返回全部非 NULL 行；
 - 未实现选项 `--data-dir=x --file` → `option --file requires a value`，exit 2；
   `--version` → `error: unknown option: --version`，exit 2（v0.1 无版本旗标）。
 
@@ -126,27 +135,29 @@ grep -rn 'panic!("not implemented' src/                 # 无匹配
 - `src/lib.rs` 不再有 crate 级 `allow(dead_code)` / `allow(unused_variables)`；去掉后
   `src/` 本身在两种 feature 组合下都是 0 告警。
 
-## 6. 冻结公开接口逐条核对（`spec/interfaces.md` 第 4 节）
+## 6. 冻结公开接口逐条核对（`spec/interfaces.md` 第 3–7 节 / `spec/semantics.md`）
 
 核对方式：`tests/public_api.rs`（新增，11 例，仅用公开接口，不新增任何公开接口）。
 每个测试在注释里标注对应的 spec 小节；接口若被删除或改签名，该文件直接编译失败。
+下表按 `src/` 与 `spec/interfaces.md` 的**实际条目**逐条核对（`interfaces.md` 结构为
+§3 公共类型、§4.1 parser、§4.2 storage、§4.3 wal、§4.4 engine、§5 WAL 字节格式、
+§6 错误类型、§7 执行流程；无 `error`/`ast` 独立小节，也无 `Literal`/`CompareOp`/`parse_expr`/
+`Tokens`/`Span`/`ColumnSchema`/`TableSchema`/`list`/`Record`/`LogSequence` 等条目）。
 
-| spec 小节 | 覆盖内容 | 结果 |
+| spec 小节 | `tests/public_api.rs` 实际覆盖内容 | 结果 |
 |---|---|---|
-| §4.1 `error` | `Error` 全部 12 个变体可构造、`Display` 文本、`From<io::Error>` | 通过 |
-| §4.2 `ast` | `Value` 4 变体、`Literal` 3、`CompareOp` 6、`Expr` 9、`Statement` 8 逐变体构造 | 通过 |
-| §4.2 `parser` | `parse` / `parse_script` / `parse_expr` + `Tokens` 五方法 + `Span` | 通过 |
-| §4.2 `catalog` | `ColumnSchema` / `TableSchema` / `Table` 公开字段、`validate_row`、`new`/`get`/`get_mut`/`list` | 通过 |
-| §4.2 `wal` | 4 个常量取值、`CommitSnapshot`/`Record`/`LogSequence` 字段、编解码 5 函数、`Wal::{open,append,recover}` | 通过 |
-| §4.2 `engine` | `Engine::{open,execute,begin,commit,rollback,in_transaction,is_faulted}` | 通过 |
-| §4.2 facade | `Database::{open,execute,execute_script,in_transaction,is_faulted}` 真实流程 | 通过 |
-| §5 错误映射 | 12 个变体的映射场景（其中 `Internal` 用纯函数 `encode_payload` 触发，不依赖崩溃不变量） | 通过 |
-| §6 实现约定 | 目录名 `geekdb.wal`、常量位宽/字节序约定 | 通过 |
-| §7 语义对齐 | `validate_row` 跳过主键、`update_row` 排除自身、`Expr::Column` 越界 → `UnknownColumn` | 通过 |
+| §3 公共类型 | `DataType` 3 变体、`Value` 4 变体与 `is_null`/`data_type`；`Row`/`Column`/`Schema`/`Table`/`Catalog` 与 `column_index`/`pk_index`/`new`/`get`/`get_mut`/`create_table` | 通过 |
+| §4.1 parser | `Token` 15 变体；`tokenize`/`parse`/`parse_script`；`parse_script` 批式契约（任一语法错误整体 `Err`）；`Statement`/`Expr` 等 AST 变体构造 | 通过 |
+| §4.2 storage | `schema_from_defs`、`Schema::validate`、`Table::{new,validate_row,insert,update_row,delete_rows,find_by_pk}`、`Catalog::create_table`；主键隐式 NOT NULL、`update_row` 排除自身主键 | 通过 |
+| §4.3 wal / §5 字节格式 | 5 个常量 `WAL_VERSION`/`FRAME_MAGIC`/`FRAME_HEADER_LEN`/`FRAME_CHECKSUM_LEN`/`MIN_FRAME_LEN`；`Wal::{open,append_commit,path}`；自由函数 `encode_frame`/`frame_checksum`/`encode_payload`/`decode_payload`/`recover`；CRC-32(IEEE) 标准向量、帧头 22 + payload + 4 校验和布局 | 通过 |
+| §4.3 / semantics §9 | `recover` 四种结局：无文件空态（`next_txn_id = 1`）、完整帧套用最后一帧、合法截尾且 truncate 后仍可续写、损坏报 `WalCorrupted` 且文件不改动 | 通过 |
+| §4.4 engine + facade | `Engine::{open,execute,in_transaction,is_faulted}`（契约即公开这四项；`begin`/`commit`/`rollback` 在 `src/engine.rs` 为私有）；自由函数 `apply_mutation`/`select`/`eval`/`is_true`；`ResultKind`(8)/`QueryResult::{empty,select}`；`Database::{open,execute,execute_script,in_transaction,is_faulted}` 真实流程 | 通过 |
+| §6 错误类型 | `DbError` 共 **15** 个变体均可构造、`Display` 非空、实现 `std::error::Error`、`From<std::io::Error>` | 通过 |
+| §7 执行流程 / semantics §3–§6 | `eval` 三值逻辑与 NULL 比较、`select` 只保留 TRUE 行、`apply_mutation` 纯内存且非变更语句报 `Internal`、未知列/列下标越界 → `UnknownColumn` | 通过 |
 
-补充观测（不在 spec 字面里，因此只记录不判为缺陷）：`Table::insert(&[Value])` 用定长切片、
-`Table::update_row(usize, Row)` 用 `Row = Vec<Value>`、`Catalog::get_mut` 返回 `&mut Table`、
-`Database::open` 返回 `Result<Self>`（即 `Result<Self, Error>`）。
+补充观测（不在 spec 字面里，因此只记录不判为缺陷）：`Table::insert(&mut self, row: Row)` 与
+`Table::update_row(&mut self, index: usize, row: Row)` 的 `Row` 即 `catalog::Row = Vec<Value>`、
+`Catalog::get_mut` 返回 `&mut Table`、`Database::open` 返回 `Result<Self>`（即 `Result<Self, Error>`）。
 
 **仍存的口径问题**：`spec/interfaces.md` 第 8 节给 ENGINE 的字面命令 `cargo test --test engine
 --test transactions` 依旧无法执行（`tests/engine.rs`、`tests/transactions.rs` 不存在，相关用例
@@ -188,7 +199,7 @@ grep -rn 'panic!("not implemented' src/                 # 无匹配
 ## 9. 复现步骤
 
 ```sh
-git rev-parse HEAD              # c7b1b1a 之后的文档提交；src/ 与 tests/ 内容与 c7b1b1a 相同
+git rev-parse HEAD              # 本轮返修文档提交；src/ 与 tests/ 内容仍与 c7b1b1a 相同
 OLD=$(pwd)                      # 仓库根目录，下面的二进制路径都相对它
 cargo clean
 cargo build --release                                   # 期望：exit 0，无告警
