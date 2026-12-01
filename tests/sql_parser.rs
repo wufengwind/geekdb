@@ -619,3 +619,105 @@ fn parse_script_is_all_or_nothing_on_error() {
     let bad_tail = parse_script("SELECT * FROM t; TRUNCATE u");
     syntax_err(bad_tail);
 }
+
+#[test]
+fn parse_script_semicolon_in_line_comment_does_not_split() {
+    // Section 1: a '--' comment runs to end of line, so its ';' is not a separator.
+    let stmts = parse_script("BEGIN -- a;b\n; COMMIT").expect("should parse");
+    assert_eq!(stmts, vec![Statement::Begin, Statement::Commit]);
+    // A ';' after the comment on the next line separates statements normally.
+    let stmts = parse_script("-- trailing note; BEGIN\nCOMMIT;").expect("should parse");
+    assert_eq!(stmts, vec![Statement::Commit]);
+}
+
+#[test]
+fn parse_script_splits_on_tab_and_newline_separated_statements() {
+    let stmts = parse_script("BEGIN\t\n;COMMIT").expect("should parse");
+    assert_eq!(stmts, vec![Statement::Begin, Statement::Commit]);
+}
+
+#[test]
+fn tokenize_string_of_only_doubled_quotes_is_one_quote() {
+    assert_eq!(tokens("''''"), vec![Token::Text("'".into()), Token::Eof]);
+    assert_eq!(tokens("''''''"), vec![Token::Text("''".into()), Token::Eof]);
+    let stmt = parse("INSERT INTO t VALUES ('''')").expect("should parse");
+    match stmt {
+        Statement::Insert { values, .. } => assert_eq!(values, vec![Value::Text("'".into())]),
+        other => panic!("expected Insert, got {other:?}"),
+    }
+}
+
+#[test]
+fn tokenize_string_keeps_semicolon_in_unicode_content() {
+    let stmts = parse_script("INSERT INTO t VALUES ('naïve—中文;x'); COMMIT").expect("should parse");
+    assert_eq!(stmts.len(), 2);
+    match &stmts[0] {
+        Statement::Insert { values, .. } => {
+            assert_eq!(values, &vec![Value::Text("naïve—中文;x".into())])
+        }
+        other => panic!("expected Insert, got {other:?}"),
+    }
+}
+
+#[test]
+fn tokenize_rejects_lone_sign_operators_at_end_of_input() {
+    syntax_err(tokenize("-"));
+    syntax_err(tokenize("!"));
+    syntax_err(tokenize("BEGIN -"));
+    // '--' alone is a line comment to end of input, not an error.
+    assert_eq!(tokens("--x"), vec![Token::Eof]);
+}
+
+#[test]
+fn parse_requires_sign_adjacent_to_digits() {
+    // '-' is only the sign of an integer literal; "- 1" is malformed.
+    syntax_err(parse("SELECT * FROM t WHERE a = - 1"));
+    let stmt = parse("SELECT * FROM t WHERE a = -9223372036854775808").expect("should parse");
+    match stmt {
+        Statement::Select { filter, .. } => {
+            assert_eq!(filter, Some(bin(BinaryOp::Eq, col("a"), lit(Value::BigInt(i64::MIN)))))
+        }
+        other => panic!("expected Select, got {other:?}"),
+    }
+}
+
+#[test]
+fn expression_rejects_dangling_operators() {
+    syntax_err(parse("SELECT * FROM t WHERE NOT"));
+    syntax_err(parse("SELECT * FROM t WHERE a IS NOT"));
+    syntax_err(parse("SELECT * FROM t WHERE a IS"));
+    syntax_err(parse("DELETE FROM t WHERE a = 1 AND"));
+    syntax_err(parse("SELECT * FROM t WHERE a = 1 OR AND b"));
+}
+
+#[test]
+fn projection_rejects_parenthesized_expression_but_where_nests_them() {
+    syntax_err(parse("SELECT (a) FROM t"));
+    syntax_err(parse("SELECT *(a) FROM t"));
+    let stmt = parse("SELECT * FROM t WHERE ((a))").expect("should parse");
+    match stmt {
+        Statement::Select { filter, .. } => assert_eq!(filter, Some(col("a"))),
+        other => panic!("expected Select, got {other:?}"),
+    }
+}
+
+#[test]
+fn transaction_statements_reject_trailing_words() {
+    syntax_err(parse("ROLLBACK x"));
+    syntax_err(parse("BEGIN 1"));
+    syntax_err(parse_script("ROLLBACK x"));
+}
+
+#[test]
+fn create_table_rejects_primary_key_repeated_across_constraints() {
+    syntax_err(parse("CREATE TABLE t (a BIGINT PRIMARY KEY NOT NULL PRIMARY KEY)"));
+    syntax_err(parse("CREATE TABLE t (a BIGINT NOT NULL PRIMARY KEY NOT NULL)"));
+}
+
+#[test]
+fn identifiers_must_be_words_not_numbers_or_strings() {
+    syntax_err(parse("SELECT * FROM 7"));
+    syntax_err(parse("SELECT * FROM 'x'"));
+    syntax_err(parse("UPDATE 7 SET a = 1"));
+    syntax_err(parse("INSERT INTO 7 VALUES (1)"));
+}
