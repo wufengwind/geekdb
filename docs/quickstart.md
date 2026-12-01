@@ -1,10 +1,16 @@
 # GeekDB v0.1 快速上手（CLI）
 
-本文的命令与输出都是在当前基线提交 `fe1d40f`（含 ARCH / SQL / STORE / WAL / ENGINE / CLI
-六次合入）上**实际执行**得到的：rustc / cargo 1.100.1，Linux x86_64，`cargo build` 产出的
-`target/debug/geekdb`。示例数据目录用 `./quickstart-db`，建在临时工作目录里，结尾会删除。
+本文的命令与输出都是在当前基线提交 `091c559`（含 ARCH / SQL / STORE / WAL / ENGINE / CLI /
+QA-SQL 七次合入）上**实际执行**得到的：rustc / cargo 1.100.1，Linux x86_64，`cargo build`
+产出的 `target/debug/geekdb`。示例数据目录用 `./quickstart-db`，建在临时工作目录里，结尾会删除。
+
+> **请按章节顺序执行**：第 4 节起的所有示例共用同一个 `./quickstart-db`，后面的表格、
+> 行数与 WAL 字节数都是这个顺序的实际结果；跳着执行会得到不同的行数。
 
 > 本文覆盖的是**日常使用路径**：建表、增删改查、事务、重启恢复、错误与退出码。
+> SQL 与事务语义（含三值逻辑、约束、语句原子性、提交/回滚/读己之写、重启可见性）
+> 已由 QA-SQL 独立验收：`tests/acceptance_sql.rs` 11 例，结果与覆盖矩阵见
+> [`acceptance.md`](acceptance.md)。
 > **故障验收（进程中断、截断尾帧、日志损坏、故障态拒绝写入）仍进行中**：现有覆盖来自
 > `tests/wal.rs` 的模块级用例和 `src/engine.rs` 中 `--features failpoints` 门控的单元测试，
 > 独立的 QA-RECOVERY 验收套件（`tests/acceptance_recovery.rs`、`tests/recovery.rs`）尚未交付。
@@ -207,9 +213,42 @@ $ $BIN --data-dir ./quickstart-db --execute "SELECT id, name, id FROM users WHER
 `UPDATE` 的 affected 是 WHERE 命中行数（新值等于旧值也计数）；行序就是物理插入顺序，
 `UPDATE` 原位替换不移行、`DELETE` 保持其余行相对顺序（v0.1 无 `ORDER BY`）。
 
-三值逻辑：只有求值为 `TRUE` 的行才算命中，`FALSE` 与 `NULL` 都不命中。例如下面这条查询
-不返回第 4 行（它的 `active` 是 `NULL`，`active = TRUE` 求值为 `NULL`；`name IS NULL` 求值为
-`FALSE`；`NULL OR FALSE = NULL`）：
+下面再补一行 `active` 为 `NULL` 的记录（列清单省略 `active`，该列可空 → 写入 `NULL`），
+三值逻辑的例子基于这 4 行：
+
+```sh
+$ $BIN --data-dir ./quickstart-db --execute "INSERT INTO users (id, name) VALUES (4, 'carol')"
+1 row(s) affected
+
+$ $BIN --data-dir ./quickstart-db --execute "SELECT * FROM users"
++----+--------+--------+
+| id | name   | active |
++----+--------+--------+
+| 1  | alice! | TRUE   |
+| 2  | NULL   | FALSE  |
+| 3  | bob    | TRUE   |
+| 4  | carol  | NULL   |
++----+--------+--------+
+(4 rows)
+```
+
+三值逻辑：只有求值为 `TRUE` 的行才算命中，`FALSE` 与 `NULL` 都不命中。所以第 2 行
+（`active = FALSE`）与第 4 行（`active = NULL`）都被排除：
+
+```sh
+$ $BIN --data-dir ./quickstart-db --execute "SELECT id, name FROM users WHERE active = TRUE"
++----+--------+
+| id | name   |
++----+--------+
+| 1  | alice! |
+| 3  | bob    |
++----+--------+
+(2 rows)
+```
+
+`OR` 也只是三值或，不会因为“不是 FALSE”就命中。下面这条查询**仍然不返回第 4 行**：
+第 4 行的 `active = TRUE` 求值为 `NULL`，`name IS NULL` 求值为 `FALSE`，
+`NULL OR FALSE = NULL` → 不命中。第 2 行则命中，因为它的 `name IS NULL` 为 `TRUE`：
 
 ```sh
 $ $BIN --data-dir ./quickstart-db \
@@ -224,6 +263,10 @@ $ $BIN --data-dir ./quickstart-db \
 (3 rows)
 ```
 
+（三值逻辑语义本身由 QA-SQL 的
+`tests/acceptance_sql.rs::where_uses_three_valued_logic`（库 API 级，含 AND/OR/NOT 全真值表）
+独立验收；上面是它在 CLI 上的可观察结果。）
+
 BOOLEAN 不能参与大小比较：
 
 ```sh
@@ -234,26 +277,27 @@ note: the failed statement was fully rolled back; earlier statements in this ses
 
 ## 5. 显式事务（一个会话内）
 
-`BEGIN`/`COMMIT` 只有在同一个进程里才有意义，用多个 `--execute` 串起来：
+`BEGIN`/`COMMIT` 只有在同一个进程里才有意义，用多个 `--execute` 串起来
+（第 4 节已经提交了 `id = 4`，这里插入新的 `id = 5`）：
 
 ```sh
 $ $BIN --data-dir ./quickstart-db \
     --execute "BEGIN" \
-    --execute "INSERT INTO users (id, name, active) VALUES (4, 'carol', NULL)" \
-    --execute "SELECT id, name FROM users WHERE id = 4" \
+    --execute "INSERT INTO users (id, name, active) VALUES (5, 'dave', NULL)" \
+    --execute "SELECT id, name FROM users WHERE id = 5" \
     --execute "COMMIT"
 transaction started
 1 row(s) affected
-+----+-------+
-| id | name  |
-+----+-------+
-| 4  | carol |
-+----+-------+
++----+------+
+| id | name |
++----+------+
+| 5  | dave |
++----+------+
 (1 row)
 committed
 ```
 
-- 事务内**读己之写**：上面的 `SELECT` 看到尚未提交的第 4 行。
+- 事务内**读己之写**：上面的 `SELECT` 看到尚未提交的第 5 行。
 - `ROLLBACK` 丢弃事务内的全部修改，只改内存、不写 WAL：
 
   ```sh
@@ -288,7 +332,7 @@ committed
   ```
 
   （`COMMIT` 未执行，因此没有 `committed` 输出，退出码 1；`users` 表的数据未被破坏，
-  下一次进程的 `SELECT` 仍能看到原有 4 行。）
+  下一次进程的 `SELECT` 仍能看到原有 5 行 `1, 2, 3, 4, 5`，没有重复的 `id = 1`。）
 - 没有活动事务时 `COMMIT`/`ROLLBACK` 报 `no active transaction`；事务里再 `BEGIN` 报
   `transaction already active`；两者都不改变状态。
 - 不给 `BEGIN` 时每条变更语句自动提交（自成隐式事务），这是默认工作方式。
@@ -336,12 +380,14 @@ $ $BIN --data-dir ./quickstart-db --execute "SELECT * FROM orders"
 (1 row)
 ```
 
-数据目录里只有一个追加日志（字节数随提交次数变化；上面整个会话结束后是 5581 字节）：
+数据目录里只有一个追加日志（到上面这一步共 11 次提交：第 4 节 6 次、第 5 节 1 次、
+`load.sql` 4 次；帧大小随 Catalog 快照增长，不按顺序执行会得到不同的字节数。本文这一轮
+实际是 6284 字节）：
 
 ```sh
 $ ls -l quickstart-db
 total 8
--rw------- 1 root root 5581 12月  1 17:44 geekdb.wal
+-rw------- 1 root root 6284 12月  1 17:58 geekdb.wal
 ```
 
 日志帧格式见 `spec/interfaces.md` 第 5 节；每次提交写**全量 Catalog 快照**，
@@ -349,9 +395,14 @@ v0.1 没有 checkpoint / 压缩，日志单调增长。
 
 **重启恢复的验收状态（如实说明）**：
 
-- 已验证：上例这种干净关闭后的重启恢复（`tests/cli.rs` 的
-  `committed_data_survives_new_processes`、
-  `uncommitted_transaction_is_not_recovered_by_new_process`、`rollback_discards_changes_within_session`）。
+- 已验证（独立验收）：上例这种干净关闭后的重启恢复、以及“只恢复已提交状态”的语义
+  既有 `tests/cli.rs` 的 CLI 级用例
+  （`committed_data_survives_new_processes`、
+  `uncommitted_transaction_is_not_recovered_by_new_process`、`rollback_discards_changes_within_session`），
+  也有 QA-SQL 的 `tests/acceptance_sql.rs::only_committed_state_is_visible_after_restart`、
+  `deleting_all_rows_keeps_the_table_across_restart`（库 API 级：关闭并重新打开 `Database`）。
+- 已验证（独立验收）：`BEGIN`/`COMMIT`/`ROLLBACK`、读己之写、事务内语句错误后事务仍可用、
+  多行变更的语句原子性由 `tests/acceptance_sql.rs` 覆盖，记录在 `docs/acceptance.md`。
 - 只有模块级 / 单元级覆盖、**独立故障验收进行中**：写帧中途崩溃留下的残缺尾帧被忽略并截去后
   能继续写入并再次恢复、`sync` 完成后应用前崩溃、应用后响应前崩溃（允许事务存在）、
   完整帧比特翻转报 `WalCorrupted` 且不改动文件、中间帧损坏报错——
@@ -468,21 +519,23 @@ $ echo $?
 - WAL 每次提交写全量 Catalog 快照，无 checkpoint/压缩。
 - **故障验收仍进行中**：进程中断三个关键点、截尾续写、完整帧/中间帧损坏、故障态拒绝写入
   目前只有 `tests/wal.rs` 模块级用例与 `--features failpoints` 门控的 `src/engine.rs` 单元测试，
-  QA-RECOVERY 与 QA-SQL 的独立验收套件尚未交付；REVIEW、RELEASE 未开始。
+  QA-RECOVERY 的独立验收套件（`tests/acceptance_recovery.rs`、`tests/recovery.rs`）尚未交付；
+  REVIEW、RELEASE 未开始。SQL 与事务语义的独立验收（QA-SQL）已合入，见 `docs/acceptance.md`。
   进程中断验证不等同于真实断电验证。
 
 ## 9. 定向验证
 
-本任务（DOC）在基线 `fe1d40f` 上实际执行的命令与结果：
+本任务（DOC 返修）在基线 `091c559` 上实际执行的命令与结果：
 
 ```sh
 cargo build                       # 通过
 cargo check --all-targets         # clean，无告警
-cargo test                        # 152 passed：lib 16 + cli 21 + skeleton 10
-                                  #        + sql_parser 72 + storage 11 + wal 22
-cargo test --features failpoints  # 158 passed：lib 22（含 4 个中断点驱动 + 2 个子进程辅助）
+cargo test                        # 163 passed：lib 16 + acceptance_sql 11 + cli 21
+                                  #        + skeleton 10 + sql_parser 72 + storage 11 + wal 22
+cargo test --features failpoints  # 169 passed：lib 22（含 4 个中断点驱动 + 2 个子进程辅助）
                                   #        + 其余同上
 cargo test --test cli             # 21 passed
+cargo test --test acceptance_sql  # 11 passed
 ```
 
 `tests/cli.rs` 为每个用例在系统临时目录（`std::env::temp_dir()`）下建独立工作区，
@@ -496,15 +549,24 @@ cargo test --test cli             # 21 passed
 缺失/目录/非 UTF-8 脚本文件的 I/O 错误、损坏 WAL 打开失败、默认数据目录 `./geekdb-data`
 的创建与复用、用法错误退出码 2。
 
-尚未交付、现在执行会失败的 QA 验收入口（`spec/interfaces.md` 第 8 节）：
+`spec/interfaces.md` 第 8 节的 QA 入口里，QA-SQL 已可执行（见上），QA-RECOVERY 尚未交付，
+现在执行会失败：
 
 ```sh
-cargo test --test acceptance_sql --test acceptance_recovery   # QA-SQL / QA-RECOVERY
+$ cargo test --test acceptance_recovery
+error: no test target named `acceptance_recovery` in default-run packages
+help: available test targets:
+    acceptance_sql
+    cli
+    skeleton
+    sql_parser
+    storage
+    wal
 ```
 
 另注：`spec/interfaces.md` 第 8 节为 ENGINE 写的
 `cargo test --test engine --test transactions` 也执行不了：cargo 报
-“no test target named `engine`”，并只列出 cli / skeleton / sql_parser / storage / wal。
+“no test target named `engine`”，并只列出上面那 6 个测试目标。
 原因是 ENGINE 的用例交付在 `src/engine.rs` 的 `#[cfg(test)]` 模块里，
 对应命令是 `cargo test --lib` 与 `cargo test --features failpoints --lib`。
 
