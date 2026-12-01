@@ -120,7 +120,9 @@ pub fn parse_script(sql: &str) -> Result<Vec<Statement>>;
   输出以 `Eof` 结尾;非法字符/未闭合字符串/整数溢出报 `Syntax`。
 - `parse`:恰好一条语句,允许一个结尾 `;`;空输入、多语句、尾随垃圾报 `Syntax`。
   负责结构元数检查:INSERT 列/值个数一致、列清单与赋值列不重复。
-- `parse_script`:按 `;` 切分多条;空脚本返回 `Ok(vec![])`。
+- `parse_script`:按 `;` 切分多条,整份解析;空脚本返回 `Ok(vec![])`。
+  任一语句语法错误 → 整个调用返回 `Err(Syntax)`,不产出部分语句列表
+  (`execute_script` 依赖此批式契约实现零执行,见 4.4)。
 - 负整数折叠为 `Value::BigInt(负值)`;`<>`→`Ne`;`IS NOT NULL`→`IsNull{negated:true}`。
 - 定向测试:`cargo test --test sql_parser`(建表/各语句/表达式优先级/字面量/错误用例)。
 
@@ -176,8 +178,9 @@ pub fn decode_payload(bytes: &[u8]) -> Result<CommitSnapshot>;        // serde_j
 
 - `append_commit`:`encode_frame`→`write_all`→`flush`→`sync_all`;任一步 `Io` 错误原样上抛,
   由 ENGINE 置故障态。成功后文件偏移落在帧尾。
-- `recover`:按 semantics.md 第 9 节;成功时把文件截断到最后一完整帧边界;
-  文件不存在返回空状态。校验失败/中间损坏报 `WalCorrupted` 且不改动文件。
+- `recover`:按 semantics.md 第 9 节与本文件第 5 节的固定判定顺序
+  (头部可读时先做头部一致性校验,再判截尾);成功时把文件截断到最后一完整帧边界;
+  文件不存在返回空状态。校验失败/头部一致性失败/中间损坏报 `WalCorrupted` 且不改动文件。
 - 帧字节格式见第 5 节;payload 用已实现的 `encode_payload` / `decode_payload`
   (serde_json 序列化 `CommitSnapshot`),校验和用 `frame_checksum`。
 - 定向测试:`cargo test --test wal`(编解码往返、校验和、截尾、中间损坏、版本/txn 校验)。
@@ -219,10 +222,15 @@ impl Database {
   不做 IO、不做快照;传入其它语句报 `Internal`。
 - `select`:扫描 `catalog` 中表,逐行 `eval` 过滤(`is_true` 命中),投影输出;未知表/列报错。
 - `execute_mutation`:克隆 working→`apply_mutation`→出错恢复快照;事务内到此为止;
-  自动提交则分配 txn_id 并 `persist`。
+  自动提交则分配 txn_id 并 `persist`,persist 失败时 working 回退到语句前快照(第 7 节)。
 - `persist`:`CommitSnapshot{txn_id, catalog: working.clone()}`→`wal.append_commit`→
-  成功后 `committed = working.clone()`;`Io` 错误置 `faulted = true` 并上抛。
-- `execute_script` 语义:逐条执行,首错即停,之前成功的语句保持生效。
+  成功后 `committed = working.clone()`;`Io` 错误置 `faulted = true` 并上抛,不改 `committed`。
+  调用方负责回退 `working`:自动提交语句回退到语句前快照,COMMIT 回退到 `committed`
+  (第 7 节伪代码),保证故障态下 SELECT 仍只见最后已提交状态(semantics.md 第 6/10 节)。
+- `execute_script` 语义(固定为批式,与 src/lib.rs 接线一致):先经 `parse_script`
+  整份解析,任何位置的语法错误都在执行前检出,整个脚本零执行、零状态变化
+  (semantics.md 第 6 节“解析错误不触及任何状态”);解析成功后才逐条执行,
+  首错即停,之前成功的语句保持生效(不回滚)。不采用边解析边执行的增量语义。
 - 定向测试:`cargo test --test engine --test transactions`。
 
 ## 5. WAL 帧字节格式(小端)
@@ -240,8 +248,20 @@ impl Database {
 - 校验和覆盖 magic..payload(不含 frame_len 与 checksum 自身)。
 - 解码一致性检查:frame_len == 26 + payload_len、magic、version、
   payload 内 txn_id == 头部 txn_id;任一不符报 `WalCorrupted`。
-- 恢复判定:剩余字节 < 4,或 < frame_len,或 < 26 → 物理截断(截尾忽略);
-  足长但校验/一致性失败 → `WalCorrupted`。
+- 恢复判定(顺序固定,不得交换;与 semantics.md 第 9 节一致):
+  1. 剩余字节 == 0:扫描正常结束。
+  2. 剩余字节 < 22(`FRAME_HEADER_LEN`,头部不可读):物理截断,截尾忽略。
+  3. 剩余字节 ≥ 22:先做头部一致性校验——magic、version、frame_len ≥ 26、
+     frame_len == 26 + payload_len;任一不符报 `WalCorrupted`,打开失败,不改动文件。
+     frame_len 不在校验和覆盖区内而 payload_len 在,单 bit 翻转 frame_len 必使
+     交叉检查失败;此步必须先于第 4 步,否则损坏的长度会伪装成截断,
+     静默丢弃已同步提交的事务(违反 semantics.md 第 9 节“不得用截断掩盖”)。
+  4. 头部一致但剩余字节 < frame_len:物理截断(真实中途崩溃,文件是该帧的合法前缀),
+     截尾忽略。剩余字节在 [22, 26) 且头部一致时也走本步(frame_len ≥ 26 > 剩余)。
+  5. 剩余字节 ≥ frame_len:读取整帧,校验 checksum、解码 payload、
+     payload 内 txn_id == 头部 txn_id、txn_id 严格递增;任一失败报 `WalCorrupted`,
+     不改动文件;全部通过则应用快照,偏移前进 frame_len,继续扫描。
+  仅第 2、4 步允许截尾;头部可读时的任何一致性/校验失败都必须报错,不得用截断掩盖。
 - payload JSON 示例:
 
 ```json
@@ -290,12 +310,19 @@ execute_mutation(stmt):
     Err(e) -> working = before; return Err(e)      // 事务内:事务保持活动
     Ok(n)  -> if active_txn.is_none():
                 id = next_txn_id; next_txn_id += 1
-                persist(id)?                        // 失败置故障态
+                match persist(id):               // 失败已在 persist 内置故障态
+                  Err(e) -> working = before; return Err(e)
+                            // 回退到语句前快照,故障态 SELECT 只见已提交状态;
+                            // next_txn_id 不回退(允许编号空洞,semantics.md 第 7 节)
+                  Ok(()) -> ()
               return QueryResult{affected: n, ..}
 
 commit():
   id = active_txn.ok_or(NoActiveTransaction)?
-  persist(id)?            // WAL 先行;Io 失败置故障态并清除事务
+  match persist(id):                             // WAL 先行
+    Err(e) -> working = committed.clone(); active_txn = None; return Err(e)
+              // Io 失败:故障态已在 persist 内置位;回退到已提交状态并清除事务
+    Ok(()) -> ()
   active_txn = None; return empty(Commit)
 
 rollback():

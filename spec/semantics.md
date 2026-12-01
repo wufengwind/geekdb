@@ -119,7 +119,8 @@ literal       := integer | string | TRUE | FALSE | NULL
 
 - 错误类型见 `src/error.rs` 与 interfaces.md 第 6 节。
 - 语句原子性:任何变更语句(CREATE/INSERT/UPDATE/DELETE)若返回 `Err`,其可见状态或事务私有
-  状态必须与执行前完全一致。实现机制:ENGINE 在变更前克隆 `working` 快照,出错即恢复。
+  状态必须与执行前完全一致,包括自动提交时 WAL 写入/同步的 `Io` 失败。
+  实现机制:ENGINE 在变更前克隆 `working` 快照,出错即恢复。
 - 事务内语句错误:仅回滚该语句的修改,事务仍活动、可继续执行后续语句。
 - 解析错误(`Syntax`):不触及任何状态。
 - 事务控制错误:`BEGIN` 时已有活动事务报 `TransactionAlreadyActive`;`COMMIT`/`ROLLBACK`
@@ -135,7 +136,7 @@ literal       := integer | string | TRUE | FALSE | NULL
 - 事务内读己之写:SELECT 读 `working`,可见未提交修改。
 - 事务内变更:只改 `working`,不写 WAL;语句错误按第 6 节恢复快照,事务保持活动。
 - COMMIT:将 `working` 的完整快照写 WAL 并同步;成功后 `committed = working`、清除活动事务。
-  同步失败则进入故障态并丢弃该事务(见第 10 节)。
+  同步失败则进入故障态,`working` 回退到 `committed` 并丢弃该事务(见第 10 节)。
 - ROLLBACK:`working = committed`,清除活动事务,不写任何 WAL 记录。
 - txn_id 为 `u64`,在 BEGIN 或自动提交语句开始时分配并自增;回滚可留下编号空洞。
   WAL 中 txn_id 必须严格递增(允许空洞)。恢复后 `next_txn_id = 最后 txn_id + 1`。
@@ -154,28 +155,38 @@ literal       := integer | string | TRUE | FALSE | NULL
 
 ## 9. 恢复语义
 
-`wal::recover` 顺序扫描帧:
+`wal::recover` 顺序扫描帧,判定顺序固定(与 interfaces.md 第 5 节一致):
 
 - 完整且校验通过的帧:应用其快照(全量,最后一帧生效),记录最大 txn_id。
-- 物理不完整的最后一帧(剩余字节不足以构成完整帧):忽略并截去残缺尾部,恢复成功,
-  返回 `truncated_bytes`。截断后文件落在最后一完整帧边界,可继续追加。
-- 完整帧校验失败、版本不符、txn_id 非严格递增、或中间帧损坏:报 `WalCorrupted`,打开失败。
-  此类错误不得静默忽略,也不得用截断掩盖。
+- 物理截断仅限两种情形:剩余字节 < 22(头部不可读);或头部一致性校验通过但
+  剩余字节 < 头部声明的 frame_len(文件是该帧的合法前缀,对应写帧中途崩溃)。
+  此时忽略并截去残缺尾部,恢复成功,返回 `truncated_bytes`。
+  截断后文件落在最后一完整帧边界,可继续追加。
+- 剩余字节 ≥ 22(头部可读)时,必须先做头部一致性校验(magic、version、
+  frame_len ≥ 26、frame_len == 26 + payload_len),再判截尾。frame_len 不在
+  校验和覆盖区内,若先判“剩余 < frame_len”,长度损坏会被误判为物理截断,
+  静默丢弃已同步提交的事务。
+- 头部一致性失败、完整帧校验失败、版本不符、txn_id 非严格递增、或中间帧损坏:
+  报 `WalCorrupted`,打开失败,不改动文件。此类错误不得静默忽略,也不得用截断掩盖。
 - 空文件或无文件:返回空 Catalog,`next_txn_id = 1`。
-- 恢复须区分“物理截断”与“完整但损坏”:前者截断忽略,后者明确报错。
+- 恢复须区分“物理截断”与“损坏”:前者截断忽略,后者明确报错;
+  头部可读时一致性校验优先于截尾判定。
 
 QA-RECOVERY 关键中断点:
-1. 写帧中途崩溃(部分字节)→ 截尾,先前提交完整。
+1. 写帧中途崩溃(部分字节,文件是帧的合法前缀)→ 截尾,先前提交完整。
 2. write+sync 完成、应用前崩溃 → 帧完整,事务被恢复。
 3. 应用后、响应前崩溃 → 同 2。
-4. 完整帧比特翻转 → 打开报 `WalCorrupted`。
+4. 完整帧比特翻转(含 frame_len 字段翻转致其大于文件剩余字节)→ 打开报
+   `WalCorrupted`,不改动文件,不得判为截尾。
 5. 中间帧损坏(即便后续帧完整)→ 打开报 `WalCorrupted`。
 
 ## 10. 故障态
 
 - 触发:WAL 追加/同步过程中的任何 `Io` 错误。
 - 效果:`faulted = true`;此后所有变更语句与 BEGIN/COMMIT 报 `DatabaseFaulted`。
-  SELECT 仍可读最后可见的已提交状态。COMMIT 同步失败会清除活动事务。
+  SELECT 仍可读最后可见的已提交状态:进入故障态时 `working` 必须回退
+  (自动提交语句回语句前快照,COMMIT 回 `committed`,见 interfaces.md 第 7 节),
+  不得让故障态 SELECT 读到未持久化的修改。COMMIT 同步失败会清除活动事务。
 - v0.1 不自动解除故障;需重新打开数据库。
 
 ## 11. 验收映射
