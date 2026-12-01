@@ -1,0 +1,7 @@
+/target/
+.env*
+*.csv
+*apiKey*
+*.db
+*.wal
+/.runtime/

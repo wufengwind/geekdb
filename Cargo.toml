@@ -1,0 +1,6 @@
+[package]
+name = "geekdb"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A single-node relational database developed by a multi-agent team"
