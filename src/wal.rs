@@ -15,6 +15,39 @@ pub const FRAME_HEADER_LEN: usize = 22;
 pub const FRAME_CHECKSUM_LEN: usize = 4;
 pub const MIN_FRAME_LEN: usize = FRAME_HEADER_LEN + FRAME_CHECKSUM_LEN;
 
+/// Process-level failure injection points used by recovery QA.
+///
+/// These are compiled only when the `failpoints` feature is enabled (it is
+/// off by default). A child process selects one failpoint by setting
+/// `GEEKDB_FAILPOINT` to its name; the first matching point then logs the
+/// exact failpoint name to stderr and either aborts the process or injects
+/// an I/O error, depending on the failpoint.
+pub(crate) mod failpoints {
+    #[cfg(feature = "failpoints")]
+    fn active() -> Option<&'static str> {
+        use std::sync::OnceLock;
+        static ENABLED: OnceLock<Option<String>> = OnceLock::new();
+        ENABLED
+            .get_or_init(|| std::env::var("GEEKDB_FAILPOINT").ok())
+            .as_deref()
+    }
+
+    #[cfg(not(feature = "failpoints"))]
+    fn active() -> Option<&'static str> {
+        None
+    }
+
+    pub fn is_active(name: &str) -> bool {
+        active() == Some(name)
+    }
+
+    pub fn crash(name: &str) -> ! {
+        eprintln!("GEEKDB_FAILPOINT:{name}");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        std::process::abort()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommitSnapshot {
     pub txn_id: TxnId,
@@ -42,9 +75,34 @@ impl Wal {
 
     pub fn append_commit(&mut self, snapshot: &CommitSnapshot) -> Result<()> {
         let frame = encode_frame(snapshot)?;
+
+        if failpoints::is_active("wal_mid_write") {
+            // Simulate a crash part-way through the frame write: the file ends
+            // at a legal prefix of the frame and recovery must truncate it.
+            let prefix_len = frame.len() / 2;
+            self.file.write_all(&frame[..prefix_len])?;
+            failpoints::crash("wal_mid_write");
+        }
+
         self.file.write_all(&frame)?;
         self.file.flush()?;
+
+        if failpoints::is_active("wal_sync_error") {
+            // The write and flush complete, but fdatasync/fsync fails. The
+            // engine must enter the faulted state and leave `committed` alone.
+            eprintln!("GEEKDB_FAILPOINT:wal_sync_error");
+            return Err(DbError::Io(
+                "injected WAL sync failure (failpoint wal_sync_error)".into(),
+            ));
+        }
         self.file.sync_all()?;
+
+        if failpoints::is_active("after_wal_sync") {
+            // The complete frame is durable but the engine has not yet applied
+            // the snapshot to its visible committed state.
+            failpoints::crash("after_wal_sync");
+        }
+
         Ok(())
     }
 
