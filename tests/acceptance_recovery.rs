@@ -102,6 +102,8 @@ impl DataDir {
         })
     }
 
+    /// 仅在 `failpoints` 崩溃类用例中读取（不编译该 feature 时无使用点）。
+    #[cfg(feature = "failpoints")]
     fn wal_len(&self) -> u64 {
         fs::metadata(self.wal_path())
             .unwrap_or_else(|e| panic!("cannot stat WAL: {e}"))
@@ -183,6 +185,8 @@ impl CliRun {
 
     /// 会话必须因 failpoint 而异常终止：非零/信号退出，且 stderr 打印了确切的
     /// failpoint 名称（证明命中的是真实触发点，而不是别处的失败）。
+    /// 仅在 `failpoints` 崩溃类用例中调用。
+    #[cfg(feature = "failpoints")]
     fn expect_crashed_at(&self, failpoint: &str) -> &CliRun {
         assert!(
             !self.status.success(),
@@ -357,6 +361,9 @@ enum Tail {
     /// §9 第 2 步：剩余字节 < FRAME_HEADER_LEN。
     ShortHeader { offset: usize, available: usize },
     /// §9 第 4 步：头部一致但帧未写全（文件是该帧的合法前缀）。
+    /// 变体本身在不带 feature 的扫描里仍会构造，但字段只在 `failpoints`
+    /// 崩溃类用例中被读出。
+    #[allow(dead_code)]
     PartialFrame {
         offset: usize,
         txn_id: u64,

@@ -17,11 +17,13 @@ pub const MIN_FRAME_LEN: usize = FRAME_HEADER_LEN + FRAME_CHECKSUM_LEN;
 
 /// Process-level failure injection points used by recovery QA.
 ///
-/// These are compiled only when the `failpoints` feature is enabled (it is
-/// off by default). A child process selects one failpoint by setting
-/// `GEEKDB_FAILPOINT` to its name; the first matching point then logs the
-/// exact failpoint name to stderr and either aborts the process or injects
-/// an I/O error, depending on the failpoint.
+/// The module itself is always compiled; only the private `active()` helper is
+/// feature gated. With the `failpoints` feature off (the default) `active()`
+/// returns `None` unconditionally, so `GEEKDB_FAILPOINT` is never read and no
+/// injection point can fire. With the feature on, a process selects one
+/// failpoint by setting `GEEKDB_FAILPOINT` to its name; the first matching
+/// point then logs the exact failpoint name to stderr and either aborts the
+/// process or injects an I/O error, depending on the failpoint.
 pub(crate) mod failpoints {
     #[cfg(feature = "failpoints")]
     fn active() -> Option<&'static str> {

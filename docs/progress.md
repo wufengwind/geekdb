@@ -1,11 +1,14 @@
 # GeekDB v0.1 进度记录
 
-- 文档基线：main `f87b0c9`（= `50e6720`，含 QA-RECOVERY `01b30bc`，并已合入前两轮 DOC
-  `fa34a87` / `99388e8` / `1cbcb76`）；本文与 `README.md`、`docs/quickstart.md`、
-  `docs/release-v0.1.md` 描述的树与此一致（`src/` 与 `Cargo.toml` 仍等同 `fe1d40f`）。
-- 本次更新由 DOC 最终交付任务编写，**只改文档**：`README.md`、`docs/quickstart.md`、
-  本文件，以及新建的 `docs/release-v0.1.md`。未动 `src/`、`tests/`、`spec/`、`LICENSE`，
-  未动 main、未推送。
+- 文档基线：交付分支 `c7b1b1a`（**尚未合入 main**，其基线 main `59c089f` 已并入
+  `652ba63` 及 QA-RECOVERY `01b30bc`、前两轮 DOC `fa34a87` / `99388e8` / `1cbcb76`；
+  `c7b1b1a` 在该基线上做 RELEASE 验证修复）；本文与 `README.md`、`docs/quickstart.md`、
+  `docs/release-v0.1.md`、`docs/final-validation.md` 描述的树与此一致
+  （`c7b1b1a` 只改注释与 `cfg` 门控，行为仍等同 `fe1d40f`）。
+- 本次更新由 RELEASE 最终规定验证任务编写：逐条执行了规定命令与 `docs/quickstart.md` 的全部
+  示例，并把发现的四处遗留一并修复（`src/lib.rs` 注释与 crate 级 allow、`src/wal.rs` 注释、
+  `tests/acceptance_recovery.rs` 的 dead-code 告警、新增 `tests/public_api.rs`）。未动 main、
+  未推送、未改 spec。
 - 与上一版的区别：文档不再把 QA-RECOVERY 当作缺口（已合入），而是把基线、命令与实测
   数字重新对到当前树；本轮另补上三块以前只有一句“无 checkpoint”的限制详节：**内存
   限制**、**日志增长限制**、**提交结果未知语义**（均附本轮实测数字，见第 5 节）。
@@ -13,8 +16,9 @@
   REVIEW 改口径为“部分完成”）。
 - 结论口径：GeekDB 已可从 CLI 建表、增删改查、显式事务/自动提交、重启恢复已提交状态；
   SQL / 事务语义与故障恢复（进程中断、截尾续写、日志损坏、故障态拒绝写入）已分别由
-  QA-SQL 与 QA-RECOVERY 独立验收。仍未闭合的是 REVIEW（ENGINE / WAL 核心整体审查）与
-  RELEASE 的最终规定验证。进程中断验证仍不等同于真实断电验证。
+  QA-SQL 与 QA-RECOVERY 独立验收；**RELEASE 的最终规定验证已执行并通过**
+  （[`final-validation.md`](final-validation.md)）。仍未闭合的只有 REVIEW（ENGINE / WAL
+  核心整体审查）。进程中断验证仍不等同于真实断电验证。
 - **不宣传未实现能力**：JOIN、聚合、子查询、MVCC、网络服务、复制、分页存储均不在 v0.1，
   四份文档只将其列为“不支持/未验收”。
 
@@ -32,7 +36,7 @@
 | QA-RECOVERY | 重启/截断/校验失败/中断点验收 | **已合入** | `01b30bc`（`tests/acceptance_recovery.rs`：带 feature 11 例、不带 feature 6 例）+ 验收记录 `docs/recovery-acceptance.md`；本轮复跑两条命令均通过（第 4.2 节） |
 | REVIEW | 核心实现审查与修复 | 部分完成 | SQL（`8aa8288`）、CLI（`0adfc4a`）、DOC（两轮返修 + 本轮）已合入；**ENGINE / WAL 核心整体审查仍未完成**，待办见第 5 节 |
 | DOC | 用户手册、可执行例子、限制、验收记录、版本说明 | **已交付（本任务）** | 本文件 + `README.md` + `docs/quickstart.md` + `docs/release-v0.1.md`（新增） |
-| RELEASE | 最终规定验证、版本说明 | 版本说明已就绪，验证待执行 | `docs/release-v0.1.md` 第 10 节给出集成控制器应跑的完整命令清单 |
+| RELEASE | 最终规定验证、版本说明 | **已执行**（本任务） | `docs/final-validation.md`：两条规定命令通过（191 passed / 0 failed，release 构建无告警），quickstart 14 组块级 diff 全 PASS；修复提交 `c7b1b1a` |
 
 ## 2. 模块入口
 
@@ -44,9 +48,9 @@
 | error | `src/error.rs` | `DbError`（15 变体）、`Result`、`Display`、`std::error::Error`、`From<io::Error>` | 已实现 |
 | parser | `src/parser.rs` | `Token`、`tokenize`、`parse`、`parse_script` | 已实现 |
 | storage | `src/storage.rs` | `schema_from_defs`、`Schema::validate`、`Table::{new, validate_row, insert, update_row, delete_rows, find_by_pk}`、`Catalog::create_table` | 已实现 |
-| wal | `src/wal.rs` | 常量 `WAL_VERSION/FRAME_MAGIC/FRAME_HEADER_LEN/FRAME_CHECKSUM_LEN/MIN_FRAME_LEN`、`Wal::{open, append_commit, path}`、`CommitSnapshot`、`RecoveryOutcome`、`encode_frame`、`frame_checksum`、`encode_payload`、`decode_payload`、`recover`；`pub(crate) mod failpoints`（`is_active`、`crash`）：**模块本身始终编译**，`cfg(feature = "failpoints")` 只包住私有函数 `active()`（`src/wal.rs` 第 25–49 行）；feature 未启用时 `active()` 恒返回 `None`，因此不读 `GEEKDB_FAILPOINT`、不会触发任何故障注入，只有 feature 启用时才会按环境变量命中注入点 | 已实现并被 engine 调用 |
-| engine | `src/engine.rs` | `ResultKind`、`QueryResult::{empty, select}`、`Engine::{open, execute, in_transaction, is_faulted, begin, commit, rollback, execute_mutation, persist}`、`apply_mutation`、`select`、`eval`、`is_true` | 已实现（`unimplemented!()` 占位已全部移除，`src/` 中已无该宏） |
-| facade | `src/lib.rs` | `Database::{open, execute, execute_script, in_transaction, is_faulted}` + 各模块 re-export | 已接线，运行时可用 |
+| wal | `src/wal.rs` | 常量 `WAL_VERSION/FRAME_MAGIC/FRAME_HEADER_LEN/FRAME_CHECKSUM_LEN/MIN_FRAME_LEN`、`Wal::{open, append_commit, path}`、`CommitSnapshot`、`RecoveryOutcome`、`encode_frame`、`frame_checksum`、`encode_payload`、`decode_payload`、`recover`；`pub(crate) mod failpoints`（`is_active`、`crash`）：**模块本身始终编译**，`cfg(feature = "failpoints")` 只包住私有函数 `active()`（`src/wal.rs` 第 27–51 行）；feature 未启用时 `active()` 恒返回 `None`，因此不读 `GEEKDB_FAILPOINT`、不会触发任何故障注入，只有 feature 启用时才会按环境变量命中注入点 | 已实现并被 engine 调用 |
+| engine | `src/engine.rs` | `ResultKind`、`QueryResult::{empty, select}`、`Engine::{open, execute, in_transaction, is_faulted}`（`begin`/`commit`/`rollback`/`execute_mutation`/`persist` 为契约 §4.4 的私有方法）、`apply_mutation`、`select`、`eval`、`is_true` | 已实现（`unimplemented!()` 占位已全部移除，`src/` 中已无该宏） |
+| facade | `src/lib.rs` | `Database::{open, execute, execute_script, in_transaction, is_faulted}` + 各模块 re-export | 已接线，运行时可用；过期的 `TODO(ARCH)` 注释与 crate 级 allow 已于 `c7b1b1a` 删除 |
 | cli | `src/main.rs` | `main`、`USAGE`；选项 `--data-dir` / `--execute` / `--file` / `-h` 与 `--help`（支持 `--flag=VALUE`），默认数据目录 `./geekdb-data`，日志 `<data-dir>/geekdb.wal` | 已实现 |
 
 调用关系保持不变（`spec/interfaces.md` 第 1 节）：`CLI → Database → parser + Engine → storage / wal`；
@@ -55,8 +59,8 @@ parser 不依赖 storage/wal/engine，storage 不依赖 parser/wal/engine，wal 
 ## 3. 测试与用例清单
 
 用例数为对 `tests/*.rs` 与 `src/` 中 `#[test]` 的静态计数；下表给出测试目标、用例数、
-覆盖要点与定向命令，**表中每一条定向命令 DOC 都在基线 `f87b0c9` 上实际执行并通过**
-（逐条结果见第 4.2 / 4.3 节）。
+覆盖要点与定向命令，**表中每一条定向命令都在基线 `c7b1b1a` 上实际执行并通过**
+（逐条结果见第 4.2 / 4.3 / 4.4 节；`c7b1b1a` 之前的基线结果仍保留在 4.1–4.3）。
 
 | 测试目标 | 用例数 | 覆盖要点 | 定向命令 |
 |---|---|---|---|
@@ -68,12 +72,15 @@ parser 不依赖 storage/wal/engine，storage 不依赖 parser/wal/engine，wal 
 | `tests/acceptance_sql.rs`（QA-SQL） | 11 | 类型/NULL/NOT NULL/主键约束、三值逻辑真值表与 WHERE 只保留 TRUE、表达式优先级、主键非空且唯一（INSERT/UPDATE）、UPDATE 只改指定列与 affected 计数、多行变更的语句原子性、显式事务在语句/控制错误后仍可用、自动提交/提交/回滚/读己之写、仅已提交状态可重启恢复、标识符大小写不敏感与重复投影、全量删除后表仍持久存在 | `cargo test --test acceptance_sql` |
 | `tests/acceptance_recovery.rs`（QA-RECOVERY） | 11（不带 feature 6） | 真实 CLI 子进程 + `--data-dir` 指向系统 temp：干净提交后重启恢复可见状态、事务未提交退出后不恢复（WAL 字节不变）、`wal_mid_write` 残尾恰好截到上一完整帧边界且可续写、尾部 < 22 字节按物理截断处理、`after_wal_sync` 崩溃后已同步事务必须存在、`before_commit_response` 崩溃后事务存在且无成功回执、`wal_sync_error` 使 CLI 退出码 1 且绝不回报 committed、故障态拒绝后续写入（子进程走库 API）、完整帧校验和损坏与中间帧损坏均报 `WAL corrupted` 且不改动文件、`frame_len` 损坏不得误判为截尾 | `cargo test --test acceptance_recovery --features failpoints` |
 | lib 单元测试 `engine::engine_sql` | 10 | 比较的类型/NULL/顺序规则、三值真值表全覆盖、列绑定与 `IS [NOT] NULL`、CREATE/INSERT 的 schema 顺序与约束、SELECT 投影/重复列/只保留 TRUE、UPDATE 计数与行序保持、DELETE 顺序、多行更新主键冲突原子性、0 行仍校验列名、未知列与非变更语句拒绝 | `cargo test --lib` |
+| `tests/public_api.rs`（RELEASE 验证新增） | 11 | `spec/interfaces.md` 冻结公开接口的逐条回归（§3 公共类型、§4.1 parser、§4.2 storage、§4.3 wal、§4.4 engine/facade、§6 错误类型）：`DataType` 3 变体与 `Value` 4 变体辅助、`Row/Column/Schema/Table/Catalog` 与 `column_index`/`pk_index`/`new`/`get`/`get_mut`/`create_table`、`Token` 15 变体与 `tokenize`/`parse`/`parse_script`、`schema_from_defs`/`Schema::validate`/`Table::{new,validate_row,insert,update_row,delete_rows,find_by_pk}`、`DbError` 15 变体与 `Display`/`std::error::Error`/`From<io::Error>`、5 个 WAL 常量与 `Wal::{open,append_commit,path}` + `encode_frame`/`frame_checksum`/`encode_payload`/`decode_payload`/`recover`（截尾/损坏/不改文件）、`Engine::{open,execute,in_transaction,is_faulted}` + `apply_mutation`/`select`/`eval`/`is_true` + `Database::{open,execute,execute_script,in_transaction,is_faulted}` | `cargo test --test public_api` |
 | lib 单元测试 `engine::engine_txn`（默认） | 6 | BEGIN/COMMIT/ROLLBACK 与读己之写、事务内语句错误只回滚该语句且事务保持活动、事务控制错误不改状态、自动提交语句失败原子性、COMMIT 落盘且恢复应用已提交状态、脚本批式解析与首错即停 | `cargo test --lib` |
 | lib 单元测试 `engine::engine_txn`（failpoints） | +6 | 4 个中断点驱动 + 2 个子进程辅助：写帧中途崩溃（截尾、保留上一次提交）、`sync` 后应用前崩溃（事务被恢复）、响应前崩溃（事务被恢复）、`sync` 注入 I/O 错误进入故障态（`DatabaseFaulted` 拒绝写入、SELECT 只见已提交状态） | `cargo test --features failpoints --lib` |
 
-合计：默认 `cargo test` 169 例（lib 16 + acceptance_recovery 6 + acceptance_sql 11 +
-cli 21 + skeleton 10 + sql_parser 72 + storage 11 + wal 22）；
-`cargo test --features failpoints` 180 例（lib 22、acceptance_recovery 11）。
+合计：默认 `cargo test` **180 例**（lib 16 + acceptance_recovery 6 + acceptance_sql 11 +
+cli 21 + public_api 11 + skeleton 10 + sql_parser 72 + storage 11 + wal 22）；
+`cargo test --features failpoints` **191 例**（lib 22、acceptance_recovery 11）。
+规定命令 `cargo test --all-targets --features failpoints` 同为 191 例（基线 `c7b1b1a`，
+`cargo clean` 后实跑，见第 4.4 节）。
 
 已交付的独立验收：`tests/acceptance_sql.rs`（11 例，QA-SQL，提交 `4854667`）与
 `tests/acceptance_recovery.rs`（11 例，QA-RECOVERY，提交 `01b30bc`），用例预期
@@ -188,8 +195,48 @@ DOC 任务只**复跑**了既有测试（包括 QA-SQL 与 QA-RECOVERY 两个验
 以上数字与 transcript 均已写入 `docs/release-v0.1.md`（第 4–6 节）与 `docs/quickstart.md`
 （第 6、8 节）；实测数据目录全部建在系统临时目录，仓库内无 `geekdb-data/` 与 `*.wal` 残留。
 
+### 4.4 RELEASE 最终规定验证（基线 `c7b1b1a`，rustc / cargo 1.100.1，Linux x86_64）
+
+本任务先复跑全部验证、再修复发现的问题，完整记录（命令、退出码、逐块 diff、发现与处置）
+已单独落到新建的 [`final-validation.md`](final-validation.md)。概要：
+
+```sh
+cargo clean                                             # Removed 2749 files, 562.4MiB
+cargo build --release                                # 规定命令：exit 0，无告警
+cargo test --all-targets --features failpoints       # 规定命令：exit 0，191 passed / 0 failed
+cargo test --all-targets                             # exit 0，180 passed
+cargo test --features failpoints / cargo test        # exit 0，191 / 180 passed，Doc-tests 0 例
+cargo check --all-targets                            # exit 0，clean（修复前为 3 条告警）
+cargo check --all-targets --features failpoints      # exit 0，clean
+cargo build                                          # exit 0，无告警
+cargo test --test engine                             # exit 101：no test target named `engine`（第 3 节）
+grep -rnE 'todo!|unimplemented!|TODO|FIXME|XXX' src/  # 无匹配（exit 1）
+grep -rn 'panic!("not implemented' src/               # 无匹配（exit 1）
+```
+
+`docs/quickstart.md` 的每一段命令与输出也用一次性脚本在系统临时目录重放并逐块 `diff`：
+debug 构建（含带 `failpoints` 的二进制跑 §8.3 的四个中断点）**14/14 PASS**，
+release 二进制复跑除 failpoint 外的 **13/13 PASS**（脚本退出码 0）。包括：`--help` 原文与
+退出码、附着形式 `--execute --file`、默认 `./geekdb-data` 的创建、§3 `demo.sql` 与五条
+不支持语法、§4 基础与三值逻辑、§5 事务四类结果、§6 `--file` + 重启 + 帧扫描（11 帧 / 6,284
+字节）+ 损坏 WAL（64 字节不变）、§7 全部错误与退出码 0/1/2、脚本整体拒绝、以及 §6/§8.2 的
+日志增长数字（27,159,009 / 54,459 字节）。四个中断点的实测结果与文档一致：
+`wal_mid_write` 退出 134、残尾截回上一完整帧边界（本数据集 552 → 712 字节，重开后回到 552）且
+只见已提交的 `1:book`；`after_wal_sync` / `before_commit_response` 退出 134 且事务已存在；
+`wal_sync_error` 退出 1 + `I/O error`、无 `committed` 回执但重开后该事务存在；不带该 feature 的
+二进制完全忽略 `GEEKDB_FAILPOINT`（正常提交、退出码 0）。新写的 `tests/public_api.rs` 11 例
+全部通过（带/不带 feature）；示例均在临时目录执行，跑完后工作树 `git status` 只余本文档改动，
+无 `geekdb-data/` 与 `*.wal` 残留。
+
+本轮对 `src/` 与 `tests/` 的修改见提交 `c7b1b1a`（四处，均为 `final-validation.md` 第 7 节
+记录的遗留/缺口，无行为变更）；未改任何断言、未改 `spec/`、未弱化任何检查。
+
 ## 5. 已知限制
 
+- **RELEASE 最终规定验证已执行**（本任务，基线 `c7b1b1a`）：两条规定命令、六个验收入口、
+  `docs/quickstart.md` 的 14 组示例块与四个中断 transcript 全部通过，详见
+  [`final-validation.md`](final-validation.md)。原记的三处代码侧遗留与一处接口缺口已在该
+  提交修复（行为不变）。
 - 故障验收已由 QA-RECOVERY 交付（`01b30bc`，带 feature 11 例），但其已声明的限制仍成立：
   **进程中断不等同于真实断电**（`abort()` 模拟进程被杀，写入的字节仍由内核落盘；断电不在
   v0.1 范围）；`wal_sync_error` 是注入的 sync 失败而非崩溃（帧已写入，重开后该事务仍会恢复）；
@@ -197,18 +244,17 @@ DOC 任务只**复跑**了既有测试（包括 QA-SQL 与 QA-RECOVERY 两个验
   第二条语句只能由库 API 子进程观察；中断类用例必须带 `--features failpoints` 才编译。
 - QA-SQL 已合入（`4854667`）：SQL / 事务语义不再只是开发自测；但该套件的“重启”是在同一
   进程内重新 `Database::open`，验证的是 WAL 恢复路径，CLI 级的跨进程重启仍由 `tests/cli.rs` 覆盖。
-- `cargo check --all-targets`（不带 feature）有 3 条 dead-code 告警，全部来自
+- ~~`cargo check --all-targets`（不带 feature）有 3 条 dead-code 告警，全部来自
   `tests/acceptance_recovery.rs`（`DataDir::wal_len`、`CliRun::expect_crashed_at`、
-  `PartialFrame` 的 4 个未读字段）：它们只在 `#[cfg(feature = "failpoints")]` 用例里被使用；
-  带 feature 时为 0 告警，`src/` 本身无告警。DOC 不改 `tests/`，记入此处供 REVIEW 处理。
-- `src/wal.rs` 第 19–23 行的模块注释与实现不符（写着“These are compiled only when the
-  `failpoints` feature is enabled”，实际只有 `active()` 被 `cfg` 包住，`failpoints` 模块本身
-  始终编译）；属代码注释问题，DOC 不改 `src/`，转给 REVIEW。
-- `src/lib.rs:1` 仍保留 `// TODO(ARCH): skeleton phase allows; remove as module implementations
-  land.`，而各模块均已实现并被调用，该注释已过期。同为代码侧内容，DOC 不改，记此供 REVIEW
-  处理（本任务已将**文档侧**的过期状态描述更新到当前事实：不再有任何地方把已合入的模块
-  写成骨架/待完成）。
-- **内存限制**（本轮实测，详表见 `docs/release-v0.1.md` 第 4 节）：数据全驻内存且无上限、
+  `PartialFrame` 的 4 个未读字段）~~ **已修（`c7b1b1a`）**：前两者改为
+  `#[cfg(feature = "failpoints")]`，后者加带注释的 `#[allow(dead_code)]`；现在两种
+  feature 组合下 `cargo check --all-targets` 都是 0 告警，断言未改（6 / 11 例不变）。
+- ~~`src/wal.rs` 第 19–23 行的模块注释与实现不符~~ **已修（`c7b1b1a`）**：改为说明
+  “模块始终编译，只有 `active()` 受 feature 门控；默认构建下 `GEEKDB_FAILPOINT` 无效”，
+  并用不带 feature 的构建实测过“注入名无效仍正常提交”。
+- ~~`src/lib.rs:1` 仍保留 `// TODO(ARCH)` 与 crate 级 allow~~ **已修（`c7b1b1a`）**：
+  注释与两条 crate 级 allow 均删除；`src/` 仍无 `todo!()` / `unimplemented!()` / TODO / FIXME。
+- **内存限制**（DOC 轮实测，详表见 `docs/release-v0.1.md` 第 4 节）：数据全驻内存且无上限、
   无 OOM 保护；引擎常驻两份全量 Catalog，提交瞬间额外分语句快照/提交快照/序列化缓冲（约
   3–4 份）；`SELECT` 全量物化；恢复用 `fs::read` 读入整个 WAL，因此峰值内存跟日志总字节
   挂钩（27 MB 日志 → 28,944 kB RSS）；单帧 `payload_len` 为 `u32`（超约 4 GiB 报
@@ -234,14 +280,17 @@ DOC 任务只**复跑**了既有测试（包括 QA-SQL 与 QA-RECOVERY 两个验
 
 1. ~~QA-SQL~~ 已合入（`4854667`，11 例通过，记录见 `docs/acceptance.md`）。
 2. ~~QA-RECOVERY~~ 已合入（`01b30bc`，带 feature 11 例 / 不带 feature 6 例，记录见
-   `docs/recovery-acceptance.md`）；本轮已在基线 `f87b0c9` 上复跑两条命令确认。
+   `docs/recovery-acceptance.md`）；上一轮 DOC 在基线 `f87b0c9` 上复跑过两条命令，本轮
+   RELEASE 在 `c7b1b1a` 上再次确认为 6 / 11 例通过。
 3. REVIEW（对 QA 的依赖已解除）：对 `dd93b44`、`ece73b0`、`10630ca` 绑定提交做核心实现审查与
-   修复；可顺带处理三处代码侧遗留（第 5 节）：`src/lib.rs:1` 的过期 `TODO(ARCH)` 注释、
-   `src/wal.rs` 的 failpoints 注释与实现不符、`tests/acceptance_recovery.rs` 的 3 条 dead-code
-   告警；并裁定 `spec/interfaces.md` 第 8 节 ENGINE 入口口径；若对“提交结果未知”要求更严格
+   修复。原记的三处代码侧遗留已由 RELEASE 验证修掉（`c7b1b1a`），REVIEW 只需补
+   ENGINE / WAL 核心整体审查；并裁定 `spec/interfaces.md` 第 8 节 ENGINE 入口口径
+   （本轮已用 `tests/public_api.rs` 从测试侧守住第 4 节签名）；若对“提交结果未知”要求更严格
    （如同步失败的事务重开必须消失），需先修订 `spec/semantics.md` 再改 WAL/ENGINE。
 4. ~~DOC~~ 本任务已交付最终文档：`README.md`、`docs/quickstart.md`、`docs/progress.md` 与
    新建的 `docs/release-v0.1.md`。若 REVIEW 改动 `src/`，DOC 需重新复跑第 4 节命令并
    校对示例输出与 WAL 字节数（包括第 4.3 节的内存/日志实测表）。
-5. RELEASE：在最新 main 上执行 `docs/release-v0.1.md` 第 10 节的命令清单，并将该文件从
-   “候选版本说明”改为正式发布说明（补上最终发布提交与 tag）。
+5. ~~RELEASE：在最新 main 上执行 `docs/release-v0.1.md` 第 10 节的命令清单，并将该文件从
+   “候选版本说明”改为正式发布说明（补上最终发布提交与 tag）。~~ **已执行**（本任务）：
+   第 10 节命令与两条规定命令已在 `c7b1b1a` 上全部跑完并通过（`docs/final-validation.md`）；
+   发布提交与 tag 仍由协调者打。若后续 REVIEW 再改动 `src/`，需重跑清单并更新该记录。
