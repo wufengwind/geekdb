@@ -1,8 +1,10 @@
 # GeekDB v0.1 快速上手（CLI）
 
-本文的命令与输出都是在当前基线提交 `091c559`（含 ARCH / SQL / STORE / WAL / ENGINE / CLI /
-QA-SQL 七次合入）上**实际执行**得到的：rustc / cargo 1.100.1，Linux x86_64，`cargo build`
-产出的 `target/debug/geekdb`。示例数据目录用 `./quickstart-db`，建在临时工作目录里，结尾会删除。
+本文的命令与输出都是在当前基线提交 `50e6720`（含 ARCH / SQL / STORE / WAL / ENGINE / CLI /
+QA-SQL / QA-RECOVERY 八次合入）上**实际执行**得到的：rustc / cargo 1.100.1，Linux x86_64，
+`cargo build` 产出的 `target/debug/geekdb`（QA-SQL 与 QA-RECOVERY 两次合入只新增 `tests/`
+与 `docs/`，`src/` 与 `Cargo.toml` 自 `fe1d40f` 以来未变，因此下列 CLI 行为与输出仍适用）。
+示例数据目录用 `./quickstart-db`，建在临时工作目录里，结尾会删除。
 
 > **请按章节顺序执行**：第 4 节起的所有示例共用同一个 `./quickstart-db`，后面的表格、
 > 行数与 WAL 字节数都是这个顺序的实际结果；跳着执行会得到不同的行数。
@@ -11,10 +13,13 @@ QA-SQL 七次合入）上**实际执行**得到的：rustc / cargo 1.100.1，Lin
 > SQL 与事务语义（含三值逻辑、约束、语句原子性、提交/回滚/读己之写、重启可见性）
 > 已由 QA-SQL 独立验收：`tests/acceptance_sql.rs` 11 例，结果与覆盖矩阵见
 > [`acceptance.md`](acceptance.md)。
-> **故障验收（进程中断、截断尾帧、日志损坏、故障态拒绝写入）仍进行中**：现有覆盖来自
-> `tests/wal.rs` 的模块级用例和 `src/engine.rs` 中 `--features failpoints` 门控的单元测试，
-> 独立的 QA-RECOVERY 验收套件（`tests/acceptance_recovery.rs`、`tests/recovery.rs`）尚未交付。
-> 详见第 8 节。
+> **故障验收（进程中断、截断尾帧、日志损坏、故障态拒绝写入）已由 QA-RECOVERY 独立验收**：
+> `tests/acceptance_recovery.rs` 以**真实 CLI 子进程** + `--features failpoints` 的真实触发点
+> （`wal_mid_write` / `after_wal_sync` / `before_commit_response` / `wal_sync_error`）驱动，
+> 11 例通过（不带 feature 时只编译运行 6 例非中断用例），证据与限制见
+> [`recovery-acceptance.md`](recovery-acceptance.md)。
+> 仍然成立的限制：**进程中断不等于真实断电**（`abort()` 后写入的字节仍由内核落盘），
+> 且中断类用例必须带 `--features failpoints` 才会编译。详见第 8 节。
 
 ## 1. 构建
 
@@ -403,13 +408,16 @@ v0.1 没有 checkpoint / 压缩，日志单调增长。
   `deleting_all_rows_keeps_the_table_across_restart`（库 API 级：关闭并重新打开 `Database`）。
 - 已验证（独立验收）：`BEGIN`/`COMMIT`/`ROLLBACK`、读己之写、事务内语句错误后事务仍可用、
   多行变更的语句原子性由 `tests/acceptance_sql.rs` 覆盖，记录在 `docs/acceptance.md`。
-- 只有模块级 / 单元级覆盖、**独立故障验收进行中**：写帧中途崩溃留下的残缺尾帧被忽略并截去后
-  能继续写入并再次恢复、`sync` 完成后应用前崩溃、应用后响应前崩溃（允许事务存在）、
-  完整帧比特翻转报 `WalCorrupted` 且不改动文件、中间帧损坏报错——
-  目前由 `tests/wal.rs`（22 例）与 `src/engine.rs` 的 `--features failpoints` 用例覆盖，
-  QA-RECOVERY 的 `tests/acceptance_recovery.rs` / `tests/recovery.rs` 尚未交付。
-- 打开损坏日志时 CLI 的行为是可观察到的（本轮 DOC 在基线上手工观察过一次，
-  报错后 `geekdb.wal` 字节数不变，**不作为 QA 结论**）：
+- 已验证（独立验收）：写帧中途崩溃留下的残缺尾帧被忽略并截去后能继续写入并再次恢复、
+  `sync` 完成后应用前崩溃、应用后响应前崩溃（允许事务存在）、完整帧比特翻转报
+  `WalCorrupted` 且不改动文件、中间帧损坏报错、`frame_len` 损坏不得误判为截尾——
+  由 QA-RECOVERY 的 `tests/acceptance_recovery.rs` 以真实 CLI 子进程验收（11 例，
+  `cargo test --test acceptance_recovery --features failpoints`），记录在
+  `docs/recovery-acceptance.md`；模块级证据另有 `tests/wal.rs`（22 例）与
+  `src/engine.rs` 的 `--features failpoints` 用例。
+- 打开损坏日志时 CLI 的行为：帧头 magic 不匹配必须报错由 `tests/wal.rs::bad_magic_fails`
+  覆盖（模块级），完整帧载荷比特翻转与中间帧损坏由 QA-RECOVERY 的 CLI 级用例覆盖；
+  本轮 DOC 另在基线上手工复验过一次（报错后 `geekdb.wal` 仍是 64 字节，未截断也未重写）：
 
   ```sh
   $ mkdir -p broken-db && head -c 64 /dev/zero > broken-db/geekdb.wal
@@ -508,6 +516,15 @@ $ echo $?
 1
 ```
 
+收尾删除示例产生的东西（数据目录、脚本文件），临时工作目录回到空（只剩 `.` 与 `..`）：
+
+```sh
+$ rm -rf ./quickstart-db ./broken-db ./db ./demo.sql ./load.sql
+$ ls -a
+.
+..
+```
+
 ## 8. 已知限制
 
 - 单进程单会话：一次只对一个数据目录运行一个 `geekdb`，v0.1 没有跨进程加锁协议。
@@ -517,26 +534,38 @@ $ echo $?
   （值本身不会被转义或截断）。
 - 无 `ORDER BY`/`LIMIT`/`JOIN`/聚合/子查询/算术运算/多行 `INSERT`（见 `spec/semantics.md` §0）。
 - WAL 每次提交写全量 Catalog 快照，无 checkpoint/压缩。
-- **故障验收仍进行中**：进程中断三个关键点、截尾续写、完整帧/中间帧损坏、故障态拒绝写入
-  目前只有 `tests/wal.rs` 模块级用例与 `--features failpoints` 门控的 `src/engine.rs` 单元测试，
-  QA-RECOVERY 的独立验收套件（`tests/acceptance_recovery.rs`、`tests/recovery.rs`）尚未交付；
-  REVIEW、RELEASE 未开始。SQL 与事务语义的独立验收（QA-SQL）已合入，见 `docs/acceptance.md`。
-  进程中断验证不等同于真实断电验证。
+- 故障验收已由 QA-RECOVERY 交付：进程中断三个关键点、截尾续写、完整帧/中间帧损坏、
+  `frame_len` 损坏与故障态拒绝写入均由 `tests/acceptance_recovery.rs`（11 例）+ `tests/wal.rs`
+  覆盖，记录在 `docs/recovery-acceptance.md`；其已声明的限制仍成立：中断用 `abort()` 模拟、
+  **不等于真实断电验证**；`wal_sync_error` 是注入的 sync 失败而非崩溃（重开后完整帧仍会恢复）；
+  残尾 < 22 字节的用例是手写尾部字节（帧本体仍由 CLI 真实提交）；CLI 首错即停，所以“故障态后
+  在同一会话继续发第二条语句”只能由库 API 子进程观察。QA-SQL / QA-RECOVERY 均已合入；
+  REVIEW（核心实现审查）与 RELEASE 未开始。
 
 ## 9. 定向验证
 
-本任务（DOC 返修）在基线 `091c559` 上实际执行的命令与结果：
+本任务（DOC 返修）在基线 `50e6720` 上实际执行的命令与结果：
 
 ```sh
-cargo build                       # 通过
-cargo check --all-targets         # clean，无告警
-cargo test                        # 163 passed：lib 16 + acceptance_sql 11 + cli 21
-                                  #        + skeleton 10 + sql_parser 72 + storage 11 + wal 22
-cargo test --features failpoints  # 169 passed：lib 22（含 4 个中断点驱动 + 2 个子进程辅助）
-                                  #        + 其余同上
-cargo test --test cli             # 21 passed
-cargo test --test acceptance_sql  # 11 passed
+cargo build                                  # 通过，无告警
+cargo check --all-targets                    # 3 条 dead-code 告警（见下）
+cargo check --all-targets --features failpoints   # clean，无告警
+cargo test                                   # 169 passed：lib 16 + acceptance_sql 11 +
+                                             #   acceptance_recovery 6 + cli 21 + skeleton 10 +
+                                             #   sql_parser 72 + storage 11 + wal 22
+cargo test --features failpoints             # 180 passed：lib 22、acceptance_recovery 11，
+                                             #   其余同上
+cargo test --test cli                        # 21 passed
+cargo test --test acceptance_sql             # 11 passed
+cargo test --test acceptance_recovery --features failpoints    # 11 passed
 ```
+
+`cargo check --all-targets`（不带 `failpoints`）现在有 3 条告警，全部来自
+`tests/acceptance_recovery.rs`：仅在 `#[cfg(feature = "failpoints")]` 用例里使用的辅助方法
+与字段（`DataDir::wal_len`、`CliRun::expect_crashed_at`、`PartialFrame` 的
+`offset/txn_id/declared/available`）在不带 feature 时被判定为 never used；带 feature 时为
+0 告警，`src/` 本身无告警。DOC 不改 `tests/`，该条目已记入 `docs/progress.md` 第 5 节，
+供 QA-RECOVERY / REVIEW 处理。
 
 `tests/cli.rs` 为每个用例在系统临时目录（`std::env::temp_dir()`）下建独立工作区，
 并把它作为子进程的当前目录，因此即使用例不传 `--data-dir`，默认目录 `geekdb-data`
@@ -549,13 +578,15 @@ cargo test --test acceptance_sql  # 11 passed
 缺失/目录/非 UTF-8 脚本文件的 I/O 错误、损坏 WAL 打开失败、默认数据目录 `./geekdb-data`
 的创建与复用、用法错误退出码 2。
 
-`spec/interfaces.md` 第 8 节的 QA 入口里，QA-SQL 已可执行（见上），QA-RECOVERY 尚未交付，
-现在执行会失败：
+`spec/interfaces.md` 第 8 节列的两个 QA 入口（`acceptance_sql`、`acceptance_recovery`）现在都
+可执行并通过；但中断类用例只在 `--features failpoints` 下编译，因此恢复验收必须带该 feature。
+仍然缺失的是 ENGINE 的字面入口：
 
 ```sh
-$ cargo test --test acceptance_recovery
-error: no test target named `acceptance_recovery` in default-run packages
+$ cargo test --test engine
+error: no test target named `engine` in default-run packages
 help: available test targets:
+    acceptance_recovery
     acceptance_sql
     cli
     skeleton
@@ -566,9 +597,11 @@ help: available test targets:
 
 另注：`spec/interfaces.md` 第 8 节为 ENGINE 写的
 `cargo test --test engine --test transactions` 也执行不了：cargo 报
-“no test target named `engine`”，并只列出上面那 6 个测试目标。
+“no test target named `engine`”，并只列出上面那 7 个测试目标。
 原因是 ENGINE 的用例交付在 `src/engine.rs` 的 `#[cfg(test)]` 模块里，
 对应命令是 `cargo test --lib` 与 `cargo test --features failpoints --lib`。
+`tests/recovery.rs` 从来不在契约里（QA 只要求 `acceptance_sql` 与 `acceptance_recovery`），
+上一版文档把它列为“未交付”属误记，本版已删除该说法。
 
 其它模块入口见 `spec/interfaces.md` §8；全量回归：
 
