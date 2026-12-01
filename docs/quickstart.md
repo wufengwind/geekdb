@@ -1,10 +1,14 @@
 # GeekDB v0.1 快速上手（CLI）
 
-本文的命令与输出都是在当前基线提交 `50e6720`（含 ARCH / SQL / STORE / WAL / ENGINE / CLI /
-QA-SQL / QA-RECOVERY 八次合入）上**实际执行**得到的：rustc / cargo 1.100.1，Linux x86_64，
-`cargo build` 产出的 `target/debug/geekdb`（QA-SQL 与 QA-RECOVERY 两次合入只新增 `tests/`
-与 `docs/`，`src/` 与 `Cargo.toml` 自 `fe1d40f` 以来未变，因此下列 CLI 行为与输出仍适用）。
+本文的命令与输出都是在当前基线提交 `f87b0c9`（= `50e6720`，含 ARCH / SQL / STORE / WAL /
+ENGINE / CLI / QA-SQL / QA-RECOVERY 八次合入，并合入前两轮 DOC）上**实际执行**得到的：
+rustc / cargo 1.100.1，Linux x86_64，`cargo build` 产出的 `target/debug/geekdb`
+（`src/` 与 `Cargo.toml` 自 `fe1d40f` 以来未变，因此下列 CLI 行为与输出与 `50e6720` 一致）。
+本轮 DOC 从全新数据目录、按本文顺序逐条重跑并比对过全部输出（含 WAL 字节数 6284）。
 示例数据目录用 `./quickstart-db`，建在临时工作目录里，结尾会删除。
+
+> 版本内容、内存与日志增长的实测数字、“提交结果未知”的客户端处理办法、以及已验证/未验证
+> 的分界见 [`release-v0.1.md`](release-v0.1.md)。
 
 > **请按章节顺序执行**：第 4 节起的所有示例共用同一个 `./quickstart-db`，后面的表格、
 > 行数与 WAL 字节数都是这个顺序的实际结果；跳着执行会得到不同的行数。
@@ -396,7 +400,21 @@ total 8
 ```
 
 日志帧格式见 `spec/interfaces.md` 第 5 节；每次提交写**全量 Catalog 快照**，
-v0.1 没有 checkpoint / 压缩，日志单调增长。
+v0.1 没有 checkpoint / 压缩，日志单调增长，`DELETE` / `ROLLBACK` 都不会让文件变小。
+
+日志体积随行数与**提交次数**平方级增长（同一张 `users` 表，1000 行数据的两种写法，
+本轮实测）：
+
+| 写法 | 帧数 | WAL 字节 | 末帧字节 |
+|---|---|---|---|
+| 建表 + 1000 条自动提交 `INSERT` | 1001 | 27,159,009 | 54,125 |
+| 建表 + **一个事务**里 1000 条 `INSERT` 再 `COMMIT` | 2 | 54,459 | 54,122 |
+
+差 **约 500 倍**。因此批量写入请放进尽量少的显式事务；空库建表的第一帧就有 337 字节
+（26 字节帧头尾 + 该 schema 的 JSON），此后每多一行每帧约多 53 字节。
+另注：打开数据库时 `wal::recover` 会把**整个日志文件**读进内存，所以恢复的耗时与内存
+跟 WAL 总字节挂钩——上面那个 27 MB 的库，新进程打开 + `SELECT *` 峰值 RSS 28,944 kB、
+墙钟 0.61 s（debug 构建；release 0.10 s），而 54 KB 日志的同数据量库只要 3,024 kB / 0.00 s。
 
 **重启恢复的验收状态（如实说明）**：
 
@@ -527,24 +545,67 @@ $ ls -a
 
 ## 8. 已知限制
 
-- 单进程单会话：一次只对一个数据目录运行一个 `geekdb`，v0.1 没有跨进程加锁协议。
+### 8.1 内存
+
+- 数据全部常驻内存，没有缓冲池、没有行数上限、没有内存上限与 OOM 保护。
+- 引擎同时持有两份全量 Catalog（`Engine.committed` 与 `Engine.working`）；每条变更语句先
+  `working.clone()` 作语句级快照，提交时再把整份 `working` 克隆进 `CommitSnapshot`
+  并序列化成 JSON 帧缓冲 —— 提交瞬间约为数据内存占用的 3–4 倍 + 一份序列化缓冲。
+- `SELECT` 结果全量物化（无 `LIMIT`、无游标），行宽 × 行数直接进内存。
+- 恢复用 `fs::read` 读入整个 WAL（见第 6 节末的实测：27 MB 日志 → 峰值 RSS 28,944 kB）。
+- 实测单事务提交量级（debug 构建，峰值 RSS / 墙钟）：2,000 行 5,108 kB / 0.32 s、
+  5,000 行 9,308 kB / 1.86 s、10,000 行 16,236 kB / 7.25 s、20,000 行 30,412 kB / 29.77 s。
+  主键唯一性与 `WHERE` 匹配都是线性扫描（无索引），所以单事务插入耗时随行数近似平方增长。
+- 单个 WAL 帧的 `payload_len` 是 `u32`：序列化快照超过约 4 GiB 会报
+  `internal error: WAL payload exceeds u32 length`（代码层面结论，未实测触发）。
+
+### 8.2 日志增长
+
+- 每次提交写全量 Catalog 快照，无 checkpoint / 压缩 / 增量日志：日志 ≈ Σ(每次提交时的全库快照)，
+  即随行数 × 提交次数平方增长（第 6 节末表格给出 500 倍实测差）。
+- 重开只会截掉最后的不完整帧，不会回收任何历史帧；v0.1 控制日志体积的唯一办法是
+  减少提交次数（把变更打包进一个显式事务）。
+
+### 8.3 提交结果未知（客户端必须按“未知”处理）
+
+`COMMIT` 报错、进程被杀或回执缺失，都**不等于**该事务没提交：
+
+| 中断点（failpoint） | 客户端看到 | 重开后 |
+|---|---|---|
+| `wal_mid_write` 写帧中途 | SIGABRT（退出码 134），无 `committed` | 事务**不存在**，残尾截回上一完整帧边界（实测 719 → 556 字节），可继续写 |
+| `after_wal_sync` 同步后应用前 | SIGABRT，无 `committed` | 事务**存在** |
+| `before_commit_response` 回执前 | SIGABRT；自动提交时连 `1 row(s) affected` 都没有 | 事务**存在** |
+| `wal_sync_error` 注入的 sync 失败 | 退出码 1 + `I/O error`，无 `committed` | 事务**存在**（帧字节已 `flush` 进文件） |
+
+前面错误示例里那句 `note: the failed statement was fully rolled back`（第 4、5、7 节）只描述
+**当前进程内**的可见状态
+（`working` 回退到 `committed`，故障态 `SELECT` 看不到未持久化的修改），不承诺 WAL 里没有这一帧。
+正确用法：把这类提交当作结果未知，重开数据库（或新起 CLI 进程）按业务主键/幂等标记查询判定，
+**不要盲目重放写事务** —— v0.1 没有事务令牌或幂等键。完整 transcript 与契约依据见
+[`release-v0.1.md`](release-v0.1.md) 第 6 节与 [`recovery-acceptance.md`](recovery-acceptance.md) 第 6 节。
+
+### 8.4 其它
+
+- 单进程单会话：一次只对一个数据目录运行一个 `geekdb`，v0.1 没有跨进程加锁协议
+  （`Wal::open` 只做 `append` 打开，无文件锁；并发行为未定义且未测试）。
 - 没有交互式 REPL：终端里既不 `--execute` 也不 `--file`、又没有管道输入时，
   CLI 报用法错误（退出码 2）而不是等待输入。
 - `TEXT` 值原样打印：包含换行的文本会跨行显示，破坏表格边框对齐
-  （值本身不会被转义或截断）。
+  （值本身不会被转义或截断；本轮实测过含换行的值，边框确实错位）。
 - 无 `ORDER BY`/`LIMIT`/`JOIN`/聚合/子查询/算术运算/多行 `INSERT`（见 `spec/semantics.md` §0）。
-- WAL 每次提交写全量 Catalog 快照，无 checkpoint/压缩。
+  同理，MVCC、网络服务与复制也不在 v0.1，本文与 README 都不把它们当可用能力。
 - 故障验收已由 QA-RECOVERY 交付：进程中断三个关键点、截尾续写、完整帧/中间帧损坏、
   `frame_len` 损坏与故障态拒绝写入均由 `tests/acceptance_recovery.rs`（11 例）+ `tests/wal.rs`
   覆盖，记录在 `docs/recovery-acceptance.md`；其已声明的限制仍成立：中断用 `abort()` 模拟、
   **不等于真实断电验证**；`wal_sync_error` 是注入的 sync 失败而非崩溃（重开后完整帧仍会恢复）；
   残尾 < 22 字节的用例是手写尾部字节（帧本体仍由 CLI 真实提交）；CLI 首错即停，所以“故障态后
-  在同一会话继续发第二条语句”只能由库 API 子进程观察。QA-SQL / QA-RECOVERY 均已合入；
-  REVIEW（核心实现审查）与 RELEASE 未开始。
+  在同一会话继续发第二条语句”只能由库 API 子进程观察。
+- QA-SQL / QA-RECOVERY 均已合入；REVIEW **部分完成**（SQL `8aa8288`、CLI `0adfc4a`、DOC 返修
+  已合入，ENGINE / WAL 核心整体审查未完成），RELEASE 的最终规定验证待集成控制器执行。
 
 ## 9. 定向验证
 
-本任务（DOC 返修）在基线 `50e6720` 上实际执行的命令与结果：
+本任务（DOC 最终交付）在基线 `f87b0c9` 上实际执行的命令与结果：
 
 ```sh
 cargo build                                  # 通过，无告警
@@ -559,6 +620,31 @@ cargo test --test cli                        # 21 passed
 cargo test --test acceptance_sql             # 11 passed
 cargo test --test acceptance_recovery --features failpoints    # 11 passed
 ```
+
+第 6 节与第 8.1 / 8.2 节的实测数字用下面这组命令产出（本轮实际执行，全部在系统临时
+目录，数据目录命名 `db_<N>` / `txn1000`）：
+
+```sh
+# 自动提交：N 行 → N+1 帧（每帧一个全量快照）
+python3 -c "n=1000;print('CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN);');
+[print(f\"INSERT INTO users (id, name, active) VALUES ({i}, 'user-{i}', TRUE);\") for i in range(1,n+1)]" \
+    > load_1000.sql
+$BIN --data-dir db_1000 --file load_1000.sql >/dev/null
+stat -c%s db_1000/geekdb.wal                     # 27159009
+/usr/bin/time -f 'rss=%MkB wall=%es' $BIN --data-dir db_1000 --execute "SELECT * FROM users" >/dev/null
+
+# 同样的 1000 行，装进一个事务
+{ head -1 load_1000.sql; echo 'BEGIN;'; tail -n +2 load_1000.sql; echo 'COMMIT;'; } > big_txn.sql
+$BIN --data-dir txn1000 --file big_txn.sql       # committed
+stat -c%s txn1000/geekdb.wal                     # 54459
+```
+
+第 8.3 节的四个中断点用 `cargo build --features failpoints` 产出的二进制（下文记作 `$FB`）
++ `GEEKDB_FAILPOINT=<名>` 复现（例：`GEEKDB_FAILPOINT=wal_sync_error $FB --data-dir d1 \
+--execute "BEGIN" --execute "INSERT ..." --execute "COMMIT"`，然后新进程 `SELECT` 观察该事务仍在）；
+不带该 feature 构建的二进制会完全忽略 `GEEKDB_FAILPOINT`（已实测：注入名无效时仍正常提交、退出码 0）。
+完整 transcript 见 [`release-v0.1.md`](release-v0.1.md) 第 6 节；QA 侧的正式用例是
+`cargo test --test acceptance_recovery --features failpoints`。
 
 `cargo check --all-targets`（不带 `failpoints`）现在有 3 条告警，全部来自
 `tests/acceptance_recovery.rs`：仅在 `#[cfg(feature = "failpoints")]` 用例里使用的辅助方法
