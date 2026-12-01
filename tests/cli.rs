@@ -58,22 +58,46 @@ impl Drop for TempDir {
 }
 
 /// (exit code, stdout, stderr)
+///
+/// 子进程的工作目录固定在系统临时目录下的一次性目录里：即使某个用例忘记传
+/// `--data-dir`，CLI 的默认数据目录 `./geekdb-data` 也只会在 temp 里创建，
+/// 不会把运行时数据库留在仓库/工作区（派单要求：临时目录位于系统 temp）。
 fn run(args: &[&str]) -> (i32, String, String) {
-    run_in(None, args)
+    let scratch = TempDir::new("cwd");
+    run_in(scratch.path(), args)
 }
 
-fn run_in(cwd: Option<&Path>, args: &[&str]) -> (i32, String, String) {
+/// 在指定工作目录（必须是系统临时目录下的用例专有目录）启动子进程。
+fn run_in(cwd: &Path, args: &[&str]) -> (i32, String, String) {
     let mut command = Command::new(BIN);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
+    command.current_dir(cwd);
     command.args(args);
     // 不用终端 stdin：无输入源时应按脚本读取 stdin（本处即空脚本）。
     let output = command
         .stdin(Stdio::null())
         .output()
         .expect("spawn geekdb binary");
-    decode(output)
+    let result = decode(output);
+    assert_repo_clean();
+    result
+}
+
+/// 运行测试不得在仓库根目录留下运行时数据库或 WAL 文件。
+fn assert_repo_clean() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let default_dir = root.join("geekdb-data");
+    assert!(
+        !default_dir.exists(),
+        "CLI test left a runtime database in the repository at {}; \
+         every test must pass --data-dir under the system temp dir, or run with a temp cwd",
+        default_dir.display()
+    );
+    let stray_wal = root.join("geekdb.wal");
+    assert!(
+        !stray_wal.exists(),
+        "CLI test left {} in the repository; runtime data must live in the system temp dir",
+        stray_wal.display()
+    );
 }
 
 fn decode(output: std::process::Output) -> (i32, String, String) {
@@ -103,7 +127,9 @@ fn run_stdin(args: &[&str], script: &str) -> (i32, String, String) {
         .write_all(script.as_bytes())
         .expect("write script to stdin");
     drop(child.stdin.take());
-    decode(child.wait_with_output().expect("wait for geekdb"))
+    let result = decode(child.wait_with_output().expect("wait for geekdb"));
+    assert_repo_clean();
+    result
 }
 
 fn create_table(dir: &Path) {
@@ -672,7 +698,7 @@ fn default_data_dir_is_documented_and_created() {
     let tmp = TempDir::new("default-dir");
 
     let (code, out, err) = run_in(
-        Some(tmp.path()),
+        tmp.path(),
         &["--execute", "CREATE TABLE d (id BIGINT PRIMARY KEY)"],
     );
     assert_eq!(code, 0, "stderr={err} stdout={out}");
@@ -683,7 +709,7 @@ fn default_data_dir_is_documented_and_created() {
         fs::read_dir(tmp.path()).map(|rd| rd.map(|e| e.map(|e| e.file_name())).collect::<Vec<_>>()).ok()
     );
 
-    let (code, out, err) = run_in(Some(tmp.path()), &["--execute", "SELECT * FROM d"]);
+    let (code, out, err) = run_in(tmp.path(), &["--execute", "SELECT * FROM d"]);
     assert_eq!(code, 0, "stderr={err}");
     assert!(out.contains("(0 rows)"), "default dir must persist across processes:\n{out}");
 }
@@ -702,7 +728,18 @@ fn usage_errors_exit_with_code_two() {
         (&["--execute", "   "], "non-empty SQL"),
         (&["--data-dir", &data.to_string_lossy(), "--data-dir", &data.to_string_lossy()], "only be given once"),
         // 终端之外没有输入源时读取 stdin；显式空参数视为无输入。
+        // 不给 --data-dir 时默认目录落在 run() 的 temp cwd 里，不会写进仓库。
         (&["--execute", "SELECT 1; SELECT 2"], "syntax error"),
+        // 同一脚本显式指定 temp 下的 --data-dir：报错行为不变。
+        (
+            &[
+                "--data-dir",
+                &data.to_string_lossy(),
+                "--execute",
+                "SELECT 1; SELECT 2",
+            ],
+            "syntax error",
+        ),
     ];
     for (args, expected) in cases {
         let (code, out, err) = run(args);
@@ -713,6 +750,18 @@ fn usage_errors_exit_with_code_two() {
         );
         assert_eq!(out, "", "`{args:?}` must not write results to stdout");
     }
+
+    // 最后两个多语句用例是执行阶段的语法错误（不是用法错误）：CLI 已打开数据库，
+    // 因此数据目录只会在系统临时目录下创建，仓库根目录保持干净（assert_repo_clean）。
+    assert!(
+        data.join("geekdb.wal").is_file(),
+        "syntax errors after open must still use the --data-dir under the temp dir: {:?}",
+        fs::read_dir(&data).map(|rd| rd.map(|e| e.map(|e| e.file_name())).collect::<Vec<_>>()).ok()
+    );
+
+    // 未写任何语句，因此 WAL 为空。
+    let wal = fs::read(&data.join("geekdb.wal")).expect("read wal under temp data dir");
+    assert!(wal.is_empty(), "a rejected script must not commit: {wal:?}");
 
     // 用法错误（未知选项）用退出码 2。
     let (code, _, err) = run(&["--bogus"]);

@@ -278,6 +278,9 @@ cargo test --test cli
 ```
 
 `tests/cli.rs` 为每个用例在系统临时目录（`std::env::temp_dir()`）下建独立工作区，
+并把它作为子进程的当前目录，因此即使用例不传 `--data-dir`，默认目录 `geekdb-data`
+也只会建在 temp 下；每个用例结束后递归删除，并在子进程退出后断言仓库根目录既没有
+`geekdb-data/` 也没有 `geekdb.wal`（运行测试不会在工作区留下运行时数据库）。
 以**新进程**启动 `target/debug/geekdb`，覆盖：`--help` 正常退出、`--execute`/`--file`/stdin
 三种输入与 `--flag=VALUE` 形式、多来源按顺序执行、跨进程持久化与未提交事务不恢复、
 `ROLLBACK`、列名/NULL/布尔/affected/行数输出格式、SQL 错误（类型、主键、NOT NULL、
