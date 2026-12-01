@@ -1,11 +1,13 @@
 # GeekDB v0.1 快速上手（CLI）
 
-本文的命令与输出都是在当前基线提交 `f87b0c9`（= `50e6720`，含 ARCH / SQL / STORE / WAL /
-ENGINE / CLI / QA-SQL / QA-RECOVERY 八次合入，并合入前两轮 DOC）上**实际执行**得到的：
-rustc / cargo 1.100.1，Linux x86_64，`cargo build` 产出的 `target/debug/geekdb`
-（`src/` 与 `Cargo.toml` 自 `fe1d40f` 以来未变，因此下列 CLI 行为与输出与 `50e6720` 一致）。
-本轮 DOC 从全新数据目录、按本文顺序逐条重跑并比对过全部输出（含 WAL 字节数 6284）。
-示例数据目录用 `./quickstart-db`，建在临时工作目录里，结尾会删除。
+本文的命令与输出都是在当前基线提交 `c7b1b1a`（v0.1 集成 main：`59c089f` = `652ba63`，含
+ARCH / SQL / STORE / WAL / ENGINE / CLI / QA-SQL / QA-RECOVERY 八次合入与前两轮 DOC）上
+**实际执行**得到的：rustc / cargo 1.100.1，Linux x86_64，`cargo build` 产出的
+`target/debug/geekdb`（`c7b1b1a` 只改注释、`cfg` 门控与测试辅助，不改任何行为，因此下列 CLI
+输出与 `50e6720` 的记录逐字一致）。RELEASE 阶段从全新数据目录、按本文顺序重放了全部示例
+（14 组块级 `diff`，含四个中断 transcript），记录见 [final-validation.md](final-validation.md)。
+示例数据目录用 `./quickstart-db`，建在临时工作目录里，结尾会删除；跑完后仓库内不会
+留下 `geekdb-data/` 与 `*.wal`。
 
 > 版本内容、内存与日志增长的实测数字、“提交结果未知”的客户端处理办法、以及已验证/未验证
 > 的分界见 [`release-v0.1.md`](release-v0.1.md)。
@@ -34,7 +36,9 @@ cargo build
 
 ## 2. 命令行接口
 
-`geekdb --help` 把完整用法写到 stdout 并以 0 退出；开头局部如下（原文）：
+`geekdb --help` 把完整用法写到 stdout 并以 0 退出（共 43 行：前 19 行为用法与选项，
+第 20 行空行，第 21–43 行是数据隐私说明）；debug、`--features failpoints` debug
+与 release 三种构建的 `--help` 输出完全相同。开头局部如下（原文）：
 
 ```
 GeekDB v0.1 - single-node relational database
@@ -512,9 +516,24 @@ error: --execute requires non-empty SQL
 try `geekdb --help`
 $ echo $?
 2
+
+$ $BIN --version
+error: unknown option: --version
+try `geekdb --help`
+$ echo $?
+2
+
+$ $BIN --data-dir=x --file
+error: option --file requires a value
+try `geekdb --help`
+$ echo $?
+2
 ```
 
 退出码：`0` 成功；`1` SQL 错误 / I/O 错误 / 打开或恢复数据库失败；`2` 命令行用法错误。
+最后两个块是 RELEASE 最终验证新实测的解析路径：v0.1 **没有 `--version` 旗标**（第 1 节
+“不提供”条目），它与“附着值后再给一个缺值选项”（`--data-dir=x --file`）都走用法错误 exit 2；
+`--data-dir` 本身重复则是另一条 `--data-dir may only be given once`。
 
 脚本（`--file`、stdin）遇到运行时错误时**首错即停**，只打印错误；此前成功的语句保持生效。
 若脚本里存在语法错误，整份脚本会在执行前被拒绝，一条语句都不会运行：
@@ -601,25 +620,35 @@ $ ls -a
   残尾 < 22 字节的用例是手写尾部字节（帧本体仍由 CLI 真实提交）；CLI 首错即停，所以“故障态后
   在同一会话继续发第二条语句”只能由库 API 子进程观察。
 - QA-SQL / QA-RECOVERY 均已合入；REVIEW **部分完成**（SQL `8aa8288`、CLI `0adfc4a`、DOC 返修
-  已合入，ENGINE / WAL 核心整体审查未完成），RELEASE 的最终规定验证待集成控制器执行。
+  已合入，ENGINE / WAL 核心整体审查未完成）。RELEASE 的最终规定验证**已执行**（见
+  [final-validation.md](final-validation.md)），过程中只修了三处代码侧遗留（`src/lib.rs` 的
+  过期骨架注释与 crate 级 allow、`src/wal.rs` 的 failpoints 注释、`tests/acceptance_recovery.rs`
+  的 dead-code 告警，均为 `c7b1b1a`），行为与本文输出未变。
 
 ## 9. 定向验证
 
-本任务（DOC 最终交付）在基线 `f87b0c9` 上实际执行的命令与结果：
+RELEASE 最终验证在基线 `c7b1b1a` 上实际执行的命令与结果（完整记录见
+[final-validation.md](final-validation.md)）：
 
 ```sh
 cargo build                                  # 通过，无告警
-cargo check --all-targets                    # 3 条 dead-code 告警（见下）
+cargo check --all-targets                    # clean，无告警
 cargo check --all-targets --features failpoints   # clean，无告警
-cargo test                                   # 169 passed：lib 16 + acceptance_sql 11 +
-                                             #   acceptance_recovery 6 + cli 21 + skeleton 10 +
-                                             #   sql_parser 72 + storage 11 + wal 22
-cargo test --features failpoints             # 180 passed：lib 22、acceptance_recovery 11，
-                                             #   其余同上
+cargo test --all-targets                     # 180 passed：lib 16 + acceptance_sql 11 +
+                                             #   acceptance_recovery 6 + cli 21 + public_api 11 +
+                                             #   skeleton 10 + sql_parser 72 + storage 11 + wal 22
+cargo test --all-targets --features failpoints   # **规定命令**：191 passed / 0 failed
+                                             #   （lib 16→22：+6 例 engine_txn_failpoint_*；
+                                             #    acceptance_recovery 6→11）
+cargo build --release                        # **规定命令**：通过，无告警
 cargo test --test cli                        # 21 passed
 cargo test --test acceptance_sql             # 11 passed
 cargo test --test acceptance_recovery --features failpoints    # 11 passed
+cargo test --test public_api                 # 11 passed（spec/interfaces.md 冻结接口逐条回归）
 ```
+
+不带 `--features failpoints` 时，`tests/acceptance_recovery.rs` 的中断类用例（5 例）与
+`src/engine.rs` 的 `engine_txn_failpoint_*`（6 例）不参与编译，因此恢复验收必须带该 feature。
 
 第 6 节与第 8.1 / 8.2 节的实测数字用下面这组命令产出（本轮实际执行，全部在系统临时
 目录，数据目录命名 `db_<N>` / `txn1000`）：
@@ -646,12 +675,12 @@ stat -c%s txn1000/geekdb.wal                     # 54459
 完整 transcript 见 [`release-v0.1.md`](release-v0.1.md) 第 6 节；QA 侧的正式用例是
 `cargo test --test acceptance_recovery --features failpoints`。
 
-`cargo check --all-targets`（不带 `failpoints`）现在有 3 条告警，全部来自
-`tests/acceptance_recovery.rs`：仅在 `#[cfg(feature = "failpoints")]` 用例里使用的辅助方法
-与字段（`DataDir::wal_len`、`CliRun::expect_crashed_at`、`PartialFrame` 的
-`offset/txn_id/declared/available`）在不带 feature 时被判定为 never used；带 feature 时为
-0 告警，`src/` 本身无告警。DOC 不改 `tests/`，该条目已记入 `docs/progress.md` 第 5 节，
-供 QA-RECOVERY / REVIEW 处理。
+`cargo check --all-targets`（不带 `failpoints`）原先报的 3 条 dead-code 告警已全部消除
+（`c7b1b1a`）：它们来自 `tests/acceptance_recovery.rs` 里仅在
+`#[cfg(feature = "failpoints")]` 用例中使用的辅方法与字段（`DataDir::wal_len`、
+`CliRun::expect_crashed_at`、`PartialFrame` 的 `offset/txn_id/declared/available`）：前两者现在
+也加了 `#[cfg(feature = "failpoints")]`，后者加了带注释的显式 `#[allow(dead_code)]`。
+断言一字未改：两个入口的计数仍是 6 例（不带 feature）/ 11 例（带 feature）。
 
 `tests/cli.rs` 为每个用例在系统临时目录（`std::env::temp_dir()`）下建独立工作区，
 并把它作为子进程的当前目录，因此即使用例不传 `--data-dir`，默认目录 `geekdb-data`
@@ -675,6 +704,7 @@ help: available test targets:
     acceptance_recovery
     acceptance_sql
     cli
+    public_api
     skeleton
     sql_parser
     storage
@@ -683,11 +713,14 @@ help: available test targets:
 
 另注：`spec/interfaces.md` 第 8 节为 ENGINE 写的
 `cargo test --test engine --test transactions` 也执行不了：cargo 报
-“no test target named `engine`”，并只列出上面那 7 个测试目标。
+“no test target named `engine`”，并只列出上面那 8 个测试目标。
 原因是 ENGINE 的用例交付在 `src/engine.rs` 的 `#[cfg(test)]` 模块里，
 对应命令是 `cargo test --lib` 与 `cargo test --features failpoints --lib`。
 `tests/recovery.rs` 从来不在契约里（QA 只要求 `acceptance_sql` 与 `acceptance_recovery`），
 上一版文档把它列为“未交付”属误记，本版已删除该说法。
+本轮新增的 `tests/public_api.rs` 不改变上述缺口（它不是 `spec/interfaces.md` 第 8 节列的入口），
+但它从测试侧逐条守住了第 4 节的冻结签名，见
+[final-validation.md](final-validation.md) 第 6 节。
 
 其它模块入口见 `spec/interfaces.md` §8；全量回归：
 

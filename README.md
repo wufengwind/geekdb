@@ -3,9 +3,9 @@
 Rust 单机关系型数据库，由多 Agent 团队协作开发，版本 v0.1（`Cargo.toml` `version = "0.1.0"`，
 MIT 许可证见 `LICENSE`）。
 
-> **当前状态：v0.1 计划范围内的功能面已全部合入，并通过两项独立验收。**
+> **当前状态：v0.1 计划范围内的功能面已全部合入，并通过两项独立验收与最终规定验证。**
 > ARCH / SQL / STORE / WAL / ENGINE / CLI / QA-SQL / QA-RECOVERY 八个交付已合入
-> （基线 `f87b0c9`，含 `50e6720`）：可以从 CLI 建表、增删改查、使用显式事务与自动提交，
+> （基线 `c7b1b1a`，= `652ba63` + 验证修复）：可以从 CLI 建表、增删改查、使用显式事务与自动提交，
 > 并在进程结束后重启恢复已提交状态。
 > SQL 与事务语义（类型/NULL/主键/语句原子性/回滚提交/读己之写/重启可见性）已由 QA-SQL
 > 独立验收（`tests/acceptance_sql.rs` 11 例，结果见 [docs/acceptance.md](docs/acceptance.md)）。
@@ -13,8 +13,10 @@ MIT 许可证见 `LICENSE`）。
 > 以**真实 CLI 子进程 + failpoint 触发点**独立验收
 > （`tests/acceptance_recovery.rs` 11 例，证据与限制见
 > [docs/recovery-acceptance.md](docs/recovery-acceptance.md)）。
-> **仍未闭合的是 REVIEW（ENGINE / WAL 核心整体审查）与 RELEASE 的最终规定验证**
-> （SQL / CLI / DOC 各一轮返修已合入）。
+> **仍未闭合的只有 REVIEW（ENGINE / WAL 核心整体审查）**；RELEASE 的最终规定验证已执行
+> 并通过（`cargo test --all-targets --features failpoints` → 191 例通过，`cargo build --release`
+> → 通过且无告警，quickstart 全部示例逐块 diff 一致），记录见
+> [docs/final-validation.md](docs/final-validation.md)（SQL / CLI / DOC 各一轮返修已合入）。
 > 版本内容、限制与已验证范围见 [docs/release-v0.1.md](docs/release-v0.1.md)。
 > 真实断电不在 v0.1 范围，进程中断验证不等于断电验证。
 
@@ -92,7 +94,7 @@ printf 'DELETE FROM users WHERE id = 1;\n' | $BIN --data-dir ./demo-db   # 或�
 | QA-RECOVERY 验收 | `tests/acceptance_recovery.rs` | **已合入**（`01b30bc`）：真实 CLI 子进程驱动四个中断点、截尾续写、损坏日志与故障态拒绝写入，带 `--features failpoints` 11 例（不带时 6 例）通过，记录见 `docs/recovery-acceptance.md` |
 | REVIEW | 评审意见与返修 | **部分完成**：SQL（`8aa8288`）、CLI（`0adfc4a`）、DOC 返修已合入；ENGINE / WAL 核心整体审查未完成，待办清单见 `docs/progress.md` 第 5 节 |
 | DOC | 用户手册、可执行例子、限制、验收记录、版本说明 | **已交付**（本任务）：`README.md`、`docs/quickstart.md`、`docs/progress.md`、`docs/release-v0.1.md` |
-| RELEASE | 最终规定验证、版本说明 | 待集成控制器执行；命令清单见 `docs/release-v0.1.md` 第 10 节 |
+| RELEASE | 最终规定验证、版本说明 | **已执行**（基线 `c7b1b1a`）：两条规定命令与全部示例通过，见 `docs/final-validation.md`；版本说明见 `docs/release-v0.1.md` 第 10 节清单 |
 
 ## 目录与入口
 
@@ -107,42 +109,47 @@ docs/acceptance.md    QA-SQL 验收记录（覆盖矩阵、已确认缺陷、剩
 docs/recovery-acceptance.md  QA-RECOVERY 验收记录（中断点、变异测试、限制）
 docs/quickstart.md    CLI 快速上手（参数、建表/CRUD/事务/重启、错误与退出码，全部实际执行）
 docs/progress.md      进度记录：任务状态、模块入口、已运行用例与证据来源、已知限制
+docs/final-validation.md  RELEASE 最终规定验证记录（命令、退出码、示例逐块比对、发现与修复）
 src/                  模块实现（见上表）
-tests/                定向测试：acceptance_recovery / acceptance_sql / skeleton /
-                    sql_parser / storage / wal / cli
+tests/                定向测试：acceptance_recovery / acceptance_sql / public_api /
+                    skeleton / sql_parser / storage / wal / cli
 ```
 
 调用关系（`spec/interfaces.md` 第 1 节）：`CLI → Database → parser + Engine → storage / wal`。
 
 ## 构建与定向验证
 
-在基线提交 `f87b0c9` 上实测通过（rustc / cargo 1.100.1，Linux x86_64）：
+在基线提交 `c7b1b1a` 上实测通过（rustc / cargo 1.100.1，Linux x86_64，`cargo clean` 后）：
 
 ```sh
 cargo build                                  # 通过
-cargo check --all-targets                    # 3 条 dead-code 告警（均来自 QA-RECOVERY 测试文件）
+cargo check --all-targets                    # clean，无告警
 cargo check --all-targets --features failpoints   # clean，无告警
-cargo test                                   # 169 例通过：lib 16 + acceptance_recovery 6
-                                              #        + acceptance_sql 11 + cli 21
-                                              #        + skeleton 10 + sql_parser 72
-                                              #        + storage 11 + wal 22
-cargo test --features failpoints             # 180 例通过（比不带 feature 多 11 例：
+cargo test                                   # 180 例通过：lib 16 + acceptance_recovery 6
+                                              #        + acceptance_sql 11 + cli 21 + public_api 11
+                                              #        + skeleton 10 + sql_parser 72 + storage 11 + wal 22
+cargo test --all-targets --features failpoints    # 规定命令：191 例通过 / 0 失败
+cargo build --release                        # 规定命令：通过，无告警
+cargo test --features failpoints             # 191 例通过（比不带 feature 多 11 例：
                                               #   lib 16→22，来自 `src/engine.rs` 的 `engine_txn_failpoint_*`；
                                               #   acceptance_recovery 6→11），其余目标同上
 cargo test --test acceptance_sql             # 11 例通过（QA-SQL）
 cargo test --test acceptance_recovery --features failpoints   # 11 例通过（QA-RECOVERY）
+cargo test --test public_api                 # 11 例通过（spec/interfaces.md 冻结接口回归）
 ```
 
 不带 `--features failpoints` 时 QA-RECOVERY 的中断类用例不参与编译（默认只跑 6 例），
-因此恢复验收必须带该 feature；上面 3 条告警是 `tests/acceptance_recovery.rs` 里只在
-feature 门控用例中使用的辅助方法/字段被判定为 never used（`src/` 本身无告警），
-已记入 `docs/progress.md` 第 5 节供 REVIEW 处理。
+因此恢复验收必须带该 feature。原先 `cargo check --all-targets`（不带 feature）的 3 条
+dead-code 告警（均来自 `tests/acceptance_recovery.rs` 里只在 feature 门控用例中使用的辅方法与
+字段）已由 `c7b1b1a` 消除，两种 feature 组合现在都是 0 告警。
 
 注意：`spec/interfaces.md` 第 8 节为 ENGINE 列出的字面命令 `cargo test --test engine
 --test transactions` 目前不可执行——ENGINE 的事务/恢复用例以 `src/engine.rs` 内的
 `#[cfg(test)]` 模块（`engine_sql`、`engine_txn`）交付，`tests/engine.rs`、
 `tests/transactions.rs` 均未创建（现有测试目标只有 acceptance_recovery / acceptance_sql /
-cli / skeleton / sql_parser / storage / wal；QA 契约本身并不要求 `tests/recovery.rs`）。
+cli / public_api / skeleton / sql_parser / storage / wal；QA 契约本身并不要求 `tests/recovery.rs`）。
+本轮新增的 `tests/public_api.rs` 不改变该入口口径，但它逐条核对并执行了第 4 节的全部
+公开接口，因此“接口是否已实现”不再依赖人工阅读（见 `docs/final-validation.md` 第 6 节）。
 等价命令是 `cargo test --lib`（16 例）与 `cargo test --features failpoints --lib`（22 例）。
 差异与影响记录在 `docs/progress.md` 第 3 节，交由 REVIEW / 集成控制器处置，文档不做粉饰。
 
@@ -164,9 +171,10 @@ cli / skeleton / sql_parser / storage / wal；QA 契约本身并不要求 `tests
 - QA-SQL 的“重启”是同进程内重新 `Database::open`（WAL 恢复路径）；CLI 级跨进程重启由
   `tests/cli.rs`（21 例）与 QA-RECOVERY 覆盖。
 - 单进程单会话：对同一数据目录同时跑两个 `geekdb` 没有加锁协议，行为未定义且未测试。
-- REVIEW 待办的代码侧问题（DOC 岗位不改 `src/`）：`src/lib.rs:1` 残留已过期的
-  `TODO(ARCH)` 骨架注释、`src/wal.rs` failpoints 模块注释与实现不符、
-  `tests/acceptance_recovery.rs` 的 3 条 dead-code 告警；均已列入 `docs/progress.md` 第 5 节。
+- ~~REVIEW 待办的代码侧问题~~：`src/lib.rs:1` 残留的过期 `TODO(ARCH)` 骨架注释与 crate 级
+  `allow(dead_code)` / `allow(unused_variables)`、`src/wal.rs` failpoints 模块注释与实现不符、
+  `tests/acceptance_recovery.rs` 的 3 条 dead-code 告警，**均已在 `c7b1b1a` 修复**（行为不变）；
+  ENGINE / WAL 核心整体审查仍待 REVIEW，清单见 `docs/progress.md` 第 5 节。
 
 ## 文档
 
@@ -178,5 +186,6 @@ cli / skeleton / sql_parser / storage / wal；QA 契约本身并不要求 `tests
 - [docs/acceptance.md](docs/acceptance.md) — QA-SQL 验收记录
 - [docs/recovery-acceptance.md](docs/recovery-acceptance.md) — QA-RECOVERY 验收记录
 - [docs/progress.md](docs/progress.md) — 进度与验证记录
+- [docs/final-validation.md](docs/final-validation.md) — RELEASE 最终规定验证记录（命令、退出码、示例逐块比对、发现与修复）
 
 采用 MIT 许可证（见 `LICENSE`，v0.1 未改动）。团队监控控制台由独立私有仓库管理。

@@ -1,0 +1,221 @@
+# GeekDB v0.1 — RELEASE 最终规定验证记录
+
+> 执行岗位：RELEASE（任务分支 `task/bad0a53bfc12`）。本文只记录**实际执行过的命令、退出码与
+> 观测结果**；未运行的检查一律不写成“已通过”。文档基线：`59c089f`（main = `652ba63`），
+> 验证对象树：本任务修复提交 `c7b1b1a`（本文所在提交只改文档，`src/` 与 `tests/` 与 `c7b1b1a` 一致）。
+> 环境：rustc / cargo 1.100.1，Linux x86_64，`TMPDIR=/tmp`。所有 CLI 示例都在
+> `mktemp -d` 出来的临时目录里执行，仓库工作树执行前后均无 `geekdb-data/` 与 `*.wal` 残留。
+
+规定验证的两条命令：
+
+```sh
+cargo test --all-targets --features failpoints
+cargo build --release
+```
+
+两条都在 `cargo clean` 之后的干净树上执行过，结果见第 2 节；此外还按要求逐条实跑了
+`docs/quickstart.md` 的全部命令示例（第 4 节）、检查了 `src/` 的占位/未实现残留（第 5 节）、
+逐条核对了 `spec/interfaces.md` 的冻结公开接口并补了回归测试（第 6 节）。
+
+**结论：v0.1 计划范围内的功能与文档描述一致，两条规定命令与 release 构建全部通过，
+quickstart 的 14 组示例输出逐字节一致。**验证中发现的三处代码侧遗留与一处接口缺口已在
+`c7b1b1a` 修复（第 7 节）；残留限制见第 8 节。本文不是正式发布说明：发布提交与 tag 由协调者
+打，`docs/release-v0.1.md` 第 10 节的“改为正式发布说明”一步不在本任务权限内。
+
+---
+
+## 1. 验证对象
+
+| 项 | 值 |
+|---|---|
+| 分支 | `task/bad0a53bfc12`（未合并、未推送） |
+| 起点 | `59c089f`（合并 `652ba63` Docs: finalize v0.1 documentation and add release notes） |
+| 修复提交 | `c7b1b1a` chore(release): 清理过期骨架标记与 dead-code 告警，补公开接口回归测试 |
+| 改动 | `src/lib.rs`、`src/wal.rs`（注释与 lint 属性）、`tests/acceptance_recovery.rs`（测试辅助门控）、新增 `tests/public_api.rs`；随后为文档提交 |
+| 源码规模 | `src/` 10 个文件共 3,201 行；`tests/` 8 个文件 |
+| Cargo.toml | `version = "0.1.0"`，可选 feature `failpoints`（默认关闭），无 vendored 依赖改动 |
+
+## 2. 规定命令与配套检查
+
+全部命令在仓库根目录执行，先 `cargo clean`（清掉 562.4 MiB 旧产物）再跑，日志留档在 `/tmp/fv/`。
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| `cargo clean` | 0 | `Removed 2749 files, 562.4MiB total` |
+| **`cargo build --release`** | **0** | `Finished release profile`，**无告警**；产物 `target/release/geekdb`（850,352 字节） |
+| **`cargo test --all-targets --features failpoints`** | **0** | **191 passed / 0 failed / 0 ignored**（见 2.1 分解） |
+| `cargo test --all-targets`（默认 feature） | 0 | 180 passed / 0 failed |
+| `cargo test --features failpoints` | 0 | 191 passed + Doc-tests 0 例（库无 doc 示例） |
+| `cargo test` | 0 | 180 passed + Doc-tests 0 例 |
+| `cargo check --all-targets` | 0 | **clean，0 告警**（修复前有 3 条 dead-code 告警，见第 7 节） |
+| `cargo check --all-targets --features failpoints` | 0 | clean，0 告警 |
+| `cargo build`（debug） | 0 | 无告警 |
+
+### 2.1 `cargo test --all-targets --features failpoints` 分解（191 例）
+
+| 目标 | 通过 |
+|---|---|
+| unittests `src/lib.rs`（engine_sql 10 + engine_txn 12） | 22 |
+| unittests `src/main.rs` | 0 |
+| `tests/acceptance_recovery.rs`（QA-RECOVERY） | 11 |
+| `tests/acceptance_sql.rs`（QA-SQL） | 11 |
+| `tests/cli.rs` | 21 |
+| `tests/public_api.rs`（本任务新增，见第 6 节） | 11 |
+| `tests/skeleton.rs` | 10 |
+| `tests/sql_parser.rs` | 72 |
+| `tests/storage.rs` | 11 |
+| `tests/wal.rs` | 22 |
+
+不带 `failpoints` 时同样命令为 180 例：lib 22→16（`engine_txn_failpoint_*` 6 例不编译）、
+`acceptance_recovery` 11→6（中断类用例不编译）。两条 acceptance_recovery 入口的既有结论未变
+（不带 feature 6 例、带 feature 11 例）。
+
+## 3. 交付分支上的既有验收入口
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| `cargo test --test acceptance_sql` | 0 | 11 passed |
+| `cargo test --test acceptance_recovery --features failpoints` | 0 | 11 passed |
+| `cargo test --test acceptance_recovery` | 0 | 6 passed（中断类不编译） |
+| `cargo test --test engine` | 1 | `error: no test target named \`engine\``——`spec/interfaces.md` 第 8 节的字面命令仍不可执行，缺口按第 6 节口径处置，未自行改 spec |
+
+## 4. `docs/quickstart.md` 示例逐条实跑
+
+一次性重放脚本留在会话目录（`/tmp/fv/quickstart_replay.sh`，未入库），期望输出**逐字抄自
+`docs/quickstart.md`**，每组用 `diff -u` 比对整块输出与退出码。调试构建（含 failpoints 构建）
+与 release 构建分别跑了一遍：
+
+| 块 | quickstart 章节 | 内容 | debug | release |
+|---|---|---|---|---|
+| `2-help-head` | §2 | `--help` 前 19 行原文 | PASS | PASS |
+| `2-help-exit` | §2 | `--help` 退出码 0 | PASS | PASS |
+| `2-attached-form` | §2 | `--execute --file` 附着形式 → `--execute: syntax error: empty input…`，exit 1 | PASS | PASS |
+| `2-default-data-dir` | §2 / §7 | 不传 `--data-dir` 时在 cwd 下创建 `./geekdb-data/geekdb.wal` | PASS | PASS |
+| `3-demo` | §3 | 整份 `demo.sql`（注释、列清单、`''` 转义、负数、`<>`、`IS NOT NULL`、表格边框） | PASS | PASS |
+| `3-unsupported` | §3 | 聚合 / `GROUP BY` / 表别名与 `.` / 多行 INSERT / `AS` 五条报错原文 | PASS | PASS |
+| `4-basics-and-3vl` | §4 / §4.1 | 建表、两种 INSERT、管道 stdin、重复列名、缺列补 NULL、投影、`active = TRUE`、`active = TRUE OR name IS NULL`、BOOLEAN 大小比较报错、空结果 `(0 rows)` | PASS | PASS |
+| `5-transactions` | §5 | 多 `--execute` 提交事务、回滚事务、事务内主键冲突、提交后全表 | PASS | PASS |
+| `6-file-restart-frames` | §6 | `--file` 脚本 4 行、新进程重启可见、未提交事务不恢复、WAL 帧扫描 `11` 帧 / `6284` 字节 | PASS | PASS |
+| `6-broken-wal` | §6 | 64 字节全零 WAL → `WAL corrupted: bad frame magic 0x00000000, expected 0x4745454B`，exit 1，文件仍是 64 字节 | PASS | PASS |
+| `6-wal-growth-numbers` | §6 / release §4 | 1000 条自动提交 = 27,159,009 字节 / 1001 帧 / 末帧 54,125；同一千行单事务 = 54,459 字节 / 2 帧 / 末帧 54,122 | PASS | PASS |
+| `7-errors-exit-codes` | §7 | 类型错 / 主键冲突 / 语法错 / 未知表 / 单条多语句 / 文件不存在 / 未知选项 / 重复 `--data-dir` / 缺值 / 空 `--execute`（退出码 0/1/2） | PASS | PASS |
+| `7-script-rejected-wholesale` | §7 | stdin 脚本语法错整体拒绝，且后一张表未被创建 | PASS | PASS |
+| `8.3-failpoint-transcripts` | §8.3 / release §6 | 四个中断点的客户端可见 transcript | PASS | n/a（release 构建不含 feature） |
+
+debug 构建 14/14 通过、release 构建 13/13 通过，脚本整体退出码 0。除上述块外还实跑了：
+
+- `COMMIT` / `ROLLBACK` 在无活动事务时 → `+ OK` + 一行告警，exit **0**（幂等回执）；
+- `BEGIN` 之后第二个 `BEGIN` → exit 1 `transaction error: a transaction is already active`，
+  第一个事务不受影响；
+- 空 stdin → 无输出、exit 0；终端下无任何输入源 → 用法错误 exit 2；
+- `SELECT * FROM users WHERE id = 1 OR name = 7`（BOOLEAN 列与整数比较）→
+  `Lt/Gt is not supported for BOOLEAN`；`WHERE id IS NOT NULL` 正常返回全部非 NULL 行；
+- 未实现选项 `--data-dir=x --file` → `option --file requires a value`，exit 2；
+  `--version` → `error: unknown option: --version`，exit 2（v0.1 无版本旗标）。
+
+## 5. `src/` 占位与未实现检查
+
+```sh
+grep -rnE 'todo!|unimplemented!|TODO|FIXME|XXX' src/    # 无匹配（退出码 1）
+grep -rn 'panic!("not implemented' src/                 # 无匹配
+```
+
+- **无 `todo!()` / `unimplemented!()` / `TODO` / `FIXME` / `XXX` 残留**（修复前 `src/lib.rs:1`
+  有 1 条过期 `TODO(ARCH)` 注释，见第 7 节）。
+- 冻结接口无 `todo!` 型骨架：第 6 节的接口回归测试全部通过，即每个公开条目都有真实实现路径。
+- `src/lib.rs` 不再有 crate 级 `allow(dead_code)` / `allow(unused_variables)`；去掉后
+  `src/` 本身在两种 feature 组合下都是 0 告警。
+
+## 6. 冻结公开接口逐条核对（`spec/interfaces.md` 第 4 节）
+
+核对方式：`tests/public_api.rs`（新增，11 例，仅用公开接口，不新增任何公开接口）。
+每个测试在注释里标注对应的 spec 小节；接口若被删除或改签名，该文件直接编译失败。
+
+| spec 小节 | 覆盖内容 | 结果 |
+|---|---|---|
+| §4.1 `error` | `Error` 全部 12 个变体可构造、`Display` 文本、`From<io::Error>` | 通过 |
+| §4.2 `ast` | `Value` 4 变体、`Literal` 3、`CompareOp` 6、`Expr` 9、`Statement` 8 逐变体构造 | 通过 |
+| §4.2 `parser` | `parse` / `parse_script` / `parse_expr` + `Tokens` 五方法 + `Span` | 通过 |
+| §4.2 `catalog` | `ColumnSchema` / `TableSchema` / `Table` 公开字段、`validate_row`、`new`/`get`/`get_mut`/`list` | 通过 |
+| §4.2 `wal` | 4 个常量取值、`CommitSnapshot`/`Record`/`LogSequence` 字段、编解码 5 函数、`Wal::{open,append,recover}` | 通过 |
+| §4.2 `engine` | `Engine::{open,execute,begin,commit,rollback,in_transaction,is_faulted}` | 通过 |
+| §4.2 facade | `Database::{open,execute,execute_script,in_transaction,is_faulted}` 真实流程 | 通过 |
+| §5 错误映射 | 12 个变体的映射场景（其中 `Internal` 用纯函数 `encode_payload` 触发，不依赖崩溃不变量） | 通过 |
+| §6 实现约定 | 目录名 `geekdb.wal`、常量位宽/字节序约定 | 通过 |
+| §7 语义对齐 | `validate_row` 跳过主键、`update_row` 排除自身、`Expr::Column` 越界 → `UnknownColumn` | 通过 |
+
+补充观测（不在 spec 字面里，因此只记录不判为缺陷）：`Table::insert(&[Value])` 用定长切片、
+`Table::update_row(usize, Row)` 用 `Row = Vec<Value>`、`Catalog::get_mut` 返回 `&mut Table`、
+`Database::open` 返回 `Result<Self>`（即 `Result<Self, Error>`）。
+
+**仍存的口径问题**：`spec/interfaces.md` 第 8 节给 ENGINE 的字面命令 `cargo test --test engine
+--test transactions` 依旧无法执行（`tests/engine.rs`、`tests/transactions.rs` 不存在，相关用例
+以 `src/engine.rs` 的 `#[cfg(test)]` 模块交付）。按任务约束未擅自改 spec，处置建议见
+`docs/progress.md` 第 3 节；本节新增的 `tests/public_api.rs` 从测试侧补上了“逐条核对接口”的能力。
+
+## 7. 发现的问题与修复
+
+| # | 问题（触发方式） | 期望行为 | 处置 |
+|---|---|---|---|
+| 1 | `src/lib.rs:1` 残留 `// TODO(ARCH): skeleton phase allows; …` 以及 crate 级 `#![allow(dead_code)]`、`#![allow(unused_variables)]`（`grep TODO src/`）——各模块均已实现并被调用，两条 allow 会掩盖后续真实的未使用代码告警 | 生产代码无过期占位标记，不用 crate 级 lint 压制 | `c7b1b1a` 删除；随后 `cargo check --all-targets`（两种 feature）均 0 告警，全部测试仍通过 |
+| 2 | `src/wal.rs` failpoints 模块注释写“These are compiled only when the `failpoints` feature is enabled”，与实际不符：模块始终编译，只有 `active()` 被 `cfg` 门控 | 注释与 cfg 结构一致 | `c7b1b1a` 修正注释；并用未带 feature 的构建实测确认 `GEEKDB_FAILPOINT=wal_sync_error` 完全不触发（第 4 节 transcript 最后一行：正常提交、exit 0） |
+| 3 | `cargo check --all-targets`（**不带** feature）有 3 条 dead-code 告警，均来自 `tests/acceptance_recovery.rs` 的 `DataDir::wal_len`、`CliRun::expect_crashed_at`、`PartialFrame` 的 4 个未读字段——它们只在 `#[cfg(feature = "failpoints")]` 用例里被使用 | 默认构建也是 clean 的 | `c7b1b1a`：前两者改为 `#[cfg(feature = "failpoints")]`，`PartialFrame` 变体加显式 `#[allow(dead_code)]` 并注明原因。**未改任何断言**：`acceptance_recovery` 仍是 6 例 / 11 例通过 |
+| 4 | `spec/interfaces.md` 第 4 节的公开接口没有任何逐条回归测试：`--lib` 单测与 `wal.rs` 的 round-trip 只覆盖部分行为，`cargo test --test engine` 不存在 | 接口冻结后应有一个测试目标能守住签名 | `c7b1b1a` 新增 `tests/public_api.rs`（11 例，见第 6 节） |
+
+功能性缺陷：**无**。quickstart 的每一个示例（表格、行数、报错文本、退出码、WAL 字节数
+6,284 / 27,159,009 / 54,459、四个中断 transcript、`--help` 文本）都与文档逐字节一致；
+`--help` 输出在 debug、`--features failpoints` debug 与 release 三种构建下完全相同
+（`diff` 无差异，共 43 行：前 19 行为用法/选项，第 21 行起为数据隐私说明）；4.2 GiB `payload_len`
+上限按文档口径未实测。
+
+## 8. 残留限制（不在本次修复范围）
+
+1. **进程中断 ≠ 真实断电**：failpoint 用 `abort()`/注入 sync 失败模拟，写入字节仍由内核落盘；
+   真实掉电行为不在 v0.1 范围（`docs/release-v0.1.md` 第 6 节）。
+2. **中断类用例必须带 `--features failpoints`**：不带 feature 时 `GEEKDB_FAILPOINT` 无效，
+   第 4 节的 14 个块里只有 `8.3-failpoint-transcripts` 必须用带 feature 的二进制。
+3. **debug 与 release 行为一致、性能不同**：两者跑同一套 quickstart 都通过，但恢复耗时不同
+   （27 MB 日志：debug ≈ 3.6 s，release ≈ 0.1 s）。本文的 CLI 结论以 debug 二进制为主，
+   release 二进制复跑了除 failpoint 之外的全部块。
+4. **REVIEW 未闭合**：`docs/progress.md` 第 5 节列的 ENGINE / WAL 核心整体审查仍未做；
+   本任务只处理其中三处代码侧遗留（第 7 节 1–3）。
+5. **ENGINE 验收入口口径**：`spec/interfaces.md` 第 8 节字面命令仍不可执行（第 6 节末）。
+6. 内存/日志增长类限制（全量快照式 WAL、无 checkpoint、单帧 < ~4 GiB、单事务写入近似平方增长、
+   单进程单会话无文件锁）按 `docs/release-v0.1.md` 第 4–5 节保持原样，本次验证未观察到新问题。
+7. 验证日志与临时目录在会话机 `/tmp/fv/`、`/tmp/geekdb_quickstart_*`，未入库（遵守“不要把
+   运行产物/日志提交进 git”的约定）。
+
+## 9. 复现步骤
+
+```sh
+git rev-parse HEAD              # c7b1b1a 之后的文档提交；src/ 与 tests/ 内容与 c7b1b1a 相同
+OLD=$(pwd)                      # 仓库根目录，下面的二进制路径都相对它
+cargo clean
+cargo build --release                                   # 期望：exit 0，无告警
+cargo test --all-targets --features failpoints          # 期望：exit 0，191 passed / 0 failed
+cargo test --all-targets                                # 期望：exit 0，180 passed / 0 failed
+cargo check --all-targets                               # 期望：exit 0，clean
+grep -rnE 'todo!|unimplemented!|TODO|FIXME|XXX' src/     # 期望：无匹配（exit 1）
+
+# quickstart 示例（§3–§7 的完整复放脚本见本文作者会话；手工最小版）：
+cargo build                       # 或 cargo build --features failpoints 以复跑 §8.3
+d=$(mktemp -d); cd "$d"
+cat > demo.sql <<'SQL'
+-- 行注释以两个连字符开头，到行尾结束
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN);
+-- 列清单只给部分列时，未给出的可空列写入 NULL
+INSERT INTO users (id) VALUES (10);
+-- 字符串里的单引号写成两个连续单引号；整数字面量可为负数
+INSERT INTO users (id, name, active) VALUES (-3, 'O''Brien', TRUE);
+SELECT * FROM users;
+SELECT id, name FROM users WHERE id <> 10;
+UPDATE users SET name = 'pen', active = FALSE WHERE id = -3;
+SELECT * FROM users WHERE active IS NOT NULL;
+DELETE FROM users WHERE id = 10;
+SQL
+"$OLD/target/debug/geekdb" --data-dir ./db --file demo.sql   # 输出与 docs/quickstart.md §3 逐行一致
+rm -rf "$d"
+```
+
+`tests/public_api.rs` 的 11 例只读公开接口，可在任意工作目录独立运行：
+`cargo test --test public_api`（带/不带 `--features failpoints` 均 11 例通过）。

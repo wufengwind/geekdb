@@ -1,9 +1,13 @@
 # GeekDB v0.1 版本说明（release notes）
 
 - 版本：`geekdb 0.1.0`（`Cargo.toml`）；许可证 MIT，`LICENSE` 在本版本中未改动。
-- 文档基线：main `f87b0c9`（= `50e6720`，含 QA-RECOVERY `01b30bc`，并合入前两轮 DOC）。
-  `src/` 与 `Cargo.toml` 自 `fe1d40f` 起未变，因此本文件描述的代码行为与 CLI 输出
-  与 `50e6720` 一致。
+- 文档基线：main `c7b1b1a`（= `59c089f` 上的 `652ba63` + 本轮 RELEASE 验证修复，含 QA-RECOVERY
+  `01b30bc` 与前两轮 DOC）。`c7b1b1a` 只改注释、`cfg` 门控与测试辅助，不改行为，因此本文件
+  描述的代码行为与 CLI 输出与 `50e6720` 逐字一致。
+- 验证状态：**RELEASE 最终规定验证已执行并通过**（`cargo test --all-targets --features failpoints`
+  → 191 passed / 0 failed；`cargo build --release` → 通过、无告警），quickstart 全部示例逐块
+  diff 一致；命令、退出码、发现的问题见 [`final-validation.md`](final-validation.md)。
+  仍未闭合的只有 REVIEW 的 ENGINE / WAL 核心整体审查（第 9 节第 1 项）。
 - 工具链与环境：rustc / cargo 1.100.1，Linux x86_64（28 核），除特别标注外均为 **debug 构建**；
   内存与耗时数字用 `/usr/bin/time -f '%M %e'` 在本机实测，换机器只保证量级与增长趋势一致。
 - 口径：**已实现**指代码在该基线上真实存在；**已验证**指有测试用例或本文件标注的实测命令支撑。
@@ -222,17 +226,19 @@ $ $FB --data-dir d1 --execute "SELECT * FROM orders"
 
 ## 7. 已验证范围
 
-### 7.1 测试资产与用例数（基线 `f87b0c9` 实跑）
+### 7.1 测试资产与用例数（基线 `c7b1b1a` 实跑，`cargo clean` 后）
 
 | 命令 | 结果 |
 |---|---|
 | `cargo build` | 通过，无告警 |
-| `cargo check --all-targets` | 通过，3 条 dead-code 告警（均来自 `tests/acceptance_recovery.rs` 的 feature 门控辅助项） |
+| `cargo build --release` | 通过，无告警（产物 850,352 字节） |
+| `cargo check --all-targets` | clean，**0 告警**（`f87b0c9` 上的 3 条 dead-code 告警已由 `c7b1b1a` 消除） |
 | `cargo check --all-targets --features failpoints` | clean，0 告警 |
-| `cargo test` | **169 passed / 0 failed**（lib 16、acceptance_recovery 6、acceptance_sql 11、cli 21、skeleton 10、sql_parser 72、storage 11、wal 22） |
-| `cargo test --features failpoints` | **180 passed / 0 failed**；比不带 feature 多 11 例：`lib` 16→22（全部来自 `src/engine.rs` 的 `engine_txn::engine_txn_failpoint_*`：4 个父进程用例用 `--exact` 派生 `engine_txn_failpoint_child_commit` / `child_sync_error` 两个子进程角色）+ `acceptance_recovery` 6→11，其余目标同上 |
+| `cargo test` / `cargo test --all-targets` | **180 passed / 0 failed**（lib 16、acceptance_recovery 6、acceptance_sql 11、cli 21、public_api 11、skeleton 10、sql_parser 72、storage 11、wal 22；Doc-tests 0 例） |
+| `cargo test --features failpoints` / `--all-targets --features failpoints` | **191 passed / 0 failed**（规定命令）；比不带 feature 多 11 例：`lib` 16→22（全部来自 `src/engine.rs` 的 `engine_txn::engine_txn_failpoint_*`：4 个父进程用例用 `--exact` 派生 `engine_txn_failpoint_child_commit` / `child_sync_error` 两个子进程角色）+ `acceptance_recovery` 6→11，其余目标同上 |
 | `cargo test --test acceptance_sql` | 11 passed（QA-SQL，`4854667`） |
 | `cargo test --test acceptance_recovery --features failpoints` | 11 passed（QA-RECOVERY，`01b30bc`） |
+| `cargo test --test public_api` | 11 passed（`c7b1b1a` 新增：`spec/interfaces.md` 第 4 节冻结接口逐条回归） |
 | `cargo test --test cli` | 21 passed |
 | `cargo test --lib` / `cargo test --features failpoints --lib` | 16 / 22 passed |
 
@@ -293,29 +299,43 @@ $ $FB --data-dir d1 --execute "SELECT * FROM orders"
 
 本版本尚未闭合的两项计划任务（`DEVELOPMENT_PLAN.md` 模块表）：
 
-1. **REVIEW**：SQL、CLI、DOC 各一轮返修已合入（`8aa8288`、`0adfc4a`、本轮）；
-   **ENGINE / WAL 核心整体审查仍未完成**，待处理清单见 `docs/progress.md` §5，
-   其中包含三条已记录但未修的代码侧问题（DOC 岗位不改 `src/` 与 `tests/`）：
-   - `src/lib.rs:1` 残留 `// TODO(ARCH): skeleton phase allows; ...`，
-     模块早已实现完毕，该注释过期（DOC 岗位不改 `src/`，转 REVIEW）。
-   - `src/wal.rs` failpoints 模块的文档注释写着“仅在 `failpoints` 启用时编译”，
-     实际只有私有函数 `active()` 被 `cfg` 包住，模块本身始终编译。
+1. **REVIEW**：SQL、CLI、DOC 各一轮返修已合入（`8aa8288`、`0adfc4a`、`652ba63`）；
+   **ENGINE / WAL 核心整体审查仍未完成**，待处理清单见 `docs/progress.md` §5。
+   其中三条已记录的代码侧遗留**已由 RELEASE 验证修掉**（`c7b1b1a`，行为不变）：
+   - `src/lib.rs:1` 的过期 `// TODO(ARCH): skeleton phase allows; ...` 注释，
+     以及已无实际作用的 crate 级 `#![allow(dead_code)]` / `#![allow(unused_variables)]` → 已删除。
+   - `src/wal.rs` failpoints 模块的注释写着“仅在 `failpoints` 启用时编译”，
+     实际只有私有函数 `active()` 被 `cfg` 包住 → 注释已改为与实现一致。
    - `cargo check --all-targets`（不带 feature）的 3 条 dead-code 告警
-     （`DataDir::wal_len`、`CliRun::expect_crashed_at`、`PartialFrame` 的 4 个未读字段）。
-2. **RELEASE**：最终“规定验证”由集成控制器在最新 main 上执行，命令清单见第 10 节。
+     （`DataDir::wal_len`、`CliRun::expect_crashed_at`、`PartialFrame` 的 4 个未读字段）
+     → 前两者改为 `#[cfg(feature = "failpoints")]`、后者加带注释的 `#[allow(dead_code)]`，
+     现在两种 feature 组合下都是 0 告警（断言未改，6 / 11 例结果不变）。
+2. ~~**RELEASE**：最终“规定验证”由集成控制器在最新 main 上执行，命令清单见第 10 节。~~
+   **已执行**（见第 10 节与 `final-validation.md`）；发布提交与 tag 仍由协调者打。
+3. `spec/interfaces.md` 第 8 节为 ENGINE 列的字面命令 `cargo test --test engine --test
+   transactions` 仍不可执行（入口未交付，见 `docs/progress.md` §3）。本轮新增的
+   `tests/public_api.rs` 从测试侧逐条核对了第 4 节全部冻结接口，但不改变该入口口径；
+   需要 REVIEW / 协调者按第 9 节接口变更流程裁定。
 
-## 10. 发布验证清单（供集成控制器执行）
+## 10. 发布验证清单（已于 `c7b1b1a` 执行，结果见 [`final-validation.md`](final-validation.md)）
 
 ```sh
 cargo build
 cargo check --all-targets
 cargo check --all-targets --features failpoints
-cargo test                                            # 期望 169 passed / 0 failed
-cargo test --features failpoints                      # 期望 180 passed / 0 failed
+cargo test                                            # 期望 180 passed / 0 failed
+cargo test --features failpoints                      # 期望 191 passed / 0 failed
+cargo test --all-targets --features failpoints         # 规定验证命令，期望 191 passed / 0 failed
+cargo build --release                                  # 规定验证命令，期望通过、无告警
 cargo test --test acceptance_sql                      # 期望 11 passed
 cargo test --test acceptance_recovery --features failpoints   # 期望 11 passed
+cargo test --test public_api                          # 期望 11 passed
 cargo test --test cli                                 # 期望 21 passed
+# 另：在系统临时目录逐块重跑 docs/quickstart.md 的示例并 diff（14 组，期望全 PASS）
 ```
+
+全部 11 条命令与 quickstart 重放脚本本轮实际执行过（先 `cargo clean`）：退出码均为 0，
+用例数与上表一致，`grep -rnE 'todo!|unimplemented!|TODO|FIXME|XXX' src/` 无匹配。
 
 恢复验收**必须**带 `--features failpoints`：中断类用例在该 feature 下才编译，
 不带时 `acceptance_recovery` 只跑 6 例。
@@ -325,6 +345,7 @@ cargo test --test cli                                 # 期望 21 passed
 相关文档：[README.md](../README.md) ·
 [快速上手](quickstart.md) ·
 [进度与验证记录](progress.md) ·
+[RELEASE 最终规定验证记录](final-validation.md) ·
 [QA-SQL 验收记录](acceptance.md) ·
 [QA-RECOVERY 验收记录](recovery-acceptance.md) ·
 语义契约 `spec/semantics.md` · 接口契约 `spec/interfaces.md`
