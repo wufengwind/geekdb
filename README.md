@@ -1,10 +1,11 @@
 # GeekDB
 
-Rust 单机关系型数据库，由多 Agent 团队协作开发，目标版本 v0.1。
+Rust 单机关系型数据库，由多 Agent 团队协作开发，版本 v0.1（`Cargo.toml` `version = "0.1.0"`，
+MIT 许可证见 `LICENSE`）。
 
-> **当前状态：v0.1 功能面与两项独立验收已合入。**
+> **当前状态：v0.1 计划范围内的功能面已全部合入，并通过两项独立验收。**
 > ARCH / SQL / STORE / WAL / ENGINE / CLI / QA-SQL / QA-RECOVERY 八个交付已合入
-> （基线提交 `50e6720`）：可以从 CLI 建表、增删改查、使用显式事务与自动提交，
+> （基线 `f87b0c9`，含 `50e6720`）：可以从 CLI 建表、增删改查、使用显式事务与自动提交，
 > 并在进程结束后重启恢复已提交状态。
 > SQL 与事务语义（类型/NULL/主键/语句原子性/回滚提交/读己之写/重启可见性）已由 QA-SQL
 > 独立验收（`tests/acceptance_sql.rs` 11 例，结果见 [docs/acceptance.md](docs/acceptance.md)）。
@@ -12,11 +13,15 @@ Rust 单机关系型数据库，由多 Agent 团队协作开发，目标版本 v
 > 以**真实 CLI 子进程 + failpoint 触发点**独立验收
 > （`tests/acceptance_recovery.rs` 11 例，证据与限制见
 > [docs/recovery-acceptance.md](docs/recovery-acceptance.md)）。
-> **尚未完成的是 REVIEW（核心实现审查）与 RELEASE。**
-> 真实断电验证不在 v0.1 范围，进程中断验证不等于断电验证。
+> **仍未闭合的是 REVIEW（ENGINE / WAL 核心整体审查）与 RELEASE 的最终规定验证**
+> （SQL / CLI / DOC 各一轮返修已合入）。
+> 版本内容、限制与已验证范围见 [docs/release-v0.1.md](docs/release-v0.1.md)。
+> 真实断电不在 v0.1 范围，进程中断验证不等于断电验证。
 
 可复制执行的完整会话见 [docs/quickstart.md](docs/quickstart.md)（文中每条命令与输出都在
-基线提交上实际执行过）；进度、用例清单与验证证据见 [docs/progress.md](docs/progress.md)。
+当前基线上实际执行并逐条比对过）；进度、用例清单与验证证据见
+[docs/progress.md](docs/progress.md)；发布口径与实测限制见
+[docs/release-v0.1.md](docs/release-v0.1.md)。
 
 ## v0.1 目标范围
 
@@ -27,8 +32,9 @@ Rust 单机关系型数据库，由多 Agent 团队协作开发，目标版本 v
 - 显式事务 + 自动提交；事务内读己之写；普通语句错误只回滚该条语句。
 - 日志先行（编码帧 → `write_all` → `flush` → `sync_all` → 更新可见内存状态 → 返回成功）；
   支持重启恢复、截断尾帧忽略并截去、损坏明确报错；同步失败后进入故障态拒绝写入。
-- 不在 v0.1：JOIN、聚合、子查询、MVCC、网络服务、复制、分页存储、`ORDER BY`、`LIMIT`、
-  算术运算、多行 `INSERT`、块注释、引号标识符、反斜杠转义、隐式类型转换。
+- **不在 v0.1，且本仓库不宣传这些能力**：`JOIN`、聚合、子查询、MVCC、网络服务、复制、
+  分页存储、`ORDER BY`、`LIMIT`、算术运算、多行 `INSERT`、块注释、引号标识符、
+  反斜杠转义、隐式类型转换。
 
 ## 快速上手
 
@@ -48,8 +54,27 @@ printf 'DELETE FROM users WHERE id = 1;\n' | $BIN --data-dir ./demo-db   # 或�
 
 `--data-dir` 省略时使用默认目录 `./geekdb-data`（相对当前工作目录），日志固定为
 `<data-dir>/geekdb.wal`；上面 `load.sql` 只是一个普通脚本文件（内容见
-[docs/quickstart.md](docs/quickstart.md) 第 6 节）。退出码：`0` 成功、
-`1` SQL/IO/打开恢复失败、`2` 命令行用法错误。
+[docs/quickstart.md](docs/quickstart.md) 第 6 节）。`--execute` / `--file` 可重复，
+并按命令行顺序在同一个会话内执行。退出码：`0` 成功、`1` SQL/IO/打开恢复失败、
+`2` 命令行用法错误。
+
+## 限制速览（实测，详见 docs/release-v0.1.md 第 4–6 节）
+
+- **内存**：数据全驻内存，引擎同时持有 `committed` 与 `working` 两份全量 Catalog；
+  每条变更语句再克隆一份作语句级快照，提交时又克隆 + 序列化整份快照，
+  即提交瞬间约为数据内存占用的 3–4 倍 + 一份 JSON 缓冲。`SELECT` 结果全量物化（无 `LIMIT`）。
+  恢复用 `fs::read` 一次读入**整个 WAL**，所以打开时的峰值内存跟日志总字节挂钩，
+  而不只跟当前数据量挂钩。无内存上限、无 OOM 保护、无跨进程加锁。
+- **日志增长**：每次提交写全量 Catalog 快照，无 checkpoint / 压缩 / 增量，日志单调增长；
+  `DELETE` 与 `ROLLBACK` 都不会让文件变小。实测同一份 1000 行数据：
+  1000 条自动提交 INSERT → `27,159,009` 字节（1001 帧，末帧 54,125 字节）；
+  同一个事务提交 1000 行 → `54,459` 字节（2 帧），两者相差**约 500 倍**。
+  **把变更打包进更少的显式事务是 v0.1 唯一可控的日志瘦身手段。**
+- **提交结果未知**：`COMMIT` 报错、进程被杀或回执缺失都**不等于**该事务没提交。
+  契约允许“已同步但响应前崩溃”后事务存在；`wal_sync_error`（注入的 `fsync` 失败）
+  同样已把整帧写进文件，重开后该事务会重新可见——CLI 打印的
+  “the failed statement was fully rolled back”只描述**当前进程内**的可见状态。
+  客户端必须按“结果未知”处理：重开数据库查询业务主键/幂等标记来判定，不要盲目重放。
 
 ## 模块进度
 
@@ -61,18 +86,23 @@ printf 'DELETE FROM users WHERE id = 1;\n' | $BIN --data-dir ./demo-db   # 或�
 | 存储原语 | `src/storage.rs` | 已实现（`3d0ff64`），`tests/storage.rs` 11 例 |
 | WAL 帧/恢复 | `src/wal.rs` | 已实现并被 engine 调用（`10630ca`、`ece73b0` 加 failpoint），`tests/wal.rs` 22 例 |
 | 执行引擎 | `src/engine.rs` | 已实现（`dd93b44` 表达式与变更、`ece73b0` 事务/恢复/故障态）；用例以 `--lib` 单元测试交付（默认 16 例，`--features failpoints` 22 例） |
-| facade 接线 | `src/lib.rs`（`Database`） | 已接线，`Database::{open, execute, execute_script}` 可用 |
+| facade 接线 | `src/lib.rs`（`Database`） | 已接线，`Database::{open, execute, execute_script, in_transaction, is_faulted}` 可用 |
 | CLI | `src/main.rs` | 已实现（`7817c12` + 返修 `0adfc4a`），`tests/cli.rs` 21 例 |
 | QA-SQL 验收 | `tests/acceptance_sql.rs` | **已合入**（`4854667`）：SQL、约束、三值逻辑、事务与重启可见性 11 例独立验收通过，记录见 `docs/acceptance.md` |
 | QA-RECOVERY 验收 | `tests/acceptance_recovery.rs` | **已合入**（`01b30bc`）：真实 CLI 子进程驱动四个中断点、截尾续写、损坏日志与故障态拒绝写入，带 `--features failpoints` 11 例（不带时 6 例）通过，记录见 `docs/recovery-acceptance.md` |
+| REVIEW | 评审意见与返修 | **部分完成**：SQL（`8aa8288`）、CLI（`0adfc4a`）、DOC 返修已合入；ENGINE / WAL 核心整体审查未完成，待办清单见 `docs/progress.md` 第 5 节 |
+| DOC | 用户手册、可执行例子、限制、验收记录、版本说明 | **已交付**（本任务）：`README.md`、`docs/quickstart.md`、`docs/progress.md`、`docs/release-v0.1.md` |
+| RELEASE | 最终规定验证、版本说明 | 待集成控制器执行；命令清单见 `docs/release-v0.1.md` 第 10 节 |
 
 ## 目录与入口
 
 ```
 Cargo.toml            依赖：serde / serde_json / crc32fast；可选 feature `failpoints`（edition 2024）
+LICENSE               MIT 许可证（v0.1 未改动）
 DEVELOPMENT_PLAN.md   范围、模块顺序、交付规则、验收标准
 spec/semantics.md     语义契约（词法、语法、三值逻辑、约束、事务、恢复、故障态）
 spec/interfaces.md    接口契约（模块职责与调用关系、公共类型、签名、WAL 字节格式、文件写入范围）
+docs/release-v0.1.md  版本说明：功能清单、内存/日志增长限制、提交结果未知语义、已验证范围
 docs/acceptance.md    QA-SQL 验收记录（覆盖矩阵、已确认缺陷、剩余限制）
 docs/recovery-acceptance.md  QA-RECOVERY 验收记录（中断点、变异测试、限制）
 docs/quickstart.md    CLI 快速上手（参数、建表/CRUD/事务/重启、错误与退出码，全部实际执行）
@@ -86,7 +116,7 @@ tests/                定向测试：acceptance_recovery / acceptance_sql / skel
 
 ## 构建与定向验证
 
-在基线提交 `50e6720` 上实测通过（rustc / cargo 1.100.1，Linux x86_64）：
+在基线提交 `f87b0c9` 上实测通过（rustc / cargo 1.100.1，Linux x86_64）：
 
 ```sh
 cargo build                                  # 通过
@@ -96,9 +126,9 @@ cargo test                                   # 169 例通过：lib 16 + acceptan
                                               #        + acceptance_sql 11 + cli 21
                                               #        + skeleton 10 + sql_parser 72
                                               #        + storage 11 + wal 22
-cargo test --features failpoints             # 180 例通过：lib 22（多出的 6 例为崩溃注入
-                                              #        驱动 4 个中断点 + 2 个子进程辅助）、
-                                              #        acceptance_recovery 11，其余同上
+cargo test --features failpoints             # 180 例通过（比不带 feature 多 11 例：
+                                              #   lib 16→22，来自 `src/engine.rs` 的 `engine_txn_failpoint_*`；
+                                              #   acceptance_recovery 6→11），其余目标同上
 cargo test --test acceptance_sql             # 11 例通过（QA-SQL）
 cargo test --test acceptance_recovery --features failpoints   # 11 例通过（QA-RECOVERY）
 ```
@@ -113,6 +143,7 @@ feature 门控用例中使用的辅助方法/字段被判定为 never used（`sr
 `#[cfg(test)]` 模块（`engine_sql`、`engine_txn`）交付，`tests/engine.rs`、
 `tests/transactions.rs` 均未创建（现有测试目标只有 acceptance_recovery / acceptance_sql /
 cli / skeleton / sql_parser / storage / wal；QA 契约本身并不要求 `tests/recovery.rs`）。
+等价命令是 `cargo test --lib`（16 例）与 `cargo test --features failpoints --lib`（22 例）。
 差异与影响记录在 `docs/progress.md` 第 3 节，交由 REVIEW / 集成控制器处置，文档不做粉饰。
 
 ## 已验收但仍有边界的场景
@@ -123,6 +154,7 @@ cli / skeleton / sql_parser / storage / wal；QA 契约本身并不要求 `tests
   因此该会话进入故障态并拒绝后续写入（`spec/semantics.md` 第 10 节），但重新打开后按第 9 节
   “完整且校验通过的帧必须恢复”，该事务仍会可见。这是已记录的行为；若要收紧为“同步失败的
   事务重开后必须消失”，需要修订契约并改 WAL/ENGINE（见 `docs/recovery-acceptance.md` 第 6 节）。
+  客户端侧的处理办法见上面“限制速览”的**提交结果未知**。
 - 残尾 < 22 字节的场景无法由现有触发点精确构造：QA-RECOVERY 在真实提交的日志尾部手写了
   7 个字节（帧本体仍由 CLI 真实提交产生）。
 - CLI 首错即停（`src/main.rs`），“故障态之后仍拒绝写入”无法在同一 CLI 进程里发第二条语句观察，
@@ -131,18 +163,20 @@ cli / skeleton / sql_parser / storage / wal；QA 契约本身并不要求 `tests
   用 `cargo test --test acceptance_recovery --features failpoints`（不带时只跑 6 例）。
 - QA-SQL 的“重启”是同进程内重新 `Database::open`（WAL 恢复路径）；CLI 级跨进程重启由
   `tests/cli.rs`（21 例）与 QA-RECOVERY 覆盖。
-- WAL 无 checkpoint / 压缩，每次提交写全量 Catalog 快照，日志单调增长。
-- REVIEW（ENGINE / WAL 核心实现审查）尚未开始；`src/wal.rs` 的 failpoints 模块注释与实现不符、
-  `tests/acceptance_recovery.rs` 的 3 条 dead-code 告警已列入 `docs/progress.md` 第 5 节。
+- 单进程单会话：对同一数据目录同时跑两个 `geekdb` 没有加锁协议，行为未定义且未测试。
+- REVIEW 待办的代码侧问题（DOC 岗位不改 `src/`）：`src/lib.rs:1` 残留已过期的
+  `TODO(ARCH)` 骨架注释、`src/wal.rs` failpoints 模块注释与实现不符、
+  `tests/acceptance_recovery.rs` 的 3 条 dead-code 告警；均已列入 `docs/progress.md` 第 5 节。
 
 ## 文档
 
 - [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) — 范围与协作流程
 - [spec/semantics.md](spec/semantics.md) — 语义契约
 - [spec/interfaces.md](spec/interfaces.md) — 接口契约
+- [docs/release-v0.1.md](docs/release-v0.1.md) — v0.1 版本说明（功能、限制、已验证范围）
 - [docs/quickstart.md](docs/quickstart.md) — CLI 快速上手（实际执行过的示例）
 - [docs/acceptance.md](docs/acceptance.md) — QA-SQL 验收记录
 - [docs/recovery-acceptance.md](docs/recovery-acceptance.md) — QA-RECOVERY 验收记录
 - [docs/progress.md](docs/progress.md) — 进度与验证记录
 
-采用 MIT 许可证（见 `LICENSE`）。团队监控控制台由独立私有仓库管理。
+采用 MIT 许可证（见 `LICENSE`，v0.1 未改动）。团队监控控制台由独立私有仓库管理。

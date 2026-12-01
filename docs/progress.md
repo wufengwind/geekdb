@@ -1,22 +1,22 @@
 # GeekDB v0.1 进度记录
 
-- 文档基线：任务分支 `task/237a83143753`（DOC 返修），起点提交 `091c559`；本轮开工后 main
-  前移为 `50e6720`（合入 QA-RECOVERY `01b30bc`），已将 main 并入任务分支，因此本文
-  描述的树与文档最终所在的 main 一致（`src/` 与 `Cargo.toml` 仍等同 `fe1d40f`）。
-- 本次更新由 DOC 任务编写，**只修改 `README.md`、`docs/quickstart.md` 与本文件的文档内容**
-  （另有一次将 main 并入任务分支的 merge，不引入代码改动），未动 `src/`、`tests/`、`spec/`，
+- 文档基线：main `f87b0c9`（= `50e6720`，含 QA-RECOVERY `01b30bc`，并已合入前两轮 DOC
+  `fa34a87` / `99388e8` / `1cbcb76`）；本文与 `README.md`、`docs/quickstart.md`、
+  `docs/release-v0.1.md` 描述的树与此一致（`src/` 与 `Cargo.toml` 仍等同 `fe1d40f`）。
+- 本次更新由 DOC 最终交付任务编写，**只改文档**：`README.md`、`docs/quickstart.md`、
+  本文件，以及新建的 `docs/release-v0.1.md`。未动 `src/`、`tests/`、`spec/`、`LICENSE`，
   未动 main、未推送。
-- 与上一版（基线 `fe1d40f`，交付提交 `fa34a87`）的区别：QA-SQL（`4854667`：
-  `tests/acceptance_sql.rs` 11 例 + `docs/acceptance.md`）与 QA-RECOVERY（`01b30bc`：
-  `tests/acceptance_recovery.rs` 11 例 + `docs/recovery-acceptance.md`）均已合入，
-  两项独立验收不再是缺口（派单里“标记故障验收仍进行中”写于 `01b30bc` 合入之前，
-  本文按当前树的事实更新，并在报告里标出这一偏离）；
-  本轮同时修正了评审提出的三处文档缺陷：三值逻辑示例与执行顺序脱节、第 3 节表格列名与
-  正文不符、`failpoints` 模块的 feature 语义描述有误。
+- 与上一版的区别：文档不再把 QA-RECOVERY 当作缺口（已合入），而是把基线、命令与实测
+  数字重新对到当前树；本轮另补上三块以前只有一句“无 checkpoint”的限制详节：**内存
+  限制**、**日志增长限制**、**提交结果未知语义**（均附本轮实测数字，见第 5 节）。
+  同时删除了已过期的模块状态描述（不再把已合入的实现写“待完成/未开始”，
+  REVIEW 改口径为“部分完成”）。
 - 结论口径：GeekDB 已可从 CLI 建表、增删改查、显式事务/自动提交、重启恢复已提交状态；
   SQL / 事务语义与故障恢复（进程中断、截尾续写、日志损坏、故障态拒绝写入）已分别由
-  QA-SQL 与 QA-RECOVERY 独立验收；尚未完成的是 REVIEW（核心实现审查）与 RELEASE。
-  进程中断验证仍不等同于真实断电验证。
+  QA-SQL 与 QA-RECOVERY 独立验收。仍未闭合的是 REVIEW（ENGINE / WAL 核心整体审查）与
+  RELEASE 的最终规定验证。进程中断验证仍不等同于真实断电验证。
+- **不宣传未实现能力**：JOIN、聚合、子查询、MVCC、网络服务、复制、分页存储均不在 v0.1，
+  四份文档只将其列为“不支持/未验收”。
 
 ## 1. 计划任务状态
 
@@ -30,9 +30,9 @@
 | CLI | 参数、SQL 输入、结果输出 | 已合入 | `7817c12` + 返修 `0adfc4a`（测试隔离到系统 temp，补仓库清洁断言） |
 | QA-SQL | 独立 SQL 与事务验收 | **已合入** | `4854667`（`tests/acceptance_sql.rs` 11 例，首次运行即全部通过）+ 验收记录 `docs/acceptance.md`；本轮复跑 `cargo test --test acceptance_sql` → 11 passed |
 | QA-RECOVERY | 重启/截断/校验失败/中断点验收 | **已合入** | `01b30bc`（`tests/acceptance_recovery.rs`：带 feature 11 例、不带 feature 6 例）+ 验收记录 `docs/recovery-acceptance.md`；本轮复跑两条命令均通过（第 4.2 节） |
-| REVIEW | 核心实现审查与修复 | 部分完成 | SQL（`8aa8288`）、CLI（`0adfc4a`）、DOC（本轮）各一轮返修已合入；前置的两项 QA 均已合入，ENGINE / WAL 核心整体评审可开始 |
-| DOC | 用户手册、可执行例子、限制、验收记录 | 进行中（本任务） | 本文件 + `README.md` + `docs/quickstart.md` |
-| RELEASE | 最终规定验证、版本说明 | 待开始 | 依赖全部任务合入 |
+| REVIEW | 核心实现审查与修复 | 部分完成 | SQL（`8aa8288`）、CLI（`0adfc4a`）、DOC（两轮返修 + 本轮）已合入；**ENGINE / WAL 核心整体审查仍未完成**，待办见第 5 节 |
+| DOC | 用户手册、可执行例子、限制、验收记录、版本说明 | **已交付（本任务）** | 本文件 + `README.md` + `docs/quickstart.md` + `docs/release-v0.1.md`（新增） |
+| RELEASE | 最终规定验证、版本说明 | 版本说明已就绪，验证待执行 | `docs/release-v0.1.md` 第 10 节给出集成控制器应跑的完整命令清单 |
 
 ## 2. 模块入口
 
@@ -55,8 +55,8 @@ parser 不依赖 storage/wal/engine，storage 不依赖 parser/wal/engine，wal 
 ## 3. 测试与用例清单
 
 用例数为对 `tests/*.rs` 与 `src/` 中 `#[test]` 的静态计数；下表给出测试目标、用例数、
-覆盖要点与定向命令，**表中每一条定向命令 DOC 都在基线 `50e6720` 上实际执行并通过**
-（逐条结果见第 4.2 节）。
+覆盖要点与定向命令，**表中每一条定向命令 DOC 都在基线 `f87b0c9` 上实际执行并通过**
+（逐条结果见第 4.2 / 4.3 节）。
 
 | 测试目标 | 用例数 | 覆盖要点 | 定向命令 |
 |---|---|---|---|
@@ -123,7 +123,7 @@ help: available test targets:
 | `4854667`（QA-SQL） | `cargo test --test acceptance_sql` → 11 passed（首次运行即全部通过，未删减断言）；详见 `docs/acceptance.md` |
 | `01b30bc`（QA-RECOVERY） | `cargo test --test acceptance_recovery --features failpoints` → 11 passed；不带 feature → 6 passed；全量 `cargo test` 与 `cargo test --features failpoints` 均通过；4 次变异注入均被捕获后已 `git checkout --` 还原；详见 `docs/recovery-acceptance.md` |
 
-### 4.2 本轮 DOC 返修复跑（基线 `50e6720`，rustc / cargo 1.100.1，Linux x86_64）
+### 4.2 上一轮 DOC 返修复跑（基线 `50e6720`，rustc / cargo 1.100.1，Linux x86_64）
 
 ```sh
 cargo build                                  # Finished，无告警
@@ -164,6 +164,30 @@ DOC 任务只**复跑**了既有测试（包括 QA-SQL 与 QA-RECOVERY 两个验
 没有修改 `src/` 或 `tests/`，也没有重做 `docs/recovery-acceptance.md` 第 4 节的变异测试；
 故障验收结论以该文件为凭，本文只记录复跑结果。
 
+### 4.3 本轮 DOC 最终交付的复跑与实测（基线 `f87b0c9`）
+
+上面 4.2 的命令在新基线重新执行，结果逐字一致：`cargo build`（无告警）、
+`cargo check --all-targets`（同样 3 条告警）、`cargo check --all-targets --features failpoints`
+（clean）、`cargo test` → **169 passed / 0 failed**、
+`cargo test --features failpoints` → **180 passed / 0 failed**、
+`cargo test --test acceptance_sql` → 11 passed、
+`cargo test --test acceptance_recovery --features failpoints` → 11 passed、
+`cargo test --test acceptance_recovery` → 6 passed。`docs/quickstart.md` 的全部示例
+也从全新数据目录按顺序重跑（表格、行数与 WAL 6284 字节均一致）。
+
+额外在本基线上实跑了四项（`src/` 未变，因此结论与 `50e6720` 等价）：
+
+| 实测填目 | 结果（debug 构建） |
+|---|---|
+| 日志增长：建表 + 10 / 100 / 200 / 1000 条自动提交 INSERT | WAL 6,451 / 294,905 / 1,119,805 / 27,159,009 字节（帧数 11 / 101 / 201 / 1001，末帧 839 / 5,522 / 10,922 / 54,125） |
+| 同样 1000 行装进**一个事务** | WAL 54,459 字节（2 帧）→ 与上行相差 **约 500 倍** |
+| 内存：新进程打开 + `SELECT *` 全表 | 27 MB 日志 → 峰值 RSS 28,944 kB / 0.61 s（release 28,672 kB / 0.10 s）；54 KB 日志 → 3,024 kB / 0.00 s |
+| 单事务写入量级（2k / 5k / 10k / 20k 行） | RSS 5,108 / 9,308 / 16,236 / 30,412 kB；墙钟 0.32 / 1.86 / 7.25 / 29.77 s |
+| 四个中断点的客户端可见行为（`--features failpoints` 二进制） | `wal_mid_write`→SIGABRT(134)、事务不存在、日志 719→556 字节（截回上一完整帧边界）且可续写；`after_wal_sync`（WAL 883 字节）/ `before_commit_response`（自动提交场景）→SIGABRT、事务存在；`wal_sync_error`→退出码 1 + `I/O error`、无 `committed` 回执，日志 892 字节，**重开后该事务存在** |
+
+以上数字与 transcript 均已写入 `docs/release-v0.1.md`（第 4–6 节）与 `docs/quickstart.md`
+（第 6、8 节）；实测数据目录全部建在系统临时目录，仓库内无 `geekdb-data/` 与 `*.wal` 残留。
+
 ## 5. 已知限制
 
 - 故障验收已由 QA-RECOVERY 交付（`01b30bc`，带 feature 11 例），但其已声明的限制仍成立：
@@ -180,21 +204,44 @@ DOC 任务只**复跑**了既有测试（包括 QA-SQL 与 QA-RECOVERY 两个验
 - `src/wal.rs` 第 19–23 行的模块注释与实现不符（写着“These are compiled only when the
   `failpoints` feature is enabled”，实际只有 `active()` 被 `cfg` 包住，`failpoints` 模块本身
   始终编译）；属代码注释问题，DOC 不改 `src/`，转给 REVIEW。
-- 单进程单会话：对一个数据目录同时只跑一个 `geekdb`，v0.1 无跨进程加锁协议。
+- `src/lib.rs:1` 仍保留 `// TODO(ARCH): skeleton phase allows; remove as module implementations
+  land.`，而各模块均已实现并被调用，该注释已过期。同为代码侧内容，DOC 不改，记此供 REVIEW
+  处理（本任务已将**文档侧**的过期状态描述更新到当前事实：不再有任何地方把已合入的模块
+  写成骨架/待完成）。
+- **内存限制**（本轮实测，详表见 `docs/release-v0.1.md` 第 4 节）：数据全驻内存且无上限、
+  无 OOM 保护；引擎常驻两份全量 Catalog，提交瞬间额外分语句快照/提交快照/序列化缓冲（约
+  3–4 份）；`SELECT` 全量物化；恢复用 `fs::read` 读入整个 WAL，因此峰值内存跟日志总字节
+  挂钩（27 MB 日志 → 28,944 kB RSS）；单帧 `payload_len` 为 `u32`（超约 4 GiB 报
+  `internal`，未实测触发）；单事务插入耗时随行数近似平方增长（无索引，线性扫描）。
+- **日志增长限制**（本轮实测）：每次提交写全量快照，无 checkpoint/压缩/增量，`DELETE` /
+  `ROLLBACK` 不释放空间；1000 条自动提交 INSERT → 27,159,009 字节，而同样 1000 行一个事务
+  → 54,459 字节（约 500 倍）。v0.1 控制日志体积的唯一手段是减少提交次数。
+- **提交结果未知（客户端语义）**：`COMMIT` 报错 / 回执缺失 / 进程被杀都**不蕴含**事务未提交；
+  实测 `wal_sync_error`（会话以退出码 1 结束、未回报 committed）后新进程仍能看到该事务，
+  `after_wal_sync` 与 `before_commit_response` 崩溃后同样已提交；CLI 那行“the failed statement
+  was fully rolled back”只描述当前进程可见状态。v0.1 无事务令牌/幂等键，因此客户端必须
+  重开数据库核对而非盲目重放（四个中断点矩阵与 transcript 见 `docs/release-v0.1.md` 第 6 节）。
+- 单进程单会话：对一个数据目录同时只跑一个 `geekdb`，v0.1 无跨进程加锁协议
+  （`Wal::open` 不做文件锁），并发行为未定义且未测试。
 - 无交互式 REPL：终端下既无 `--execute` 也无 `--file`、且 stdin 是终端时报用法错误（退出码 2）。
 - WAL 每次提交写全量 Catalog 快照，无 checkpoint / 压缩，日志随提交单调增长。
 - SQL 层限制（v0.1 设计内）：无 JOIN、聚合、子查询、`ORDER BY`、`LIMIT`、算术运算、
   多行 `INSERT`、块注释、引号标识符、反斜杠转义、隐式类型转换；`UPDATE`/`INSERT` 右值只允许字面量。
 - `TEXT` 值原样打印：含换行的文本会跨行显示、破坏表格边框对齐。
 - ENGINE 验收入口与 `spec/interfaces.md` 第 8 节字面命令不一致（第 3 节缺口条目）。
+
 ## 6. 下一步（依赖顺序 ARCH → SQL ∥ STORE → WAL → ENGINE → CLI → QA → REVIEW → DOC → RELEASE）
 
 1. ~~QA-SQL~~ 已合入（`4854667`，11 例通过，记录见 `docs/acceptance.md`）。
 2. ~~QA-RECOVERY~~ 已合入（`01b30bc`，带 feature 11 例 / 不带 feature 6 例，记录见
-   `docs/recovery-acceptance.md`）；本轮已在基线 `50e6720` 上复跑两条命令确认。
+   `docs/recovery-acceptance.md`）；本轮已在基线 `f87b0c9` 上复跑两条命令确认。
 3. REVIEW（对 QA 的依赖已解除）：对 `dd93b44`、`ece73b0`、`10630ca` 绑定提交做核心实现审查与
-   修复；可顺带处理 `src/wal.rs` 的 failpoints 注释与 `tests/acceptance_recovery.rs` 的
-   3 条 dead-code 告警（第 5 节），并裁定 `spec/interfaces.md` 第 8 节 ENGINE 入口口径。
-4. DOC：本文件与 `README.md`、`docs/quickstart.md` 已按两项 QA 合入后的事实更新为
-   “已独立验收”；若 REVIEW 改动 `src/`，DOC 需重新复跑本节命令并校对示例输出与 WAL 字节数。
-5. RELEASE：在最新 main 上执行规定验证命令并出版本说明。
+   修复；可顺带处理三处代码侧遗留（第 5 节）：`src/lib.rs:1` 的过期 `TODO(ARCH)` 注释、
+   `src/wal.rs` 的 failpoints 注释与实现不符、`tests/acceptance_recovery.rs` 的 3 条 dead-code
+   告警；并裁定 `spec/interfaces.md` 第 8 节 ENGINE 入口口径；若对“提交结果未知”要求更严格
+   （如同步失败的事务重开必须消失），需先修订 `spec/semantics.md` 再改 WAL/ENGINE。
+4. ~~DOC~~ 本任务已交付最终文档：`README.md`、`docs/quickstart.md`、`docs/progress.md` 与
+   新建的 `docs/release-v0.1.md`。若 REVIEW 改动 `src/`，DOC 需重新复跑第 4 节命令并
+   校对示例输出与 WAL 字节数（包括第 4.3 节的内存/日志实测表）。
+5. RELEASE：在最新 main 上执行 `docs/release-v0.1.md` 第 10 节的命令清单，并将该文件从
+   “候选版本说明”改为正式发布说明（补上最终发布提交与 tag）。
