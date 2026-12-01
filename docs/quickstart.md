@@ -1,8 +1,25 @@
 # GeekDB v0.1 快速上手（CLI）
 
-本文所有命令与输出都是在 `main` 分支的当前提交上**实际执行**得到的（Rust 1.100.1，
-Linux x86_64，`cargo build` 产出的 `target/debug/geekdb`）。示例数据目录用
-`./quickstart-db`，建在临时工作目录里，结尾会删除。
+本文的命令与输出都是在当前基线提交 `50e6720`（含 ARCH / SQL / STORE / WAL / ENGINE / CLI /
+QA-SQL / QA-RECOVERY 八次合入）上**实际执行**得到的：rustc / cargo 1.100.1，Linux x86_64，
+`cargo build` 产出的 `target/debug/geekdb`（QA-SQL 与 QA-RECOVERY 两次合入只新增 `tests/`
+与 `docs/`，`src/` 与 `Cargo.toml` 自 `fe1d40f` 以来未变，因此下列 CLI 行为与输出仍适用）。
+示例数据目录用 `./quickstart-db`，建在临时工作目录里，结尾会删除。
+
+> **请按章节顺序执行**：第 4 节起的所有示例共用同一个 `./quickstart-db`，后面的表格、
+> 行数与 WAL 字节数都是这个顺序的实际结果；跳着执行会得到不同的行数。
+
+> 本文覆盖的是**日常使用路径**：建表、增删改查、事务、重启恢复、错误与退出码。
+> SQL 与事务语义（含三值逻辑、约束、语句原子性、提交/回滚/读己之写、重启可见性）
+> 已由 QA-SQL 独立验收：`tests/acceptance_sql.rs` 11 例，结果与覆盖矩阵见
+> [`acceptance.md`](acceptance.md)。
+> **故障验收（进程中断、截断尾帧、日志损坏、故障态拒绝写入）已由 QA-RECOVERY 独立验收**：
+> `tests/acceptance_recovery.rs` 以**真实 CLI 子进程** + `--features failpoints` 的真实触发点
+> （`wal_mid_write` / `after_wal_sync` / `before_commit_response` / `wal_sync_error`）驱动，
+> 11 例通过（不带 feature 时只编译运行 6 例非中断用例），证据与限制见
+> [`recovery-acceptance.md`](recovery-acceptance.md)。
+> 仍然成立的限制：**进程中断不等于真实断电**（`abort()` 后写入的字节仍由内核落盘），
+> 且中断类用例必须带 `--features failpoints` 才会编译。详见第 8 节。
 
 ## 1. 构建
 
@@ -43,13 +60,109 @@ is taken as the value.
 
 - **数据目录**：`--data-dir PATH`，目录不存在会自动创建，日志固定为 `PATH/geekdb.wal`。
   不给这个选项时使用**默认目录 `./geekdb-data`**（相对当前工作目录），不是隐藏内存模式。
+  `--data-dir` 只能给一次，值不能为空。
 - **三种输入**：`--execute SQL`（恰好一条语句，可带结尾 `;`）、`--file PATH`（脚本）、
   两者都不给且 stdin 不是终端时读取**整个 stdin 作为脚本**（空 stdin 是合法的空操作）。
   `--execute` 与 `--file` 可以重复并**按命令行顺序在同一个会话里执行**，
   后面的输入能看到前面的写入。
 - 多条语句请放进 `--file` 或 stdin；`--execute` 传多条会按契约报 `syntax error`。
+- 选项值可以分开写（`--file script.sql`）也可以附着写（`--file=script.sql`）。
+  **值本身以 `-` 开头时必须用附着形式**，否则它会被当成上一条选项的值：
 
-## 3. 建表、写入与查询
+  ```sh
+  $ $BIN --data-dir ./quickstart-db --execute --file
+  error: --execute: syntax error: empty input: expected exactly one statement
+  ```
+
+  （`--file` 被当作 `--execute` 的 SQL，`--file` 是词法上的行注释，于是输入为空。）
+
+## 3. SQL 支持范围
+
+语法（`spec/semantics.md` 第 2 节，与实现一致）：
+
+```
+statement     := create_table | insert | select | update | delete | begin | commit | rollback  [";"]
+create_table  := CREATE TABLE ident "(" column_def ("," column_def)* ")"
+column_def    := ident type_name [PRIMARY KEY] [NOT NULL]        -- 约束顺序不限，各至多一次
+type_name     := BIGINT | BOOLEAN | TEXT
+insert        := INSERT INTO ident ["(" ident ("," ident)* ")"] VALUES "(" literal ("," literal)* ")"
+select        := SELECT ("*" | ident ("," ident)*) FROM ident [WHERE expr]
+update        := UPDATE ident SET ident "=" literal ("," ident "=" literal)* [WHERE expr]
+delete        := DELETE FROM ident [WHERE expr]
+expr          := 比较 / AND / OR / NOT / IS [NOT] NULL，优先级 OR < AND < NOT < 比较
+literal       := integer | 'string' | TRUE | FALSE | NULL
+```
+
+- 关键字与标识符大小写不敏感，标识符规范化为小写；整数是 `i64` 十进制，可带前导负号；
+  字符串用单引号，内部单引号写成两个连续单引号；`--` 起行注释；`<>` 与 `!=` 等价。
+- 省略列清单时按 schema 顺序给出全部列；给出列清单时未覆盖的可空列写入 `NULL`。
+- `UPDATE` / `INSERT` 的右值**只允许字面量**，不允许表达式。
+- 不支持：`JOIN`、聚合、子查询、`ORDER BY`、`LIMIT`、`GROUP BY`、算术运算、多行 `INSERT`、
+  块注释、引号标识符、反斜杠转义、隐式类型转换、别名 `AS`。
+
+下面这段脚本用 `--file` 实际执行（`demo.sql`，数据目录 `./db` 全新）：
+
+```sh
+$ cat > demo.sql <<'EOF'
+-- 行注释以两个连字符开头，到行尾结束
+CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, active BOOLEAN);
+-- 列清单只给部分列时，未给出的可空列写入 NULL
+INSERT INTO users (id) VALUES (10);
+-- 字符串里的单引号写成两个连续单引号；整数字面量可为负数
+INSERT INTO users (id, name, active) VALUES (-3, 'O''Brien', TRUE);
+SELECT * FROM users;
+SELECT id, name FROM users WHERE id <> 10;
+UPDATE users SET name = 'pen', active = FALSE WHERE id = -3;
+SELECT * FROM users WHERE active IS NOT NULL;
+DELETE FROM users WHERE id = 10;
+EOF
+
+$ $BIN --data-dir ./db --file demo.sql
+table created
+1 row(s) affected
+1 row(s) affected
++----+---------+--------+
+| id | name    | active |
++----+---------+--------+
+| 10 | NULL    | NULL   |
+| -3 | O'Brien | TRUE   |
++----+---------+--------+
+(2 rows)
++----+---------+
+| id | name    |
++----+---------+
+| -3 | O'Brien |
++----+---------+
+(1 row)
+1 row(s) affected
++----+------+--------+
+| id | name | active |
++----+------+--------+
+| -3 | pen  | FALSE  |
++----+------+--------+
+(1 row)
+1 row(s) affected
+```
+
+（最后一条 `1 row(s) affected` 属于脚本结尾的 `DELETE FROM users WHERE id = 10;`。
+`SELECT * FROM users` 的行序是物理插入顺序 `10, -3`，`UPDATE` 只原位替换不移行。）
+
+不支持的写法会明确报错（每条都是新进程实测）：
+
+```sh
+$ $BIN --data-dir ./db --execute "SELECT COUNT(*) FROM users"
+error: --execute: syntax error: expected keyword FROM
+$ $BIN --data-dir ./db --execute "SELECT id FROM users WHERE id = 1 GROUP BY id"
+error: --execute: syntax error: expected exactly one statement: found trailing input or additional statements
+$ $BIN --data-dir ./db --execute "SELECT * FROM users u WHERE u.id = 1"
+error: --execute: syntax error: illegal character: '.'
+$ $BIN --data-dir ./db --execute "INSERT INTO users VALUES (20, 'a'), (21, 'b')"
+error: --execute: syntax error: expected exactly one statement: found trailing input or additional statements
+$ $BIN --data-dir ./db --execute "SELECT id AS x FROM users"
+error: --execute: syntax error: expected keyword FROM
+```
+
+## 4. 建表、写入与查询
 
 ```sh
 $ BIN=./target/debug/geekdb
@@ -80,6 +193,18 @@ $ printf "INSERT INTO users (id, name, active) VALUES (3, 'bob', TRUE);\n\
 (3 rows)
 ```
 
+`SELECT` 也可以只取部分列、重复列名，并用主键等值过滤：
+
+```sh
+$ $BIN --data-dir ./quickstart-db --execute "SELECT id, name, id FROM users WHERE id = 2"
++----+------+----+
+| id | name | id |
++----+------+----+
+| 2  | NULL | 2  |
++----+------+----+
+(1 row)
+```
+
 输出约定：
 
 | 语句 | 输出 |
@@ -89,35 +214,46 @@ $ printf "INSERT INTO users (id, name, active) VALUES (3, 'bob', TRUE);\n\
 | `CREATE TABLE` | `table created` |
 | `BEGIN` / `COMMIT` / `ROLLBACK` | `transaction started` / `committed` / `rolled back` |
 
-结果为空时仍然打印列名，例如 `(0 rows)`；`UPDATE` 的 affected 是 WHERE 命中行数
-（新值等于旧值也计数）；行序就是物理插入顺序（v0.1 无 `ORDER BY`）。
+结果为空时仍然打印列名（实测 `SELECT * FROM users WHERE id = 999` → 表头 + `(0 rows)`）；
+`UPDATE` 的 affected 是 WHERE 命中行数（新值等于旧值也计数）；行序就是物理插入顺序，
+`UPDATE` 原位替换不移行、`DELETE` 保持其余行相对顺序（v0.1 无 `ORDER BY`）。
 
-## 4. 显式事务（一个会话内）
-
-`BEGIN`/`COMMIT` 只有在同一个进程里才有意义，用多个 `--execute` 串起来：
+下面再补一行 `active` 为 `NULL` 的记录（列清单省略 `active`，该列可空 → 写入 `NULL`），
+三值逻辑的例子基于这 4 行：
 
 ```sh
-$ $BIN --data-dir ./quickstart-db \
-    --execute "BEGIN" \
-    --execute "INSERT INTO users (id, name, active) VALUES (4, 'carol', NULL)" \
-    --execute "SELECT id, name FROM users WHERE id = 4" \
-    --execute "COMMIT"
-transaction started
+$ $BIN --data-dir ./quickstart-db --execute "INSERT INTO users (id, name) VALUES (4, 'carol')"
 1 row(s) affected
-+----+-------+
-| id | name  |
-+----+-------+
-| 4  | carol |
-+----+-------+
-(1 row)
-committed
+
+$ $BIN --data-dir ./quickstart-db --execute "SELECT * FROM users"
++----+--------+--------+
+| id | name   | active |
++----+--------+--------+
+| 1  | alice! | TRUE   |
+| 2  | NULL   | FALSE  |
+| 3  | bob    | TRUE   |
+| 4  | carol  | NULL   |
++----+--------+--------+
+(4 rows)
 ```
 
-事务内可读己之写；把最后一个 `--execute "COMMIT"` 换成 `--execute "ROLLBACK"`
-则输出 `rolled back`，该行不会进入 WAL，也不会被后续进程看到。
+三值逻辑：只有求值为 `TRUE` 的行才算命中，`FALSE` 与 `NULL` 都不命中。所以第 2 行
+（`active = FALSE`）与第 4 行（`active = NULL`）都被排除：
 
-三值逻辑示例：第 4 行 `active IS NULL`，因此下面这条查询不返回它
-（`active = TRUE` 求值为 `NULL`，视为不命中）：
+```sh
+$ $BIN --data-dir ./quickstart-db --execute "SELECT id, name FROM users WHERE active = TRUE"
++----+--------+
+| id | name   |
++----+--------+
+| 1  | alice! |
+| 3  | bob    |
++----+--------+
+(2 rows)
+```
+
+`OR` 也只是三值或，不会因为“不是 FALSE”就命中。下面这条查询**仍然不返回第 4 行**：
+第 4 行的 `active = TRUE` 求值为 `NULL`，`name IS NULL` 求值为 `FALSE`，
+`NULL OR FALSE = NULL` → 不命中。第 2 行则命中，因为它的 `name IS NULL` 为 `TRUE`：
 
 ```sh
 $ $BIN --data-dir ./quickstart-db \
@@ -132,7 +268,81 @@ $ $BIN --data-dir ./quickstart-db \
 (3 rows)
 ```
 
-## 5. SQL 文件与持久化（新进程恢复）
+（三值逻辑语义本身由 QA-SQL 的
+`tests/acceptance_sql.rs::where_uses_three_valued_logic`（库 API 级，含 AND/OR/NOT 全真值表）
+独立验收；上面是它在 CLI 上的可观察结果。）
+
+BOOLEAN 不能参与大小比较：
+
+```sh
+$ $BIN --data-dir ./quickstart-db --execute "SELECT id FROM users WHERE active < TRUE"
+error: --execute: invalid operation: Lt is not supported for BOOLEAN
+note: the failed statement was fully rolled back; earlier statements in this session stay applied
+```
+
+## 5. 显式事务（一个会话内）
+
+`BEGIN`/`COMMIT` 只有在同一个进程里才有意义，用多个 `--execute` 串起来
+（第 4 节已经提交了 `id = 4`，这里插入新的 `id = 5`）：
+
+```sh
+$ $BIN --data-dir ./quickstart-db \
+    --execute "BEGIN" \
+    --execute "INSERT INTO users (id, name, active) VALUES (5, 'dave', NULL)" \
+    --execute "SELECT id, name FROM users WHERE id = 5" \
+    --execute "COMMIT"
+transaction started
+1 row(s) affected
++----+------+
+| id | name |
++----+------+
+| 5  | dave |
++----+------+
+(1 row)
+committed
+```
+
+- 事务内**读己之写**：上面的 `SELECT` 看到尚未提交的第 5 行。
+- `ROLLBACK` 丢弃事务内的全部修改，只改内存、不写 WAL：
+
+  ```sh
+  $ $BIN --data-dir ./quickstart-db \
+      --execute "BEGIN" --execute "DELETE FROM users WHERE id = 1" \
+      --execute "ROLLBACK" --execute "SELECT id FROM users WHERE id = 1"
+  transaction started
+  1 row(s) affected
+  rolled back
+  +----+
+  | id |
+  +----+
+  | 1  |
+  +----+
+  (1 row)
+  ```
+
+- 事务内某条语句出错，只回滚**该条语句**的修改，事务本身保持活动（契约见
+  `spec/semantics.md` 第 6 节，用例
+  `engine::engine_txn::engine_txn_statement_error_rolls_back_only_that_statement_and_keeps_transaction`）。
+  注意 CLI 在第一条失败的语句处就不再处理后续输入（进程以 1 退出），因此“出错后继续在同一个
+  事务里执行后续语句”只能通过库 API（`Database::execute`）观察：
+
+  ```sh
+  $ $BIN --data-dir ./quickstart-db \
+      --execute "BEGIN" \
+      --execute "INSERT INTO users (id, name, active) VALUES (1, 'dup', TRUE)" \
+      --execute "COMMIT"
+  transaction started
+  error: --execute: primary key violation on users: duplicate key BigInt(1)
+  note: the failed statement was fully rolled back; earlier statements in this session stay applied
+  ```
+
+  （`COMMIT` 未执行，因此没有 `committed` 输出，退出码 1；`users` 表的数据未被破坏，
+  下一次进程的 `SELECT` 仍能看到原有 5 行 `1, 2, 3, 4, 5`，没有重复的 `id = 1`。）
+- 没有活动事务时 `COMMIT`/`ROLLBACK` 报 `no active transaction`；事务里再 `BEGIN` 报
+  `transaction already active`；两者都不改变状态。
+- 不给 `BEGIN` 时每条变更语句自动提交（自成隐式事务），这是默认工作方式。
+
+## 6. SQL 文件与重启恢复
 
 ```sh
 $ cat > load.sql <<'EOF'
@@ -157,8 +367,8 @@ $ $BIN --data-dir ./quickstart-db --execute "SELECT * FROM orders"   # 完全新
 (1 row)
 ```
 
-未提交的事务不会被恢复：进程 1 里 `BEGIN` + `INSERT` 而不 `COMMIT`，
-进程 2 看不到该行（`ROLLBACK` 或未闭合事务都只在内存里）：
+重启后只能看到**已提交**的状态。进程 1 里 `BEGIN` + `INSERT` 而不 `COMMIT`，进程 2 看不到该行
+（未闭合事务只存在于内存，从不写 WAL）：
 
 ```sh
 $ $BIN --data-dir ./quickstart-db \
@@ -175,17 +385,51 @@ $ $BIN --data-dir ./quickstart-db --execute "SELECT * FROM orders"
 (1 row)
 ```
 
-数据目录里只有一个追加日志（字节数随提交次数变化）：
+数据目录里只有一个追加日志（到上面这一步共 11 次提交：第 4 节 6 次、第 5 节 1 次、
+`load.sql` 4 次；帧大小随 Catalog 快照增长，不按顺序执行会得到不同的字节数。本文这一轮
+实际是 6284 字节）：
 
 ```sh
 $ ls -l quickstart-db
 total 8
--rw------- 1 root root 5581 12月  1 17:33 geekdb.wal
+-rw------- 1 root root 6284 12月  1 17:58 geekdb.wal
 ```
 
-清理示例目录：`rm -rf ./quickstart-db ./load.sql`。
+日志帧格式见 `spec/interfaces.md` 第 5 节；每次提交写**全量 Catalog 快照**，
+v0.1 没有 checkpoint / 压缩，日志单调增长。
 
-## 6. 错误与退出码
+**重启恢复的验收状态（如实说明）**：
+
+- 已验证（独立验收）：上例这种干净关闭后的重启恢复、以及“只恢复已提交状态”的语义
+  既有 `tests/cli.rs` 的 CLI 级用例
+  （`committed_data_survives_new_processes`、
+  `uncommitted_transaction_is_not_recovered_by_new_process`、`rollback_discards_changes_within_session`），
+  也有 QA-SQL 的 `tests/acceptance_sql.rs::only_committed_state_is_visible_after_restart`、
+  `deleting_all_rows_keeps_the_table_across_restart`（库 API 级：关闭并重新打开 `Database`）。
+- 已验证（独立验收）：`BEGIN`/`COMMIT`/`ROLLBACK`、读己之写、事务内语句错误后事务仍可用、
+  多行变更的语句原子性由 `tests/acceptance_sql.rs` 覆盖，记录在 `docs/acceptance.md`。
+- 已验证（独立验收）：写帧中途崩溃留下的残缺尾帧被忽略并截去后能继续写入并再次恢复、
+  `sync` 完成后应用前崩溃、应用后响应前崩溃（允许事务存在）、完整帧比特翻转报
+  `WalCorrupted` 且不改动文件、中间帧损坏报错、`frame_len` 损坏不得误判为截尾——
+  由 QA-RECOVERY 的 `tests/acceptance_recovery.rs` 以真实 CLI 子进程验收（11 例，
+  `cargo test --test acceptance_recovery --features failpoints`），记录在
+  `docs/recovery-acceptance.md`；模块级证据另有 `tests/wal.rs`（22 例）与
+  `src/engine.rs` 的 `--features failpoints` 用例。
+- 打开损坏日志时 CLI 的行为：帧头 magic 不匹配必须报错由 `tests/wal.rs::bad_magic_fails`
+  覆盖（模块级），完整帧载荷比特翻转与中间帧损坏由 QA-RECOVERY 的 CLI 级用例覆盖；
+  本轮 DOC 另在基线上手工复验过一次（报错后 `geekdb.wal` 仍是 64 字节，未截断也未重写）：
+
+  ```sh
+  $ mkdir -p broken-db && head -c 64 /dev/zero > broken-db/geekdb.wal
+  $ $BIN --data-dir ./broken-db --execute "SELECT * FROM orders"
+  error: cannot open database in './broken-db': WAL corrupted: bad frame magic 0x00000000, expected 0x4745454B
+  $ echo $?
+  1
+  ```
+
+- 进程中断验证不等于真实断电验证。
+
+## 7. 错误与退出码
 
 SQL 错误与 I/O 错误一律写 stderr 并以非零码退出（不会被静默跳过）：
 
@@ -222,9 +466,31 @@ $ $BIN --data-dir ./quickstart-db --file missing.sql
 error: cannot read SQL file 'missing.sql': No such file or directory (os error 2)
 $ echo $?
 1
+```
 
+用法错误退出码为 2，并在错误行之后追加一行提示（原样输出，见下面示例的 `try` 行）：
+
+```sh
 $ $BIN --bogus
 error: unknown option: --bogus
+try `geekdb --help`
+$ echo $?
+2
+
+$ $BIN --data-dir ./quickstart-db --data-dir ./other
+error: --data-dir may only be given once
+try `geekdb --help`
+$ echo $?
+2
+
+$ $BIN --data-dir
+error: option --data-dir requires a value
+try `geekdb --help`
+$ echo $?
+2
+
+$ $BIN --data-dir ./quickstart-db --execute "   "
+error: --execute requires non-empty SQL
 try `geekdb --help`
 $ echo $?
 2
@@ -250,17 +516,16 @@ $ echo $?
 1
 ```
 
-WAL 损坏时打开失败并报错（不会用截断掩盖已提交事务）：
+收尾删除示例产生的东西（数据目录、脚本文件），临时工作目录回到空（只剩 `.` 与 `..`）：
 
 ```sh
-$ mkdir -p broken-db && head -c 64 /dev/zero > broken-db/geekdb.wal
-$ $BIN --data-dir ./broken-db --execute "SELECT 1"
-error: cannot open database in './broken-db': WAL corrupted: bad frame magic 0x00000000, expected 0x4745454B
-$ echo $?
-1
+$ rm -rf ./quickstart-db ./broken-db ./db ./demo.sql ./load.sql
+$ ls -a
+.
+..
 ```
 
-## 7. 已知限制
+## 8. 已知限制
 
 - 单进程单会话：一次只对一个数据目录运行一个 `geekdb`，v0.1 没有跨进程加锁协议。
 - 没有交互式 REPL：终端里既不 `--execute` 也不 `--file`、又没有管道输入时，
@@ -269,13 +534,38 @@ $ echo $?
   （值本身不会被转义或截断）。
 - 无 `ORDER BY`/`LIMIT`/`JOIN`/聚合/子查询/算术运算/多行 `INSERT`（见 `spec/semantics.md` §0）。
 - WAL 每次提交写全量 Catalog 快照，无 checkpoint/压缩。
-- 进程中断/截尾恢复的验证不等于真实断电验证。
+- 故障验收已由 QA-RECOVERY 交付：进程中断三个关键点、截尾续写、完整帧/中间帧损坏、
+  `frame_len` 损坏与故障态拒绝写入均由 `tests/acceptance_recovery.rs`（11 例）+ `tests/wal.rs`
+  覆盖，记录在 `docs/recovery-acceptance.md`；其已声明的限制仍成立：中断用 `abort()` 模拟、
+  **不等于真实断电验证**；`wal_sync_error` 是注入的 sync 失败而非崩溃（重开后完整帧仍会恢复）；
+  残尾 < 22 字节的用例是手写尾部字节（帧本体仍由 CLI 真实提交）；CLI 首错即停，所以“故障态后
+  在同一会话继续发第二条语句”只能由库 API 子进程观察。QA-SQL / QA-RECOVERY 均已合入；
+  REVIEW（核心实现审查）与 RELEASE 未开始。
 
-## 8. 定向验证
+## 9. 定向验证
+
+本任务（DOC 返修）在基线 `50e6720` 上实际执行的命令与结果：
 
 ```sh
-cargo test --test cli
+cargo build                                  # 通过，无告警
+cargo check --all-targets                    # 3 条 dead-code 告警（见下）
+cargo check --all-targets --features failpoints   # clean，无告警
+cargo test                                   # 169 passed：lib 16 + acceptance_sql 11 +
+                                             #   acceptance_recovery 6 + cli 21 + skeleton 10 +
+                                             #   sql_parser 72 + storage 11 + wal 22
+cargo test --features failpoints             # 180 passed：lib 22、acceptance_recovery 11，
+                                             #   其余同上
+cargo test --test cli                        # 21 passed
+cargo test --test acceptance_sql             # 11 passed
+cargo test --test acceptance_recovery --features failpoints    # 11 passed
 ```
+
+`cargo check --all-targets`（不带 `failpoints`）现在有 3 条告警，全部来自
+`tests/acceptance_recovery.rs`：仅在 `#[cfg(feature = "failpoints")]` 用例里使用的辅助方法
+与字段（`DataDir::wal_len`、`CliRun::expect_crashed_at`、`PartialFrame` 的
+`offset/txn_id/declared/available`）在不带 feature 时被判定为 never used；带 feature 时为
+0 告警，`src/` 本身无告警。DOC 不改 `tests/`，该条目已记入 `docs/progress.md` 第 5 节，
+供 QA-RECOVERY / REVIEW 处理。
 
 `tests/cli.rs` 为每个用例在系统临时目录（`std::env::temp_dir()`）下建独立工作区，
 并把它作为子进程的当前目录，因此即使用例不传 `--data-dir`，默认目录 `geekdb-data`
@@ -288,9 +578,35 @@ cargo test --test cli
 缺失/目录/非 UTF-8 脚本文件的 I/O 错误、损坏 WAL 打开失败、默认数据目录 `./geekdb-data`
 的创建与复用、用法错误退出码 2。
 
+`spec/interfaces.md` 第 8 节列的两个 QA 入口（`acceptance_sql`、`acceptance_recovery`）现在都
+可执行并通过；但中断类用例只在 `--features failpoints` 下编译，因此恢复验收必须带该 feature。
+仍然缺失的是 ENGINE 的字面入口：
+
+```sh
+$ cargo test --test engine
+error: no test target named `engine` in default-run packages
+help: available test targets:
+    acceptance_recovery
+    acceptance_sql
+    cli
+    skeleton
+    sql_parser
+    storage
+    wal
+```
+
+另注：`spec/interfaces.md` 第 8 节为 ENGINE 写的
+`cargo test --test engine --test transactions` 也执行不了：cargo 报
+“no test target named `engine`”，并只列出上面那 7 个测试目标。
+原因是 ENGINE 的用例交付在 `src/engine.rs` 的 `#[cfg(test)]` 模块里，
+对应命令是 `cargo test --lib` 与 `cargo test --features failpoints --lib`。
+`tests/recovery.rs` 从来不在契约里（QA 只要求 `acceptance_sql` 与 `acceptance_recovery`），
+上一版文档把它列为“未交付”属误记，本版已删除该说法。
+
 其它模块入口见 `spec/interfaces.md` §8；全量回归：
 
 ```sh
 cargo check --all-targets
 cargo test
+cargo test --features failpoints
 ```
