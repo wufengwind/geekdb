@@ -1,7 +1,3 @@
-// TODO(ARCH): skeleton phase allows; remove as module implementations land.
-#![allow(dead_code)]
-#![allow(unused_variables)]
-
 pub mod ast;
 pub mod catalog;
 pub mod engine;
