@@ -1,8 +1,8 @@
 # GeekDB v0.1 版本说明（release notes）
 
 - 版本：`geekdb 0.1.0`（`Cargo.toml`）；许可证 MIT，`LICENSE` 在本版本中未改动。
-- 文档基线：main `c7b1b1a`（= `59c089f` 上的 `652ba63` + 本轮 RELEASE 验证修复，含 QA-RECOVERY
-  `01b30bc` 与前两轮 DOC）。`c7b1b1a` 只改注释、`cfg` 门控与测试辅助，不改行为，因此本文件
+- 文档基线：交付分支 `c7b1b1a`（**尚未合入 main**，其基线 main `59c089f` 已并入
+  `652ba63` 及 QA-RECOVERY `01b30bc` 与前两轮 DOC）。`c7b1b1a` 只改注释、`cfg` 门控与测试辅助，不改行为，因此本文件
   描述的代码行为与 CLI 输出与 `50e6720` 逐字一致。
 - 验证状态：**RELEASE 最终规定验证已执行并通过**（`cargo test --all-targets --features failpoints`
   → 191 passed / 0 failed；`cargo build --release` → 通过、无告警），quickstart 全部示例逐块

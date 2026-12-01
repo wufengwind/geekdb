@@ -1,8 +1,9 @@
 # GeekDB v0.1 进度记录
 
-- 文档基线：main `c7b1b1a`（= `59c089f` 上的 `652ba63` + RELEASE 验证修复，含 QA-RECOVERY
-  `01b30bc` 与前两轮 DOC `fa34a87` / `99388e8` / `1cbcb76`）；本文与 `README.md`、
-  `docs/quickstart.md`、`docs/release-v0.1.md`、`docs/final-validation.md` 描述的树与此一致
+- 文档基线：交付分支 `c7b1b1a`（**尚未合入 main**，其基线 main `59c089f` 已并入
+  `652ba63` 及 QA-RECOVERY `01b30bc`、前两轮 DOC `fa34a87` / `99388e8` / `1cbcb76`；
+  `c7b1b1a` 在该基线上做 RELEASE 验证修复）；本文与 `README.md`、`docs/quickstart.md`、
+  `docs/release-v0.1.md`、`docs/final-validation.md` 描述的树与此一致
   （`c7b1b1a` 只改注释与 `cfg` 门控，行为仍等同 `fe1d40f`）。
 - 本次更新由 RELEASE 最终规定验证任务编写：逐条执行了规定命令与 `docs/quickstart.md` 的全部
   示例，并把发现的四处遗留一并修复（`src/lib.rs` 注释与 crate 级 allow、`src/wal.rs` 注释、
@@ -47,7 +48,7 @@
 | error | `src/error.rs` | `DbError`（15 变体）、`Result`、`Display`、`std::error::Error`、`From<io::Error>` | 已实现 |
 | parser | `src/parser.rs` | `Token`、`tokenize`、`parse`、`parse_script` | 已实现 |
 | storage | `src/storage.rs` | `schema_from_defs`、`Schema::validate`、`Table::{new, validate_row, insert, update_row, delete_rows, find_by_pk}`、`Catalog::create_table` | 已实现 |
-| wal | `src/wal.rs` | 常量 `WAL_VERSION/FRAME_MAGIC/FRAME_HEADER_LEN/FRAME_CHECKSUM_LEN/MIN_FRAME_LEN`、`Wal::{open, append_commit, path}`、`CommitSnapshot`、`RecoveryOutcome`、`encode_frame`、`frame_checksum`、`encode_payload`、`decode_payload`、`recover`；`pub(crate) mod failpoints`（`is_active`、`crash`）：**模块本身始终编译**，`cfg(feature = "failpoints")` 只包住私有函数 `active()`（`src/wal.rs` 第 25–49 行）；feature 未启用时 `active()` 恒返回 `None`，因此不读 `GEEKDB_FAILPOINT`、不会触发任何故障注入，只有 feature 启用时才会按环境变量命中注入点 | 已实现并被 engine 调用 |
+| wal | `src/wal.rs` | 常量 `WAL_VERSION/FRAME_MAGIC/FRAME_HEADER_LEN/FRAME_CHECKSUM_LEN/MIN_FRAME_LEN`、`Wal::{open, append_commit, path}`、`CommitSnapshot`、`RecoveryOutcome`、`encode_frame`、`frame_checksum`、`encode_payload`、`decode_payload`、`recover`；`pub(crate) mod failpoints`（`is_active`、`crash`）：**模块本身始终编译**，`cfg(feature = "failpoints")` 只包住私有函数 `active()`（`src/wal.rs` 第 27–51 行）；feature 未启用时 `active()` 恒返回 `None`，因此不读 `GEEKDB_FAILPOINT`、不会触发任何故障注入，只有 feature 启用时才会按环境变量命中注入点 | 已实现并被 engine 调用 |
 | engine | `src/engine.rs` | `ResultKind`、`QueryResult::{empty, select}`、`Engine::{open, execute, in_transaction, is_faulted}`（`begin`/`commit`/`rollback`/`execute_mutation`/`persist` 为契约 §4.4 的私有方法）、`apply_mutation`、`select`、`eval`、`is_true` | 已实现（`unimplemented!()` 占位已全部移除，`src/` 中已无该宏） |
 | facade | `src/lib.rs` | `Database::{open, execute, execute_script, in_transaction, is_faulted}` + 各模块 re-export | 已接线，运行时可用；过期的 `TODO(ARCH)` 注释与 crate 级 allow 已于 `c7b1b1a` 删除 |
 | cli | `src/main.rs` | `main`、`USAGE`；选项 `--data-dir` / `--execute` / `--file` / `-h` 与 `--help`（支持 `--flag=VALUE`），默认数据目录 `./geekdb-data`，日志 `<data-dir>/geekdb.wal` | 已实现 |

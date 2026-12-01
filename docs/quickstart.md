@@ -37,7 +37,7 @@ cargo build
 ## 2. 命令行接口
 
 `geekdb --help` 把完整用法写到 stdout 并以 0 退出（共 43 行：前 19 行为用法与选项，
-第 20 行空行，第 21–43 行是数据隐私说明）；debug、`--features failpoints` debug
+第 20 行空行，第 21–43 行是输入来源、输出格式与退出码说明）；debug、`--features failpoints` debug
 与 release 三种构建的 `--help` 输出完全相同。开头局部如下（原文）：
 
 ```

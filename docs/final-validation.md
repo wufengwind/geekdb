@@ -1,9 +1,12 @@
 # GeekDB v0.1 — RELEASE 最终规定验证记录
 
-> 执行岗位：RELEASE 返修（任务分支 `task/e33513bc4aa8`）。本文只记录**实际执行过的命令、退出码与
+> 执行岗位：RELEASE 返修（任务分支 `task/042d31d5bc49`）。本文只记录**实际执行过的命令、退出码与
 > 观测结果**；未运行的检查一律不写成“已通过”。基线：`59c089f`（main = `652ba63`），
-> 验证对象树：合并上轮有效交付后的 `1704137`（已含修复提交 `c7b1b1a`，`src/` 与 `tests/`
-> 即其内容；本轮仅修正本文与 `docs/progress.md` 的失实验证记载，不改任何源码）。
+> 验证对象树：将上轮有效交付 `60254cb`（含代码修复 `c7b1b1a`、验证记录 `1704137` 与其文档修正）
+> 合并进本分支后的树。本轮仅修正 `docs/quickstart.md`、`docs/final-validation.md`、
+> `docs/progress.md`、`docs/release-v0.1.md` 的失实验证记载（`--help` 第 21–43 行实为输入来源、
+> 输出格式与退出码说明，而非“数据隐私说明”；`wal.rs` failpoints 行号 27–51；`c7b1b1a` 尚未合入
+> main），不改任何源码与测试。上轮在 `cargo clean` 后的完整记录见第 2 节，本轮复验见第 2.2 节。
 > 环境：rustc / cargo 1.100.1，Linux x86_64，`TMPDIR=/tmp`。所有 CLI 示例都在
 > `mktemp -d` 出来的临时目录里执行，仓库工作树执行前后均无 `geekdb-data/` 与 `*.wal` 残留。
 
@@ -14,7 +17,8 @@ cargo test --all-targets --features failpoints
 cargo build --release
 ```
 
-两条都在 `cargo clean` 之后的干净树上执行过，结果见第 2 节；此外还按要求逐条实跑了
+上轮在 `cargo clean` 之后的干净树上执行过，结果见第 2 节；本轮返修（未 `cargo clean`）重新执行
+两条规定命令与 `docs/quickstart.md` 命令示例的结果见第 2.2 节。此外还按要求逐条实跑了
 `docs/quickstart.md` 的全部命令示例（第 4 节）、检查了 `src/` 的占位/未实现残留（第 5 节）、
 逐条核对了 `spec/interfaces.md` 的冻结公开接口并补了回归测试（第 6 节）。
 
@@ -29,10 +33,10 @@ quickstart 的 14 组示例输出逐字节一致。**验证中发现的三处代
 
 | 项 | 值 |
 |---|---|
-| 分支 | `task/e33513bc4aa8`（未合并、未推送） |
+| 分支 | `task/042d31d5bc49`（未合并、未推送） |
 | 起点 | `59c089f`（合并 `652ba63` Docs: finalize v0.1 documentation and add release notes） |
-| 基线交付 | `1704137` docs(release): 记录 v0.1 最终规定验证并同步文档口径（含 `c7b1b1a` 的代码修复） |
-| 本轮改动 | 仅修正 `docs/final-validation.md` 与 `docs/progress.md` 的失实验证记载；`src/` 与 `tests/` 不变，仍与 `c7b1b1a` 一致 |
+| 基线交付 | 上轮有效交付 `60254cb`（含 `c7b1b1a` 代码清理/新增 `tests/public_api.rs`、`1704137` 验证记录、`60254cb` 失实记载修正），已合并进本分支 |
+| 本轮改动 | 仅修正 `docs/quickstart.md`、`docs/final-validation.md`、`docs/progress.md`、`docs/release-v0.1.md` 的失实验证记载；`src/` 与 `tests/` 不变，仍与 `c7b1b1a` 一致 |
 | 源码规模 | `src/` 10 个文件共 3,201 行；`tests/` 8 个文件 |
 | Cargo.toml | `version = "0.1.0"`，可选 feature `failpoints`（默认关闭），无 vendored 依赖改动 |
 
@@ -70,6 +74,28 @@ quickstart 的 14 组示例输出逐字节一致。**验证中发现的三处代
 不带 `failpoints` 时同样命令为 180 例：lib 22→16（`engine_txn_failpoint_*` 6 例不编译）、
 `acceptance_recovery` 11→6（中断类用例不编译）。两条 acceptance_recovery 入口的既有结论未变
 （不带 feature 6 例、带 feature 11 例）。
+
+### 2.2 返修轮复验（分支 `task/042d31d5bc49`，未 `cargo clean`，直接在当前树上执行）
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| **`cargo test --all-targets --features failpoints`** | **0** | **191 passed / 0 failed**，各目标计数与 §2.1 一致（lib 22 / acceptance_recovery 11 / acceptance_sql 11 / cli 21 / public_api 11 / skeleton 10 / sql_parser 72 / storage 11 / wal 22） |
+| **`cargo build --release`** | **0** | 无告警；`target/release/geekdb` 850,352 字节 |
+| `cargo build`（debug） | 0 | 无告警 |
+| `cargo build --features failpoints`（debug） | 0 | 无告警 |
+| `./target/debug/geekdb --help` | 0 | 43 行；第 21–43 行为输入来源、输出格式与退出码说明 |
+| `diff <(./target/debug/geekdb --help) <(./target/release/geekdb --help)` | 0 | debug 与 release 的 `--help` 输出无差异 |
+| `grep -rnE 'todo!|unimplemented!|TODO|FIXME|XXX' src/` | 1 | 无匹配 |
+| `grep -rn 'panic!("not implemented' src/` | 1 | 无匹配 |
+
+`docs/quickstart.md` 命令示例在本轮用临时目录按文档顺序重放（debug 二进制，§3 `demo.sql` 与五条
+不支持语法、§4 建表/写入/三值逻辑、§5 事务四类结果、§6 `--file` + 跨进程重启 + 未提交事务不恢复 +
+WAL 恰 6,284 字节 + 64 字节损坏 WAL 报错且文件不变、§7 错误与退出码 0/1/2、stdin 脚本整体拒绝、
+§2 附着形式 `--execute --file`、终端无输入源经 pty 复核为用法错误 exit 2），输出与退出码均与文档
+一致。§8.3 四个 failpoint transcript 用 `--features failpoints` 二进制重放：`wal_mid_write` 退出
+134、无 `committed`、重开仅见已提交事务且残尾截回上一完整帧边界；`after_wal_sync` 与
+`before_commit_response` 退出 134、重开事务存在；`wal_sync_error` 退出 1 + `I/O error`、无
+`committed` 回执、重开事务存在。不带 feature 的二进制完整忽略 `GEEKDB_FAILPOINT`（退出 0、正常提交）。
 
 ## 3. 交付分支上的既有验收入口
 
@@ -172,11 +198,12 @@ grep -rn 'panic!("not implemented' src/                 # 无匹配
 | 2 | `src/wal.rs` failpoints 模块注释写“These are compiled only when the `failpoints` feature is enabled”，与实际不符：模块始终编译，只有 `active()` 被 `cfg` 门控 | 注释与 cfg 结构一致 | `c7b1b1a` 修正注释；并用未带 feature 的构建实测确认 `GEEKDB_FAILPOINT=wal_sync_error` 完全不触发（第 4 节 transcript 最后一行：正常提交、exit 0） |
 | 3 | `cargo check --all-targets`（**不带** feature）有 3 条 dead-code 告警，均来自 `tests/acceptance_recovery.rs` 的 `DataDir::wal_len`、`CliRun::expect_crashed_at`、`PartialFrame` 的 4 个未读字段——它们只在 `#[cfg(feature = "failpoints")]` 用例里被使用 | 默认构建也是 clean 的 | `c7b1b1a`：前两者改为 `#[cfg(feature = "failpoints")]`，`PartialFrame` 变体加显式 `#[allow(dead_code)]` 并注明原因。**未改任何断言**：`acceptance_recovery` 仍是 6 例 / 11 例通过 |
 | 4 | `spec/interfaces.md` 第 4 节的公开接口没有任何逐条回归测试：`--lib` 单测与 `wal.rs` 的 round-trip 只覆盖部分行为，`cargo test --test engine` 不存在 | 接口冻结后应有一个测试目标能守住签名 | `c7b1b1a` 新增 `tests/public_api.rs`（11 例，见第 6 节） |
+| 5 | `docs/quickstart.md` §2 与本文 §7 把 `geekdb --help` 第 21–43 行描述为“数据隐私说明”（评审发现）：实际为输入来源规则、输出格式与退出码说明 | 与实际 `--help` 输出一致 | 本轮返修改为“输入来源、输出格式与退出码说明”，并同步修正 `docs/progress.md` 的 failpoints 行号 27–51 与 `c7b1b1a` “尚未合入 main”口径、`docs/release-v0.1.md` 同口径；复验见 §2.2 |
 
 功能性缺陷：**无**。quickstart 的每一个示例（表格、行数、报错文本、退出码、WAL 字节数
 6,284 / 27,159,009 / 54,459、四个中断 transcript、`--help` 文本）都与文档逐字节一致；
 `--help` 输出在 debug、`--features failpoints` debug 与 release 三种构建下完全相同
-（`diff` 无差异，共 43 行：前 19 行为用法/选项，第 21 行起为数据隐私说明）；4.2 GiB `payload_len`
+（`diff` 无差异，共 43 行：前 19 行为用法/选项，第 21 行起为输入来源、输出格式与退出码说明）；4.2 GiB `payload_len`
 上限按文档口径未实测。
 
 ## 8. 残留限制（不在本次修复范围）
