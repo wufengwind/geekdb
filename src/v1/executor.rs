@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::marker::PhantomData;
+use std::mem::size_of;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -259,6 +260,51 @@ struct GroupResult {
 }
 
 type SharedStats = Arc<Mutex<ExecStats>>;
+type SharedWorkspace = Arc<QueryWorkspace>;
+
+/// All blocking operators and materialized subqueries in one statement share a
+/// deterministic workspace budget. The v1 executor deliberately does not spill:
+/// exceeding `buffer_pool_bytes` is a recoverable ResourceLimit instead of an
+/// unbounded allocation. Charges include retained values and container overhead;
+/// they are conservative accounting units, not a claim about allocator layout.
+struct QueryWorkspace {
+    limit: usize,
+    used: Mutex<usize>,
+}
+
+impl QueryWorkspace {
+    fn new(limit: usize) -> QueryWorkspace {
+        QueryWorkspace {
+            limit,
+            used: Mutex::new(0),
+        }
+    }
+
+    fn charge(&self, amount: usize, purpose: &str) -> Result<()> {
+        let mut used = lock_unpoisoned(&self.used);
+        let next = used.checked_add(amount).ok_or_else(|| {
+            DbError::ResourceLimit(format!(
+                "query workspace byte accounting overflow while {purpose}"
+            ))
+        })?;
+        if next > self.limit {
+            return Err(DbError::ResourceLimit(format!(
+                "query workspace limit of {} bytes exceeded while {purpose}; \
+                 sorting, grouping and DISTINCT do not spill",
+                self.limit
+            )));
+        }
+        *used = next;
+        Ok(())
+    }
+
+    fn allocation_error(&self, purpose: &str) -> DbError {
+        DbError::ResourceLimit(format!(
+            "query workspace allocation failed while {purpose} within the {} byte budget",
+            self.limit
+        ))
+    }
+}
 
 struct QueryRuntime {
     shared: Arc<Shared>,
@@ -267,6 +313,7 @@ struct QueryRuntime {
     offsets: Vec<usize>,
     subqueries: Vec<Vec<Row>>,
     stats: SharedStats,
+    workspace: SharedWorkspace,
 }
 
 impl QueryRuntime {
@@ -275,8 +322,10 @@ impl QueryRuntime {
         params: Vec<Value>,
         query: &BoundQuery,
         stats: SharedStats,
+        workspace: SharedWorkspace,
     ) -> Result<QueryRuntime> {
-        let subqueries = materialize_subqueries(&query.subqueries, &shared, &params, &stats)?;
+        let subqueries =
+            materialize_subqueries(&query.subqueries, &shared, &params, &stats, &workspace)?;
         let offsets = source_offsets(query, &shared)?;
         Ok(QueryRuntime {
             shared,
@@ -284,6 +333,7 @@ impl QueryRuntime {
             offsets,
             subqueries,
             stats,
+            workspace,
         })
     }
 
@@ -293,13 +343,16 @@ impl QueryRuntime {
         subqueries: &[BoundQuery],
         stats: SharedStats,
     ) -> Result<QueryRuntime> {
-        let subqueries = materialize_subqueries(subqueries, &shared, &params, &stats)?;
+        let workspace = Arc::new(QueryWorkspace::new(shared.config.buffer_pool_bytes));
+        let subqueries =
+            materialize_subqueries(subqueries, &shared, &params, &stats, &workspace)?;
         Ok(QueryRuntime {
             shared,
             params,
             offsets: vec![0],
             subqueries,
             stats,
+            workspace,
         })
     }
 
@@ -321,11 +374,13 @@ pub(crate) fn stream_query<'s>(
     guard: Option<SharedGuard>,
 ) -> Result<Rows<'s>> {
     let stats = Arc::new(Mutex::new(ExecStats::default()));
+    let workspace = Arc::new(QueryWorkspace::new(shared.config.buffer_pool_bytes));
     let runtime = Arc::new(QueryRuntime::new(
         shared,
         params,
         query,
         stats.clone(),
+        workspace,
     )?);
     let operator = Operator::new(plan, runtime)?;
     Ok(Rows {
@@ -352,8 +407,12 @@ fn materialize_subqueries(
     shared: &Arc<Shared>,
     params: &[Value],
     stats: &SharedStats,
+    workspace: &SharedWorkspace,
 ) -> Result<Vec<Vec<Row>>> {
-    let mut result = Vec::with_capacity(queries.len());
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(queries.len())
+        .map_err(|_| workspace.allocation_error("materializing subqueries"))?;
     for query in queries {
         let plan = make_plan(query, shared, params)?;
         let runtime = Arc::new(QueryRuntime::new(
@@ -361,10 +420,17 @@ fn materialize_subqueries(
             params.to_vec(),
             query,
             stats.clone(),
+            workspace.clone(),
         )?);
         let mut operator = Operator::new(plan, runtime)?;
         let mut rows = Vec::new();
         while let Some(row) = operator.next()? {
+            workspace.charge(
+                subquery_row_charge(&row.values),
+                "materializing a subquery",
+            )?;
+            rows.try_reserve(1)
+                .map_err(|_| workspace.allocation_error("materializing a subquery"))?;
             rows.push(row.values);
         }
         result.push(rows);
@@ -447,6 +513,7 @@ enum Operator {
     Distinct {
         input: Box<Operator>,
         seen: HashSet<Vec<Value>>,
+        runtime: Arc<QueryRuntime>,
     },
     Limit {
         input: Box<Operator>,
@@ -490,13 +557,9 @@ impl Operator {
                     runtime,
                 }))
             }
-            Plan::Sort { input, keys } => Ok(Operator::Sort(SortOperator {
-                input: Some(Box::new(Operator::new(*input, runtime.clone())?)),
-                keys,
-                rows: None,
-                done: false,
-                runtime,
-            })),
+            Plan::Sort { input, keys } => Ok(Operator::Sort(SortOperator::new(
+                *input, keys, runtime, None,
+            )?)),
             Plan::Aggregate { input, group_by, aggs, having } => {
                 let input_width = plan_width(&input, &runtime.shared)?;
                 Ok(Operator::Aggregate(AggregateOperator {
@@ -511,16 +574,33 @@ impl Operator {
                 }))
             }
             Plan::Distinct { input } => Ok(Operator::Distinct {
-                input: Box::new(Operator::new(*input, runtime)?),
+                input: Box::new(Operator::new(*input, runtime.clone())?),
                 seen: HashSet::new(),
+                runtime,
             }),
-            Plan::Limit { input, limit, offset } => Ok(Operator::Limit {
-                input: Box::new(Operator::new(*input, runtime)?),
-                limit,
-                offset,
-                skipped: 0,
-                returned: 0,
-            }),
+            Plan::Limit { input, limit, offset } => {
+                let input = match *input {
+                    Plan::Sort { input, keys } => {
+                        let retain = limit.checked_add(offset).ok_or_else(|| {
+                            DbError::NumericOverflow("LIMIT + OFFSET overflow".into())
+                        })?;
+                        Operator::Sort(SortOperator::new(
+                            *input,
+                            keys,
+                            runtime.clone(),
+                            Some(retain),
+                        )?)
+                    }
+                    input => Operator::new(input, runtime.clone())?,
+                };
+                Ok(Operator::Limit {
+                    input: Box::new(input),
+                    limit,
+                    offset,
+                    skipped: 0,
+                    returned: 0,
+                })
+            }
         }
     }
 
@@ -550,11 +630,26 @@ impl Operator {
             Operator::Join(join) => join.next(),
             Operator::Sort(sort) => sort.next(),
             Operator::Aggregate(aggregate) => aggregate.next(),
-            Operator::Distinct { input, seen } => {
+            Operator::Distinct {
+                input,
+                seen,
+                runtime,
+            } => {
                 while let Some(row) = input.next()? {
-                    if seen.insert(row.values.clone()) {
-                        return Ok(Some(row));
+                    if seen.contains(&row.values) {
+                        continue;
                     }
+                    runtime.workspace.charge(
+                        distinct_row_charge(&row.values),
+                        "evaluating SELECT DISTINCT",
+                    )?;
+                    seen.try_reserve(1).map_err(|_| {
+                        runtime
+                            .workspace
+                            .allocation_error("evaluating SELECT DISTINCT")
+                    })?;
+                    seen.insert(row.values.clone());
+                    return Ok(Some(row));
                 }
                 Ok(None)
             }
@@ -793,15 +888,76 @@ impl JoinOperator {
     }
 }
 
+struct SortRow {
+    row: EvalRow,
+    keys: Vec<Value>,
+    directions: Arc<Vec<bool>>,
+}
+
+impl Ord for SortRow {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for (index, (left, right)) in self.keys.iter().zip(other.keys.iter()).enumerate() {
+            let ordering = total_order(left, right);
+            let ordering = if self.directions[index] {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        Ordering::Equal
+    }
+}
+
+impl PartialOrd for SortRow {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for SortRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SortRow {}
+
 struct SortOperator {
     input: Option<Box<Operator>>,
     keys: Vec<(BoundExpr, bool)>,
-    rows: Option<std::vec::IntoIter<EvalRow>>,
+    directions: Arc<Vec<bool>>,
+    row_limit: Option<u64>,
+    rows: Option<std::vec::IntoIter<SortRow>>,
     done: bool,
     runtime: Arc<QueryRuntime>,
 }
 
 impl SortOperator {
+    fn new(
+        input: Plan,
+        keys: Vec<(BoundExpr, bool)>,
+        runtime: Arc<QueryRuntime>,
+        row_limit: Option<u64>,
+    ) -> Result<SortOperator> {
+        let mut directions = Vec::new();
+        directions.try_reserve_exact(keys.len()).map_err(|_| {
+            runtime.workspace.allocation_error("creating a sort")
+        })?;
+        directions.extend(keys.iter().map(|(_, descending)| *descending));
+        Ok(SortOperator {
+            input: Some(Box::new(Operator::new(input, runtime.clone())?)),
+            keys,
+            directions: Arc::new(directions),
+            row_limit,
+            rows: None,
+            done: false,
+            runtime,
+        })
+    }
+
     fn next(&mut self) -> Result<Option<EvalRow>> {
         if self.done {
             return Ok(None);
@@ -817,42 +973,87 @@ impl SortOperator {
                 }
             }
         }
-        let next = self.rows.as_mut().and_then(Iterator::next);
+        let next = self
+            .rows
+            .as_mut()
+            .and_then(Iterator::next)
+            .map(|sorted| sorted.row);
         if next.is_none() {
             self.done = true;
         }
         Ok(next)
     }
 
-    fn materialize(&mut self) -> Result<std::vec::IntoIter<EvalRow>> {
+    fn materialize(&mut self) -> Result<std::vec::IntoIter<SortRow>> {
         let mut input = self.input.take().expect("sort input is materialized once");
-        let mut rows = Vec::new();
+        let row_limit = self
+            .row_limit
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        if row_limit == Some(0) {
+            return Ok(Vec::new().into_iter());
+        }
+
+        // Without LIMIT the heap is only a fallibly allocated staging area. With
+        // LIMIT its root is the worst retained row, so ORDER BY + LIMIT/OFFSET is
+        // a bounded Top-K operator rather than a full-input materialization.
+        let mut rows = BinaryHeap::new();
         while let Some(row) = input.next()? {
-            let mut keys = Vec::with_capacity(self.keys.len());
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(self.keys.len()).map_err(|_| {
+                self.runtime.workspace.allocation_error("sorting rows")
+            })?;
             for (expr, _) in &self.keys {
                 keys.push(self.runtime.expression(expr, &row)?);
             }
-            rows.push((row, keys));
-        }
-        rows.sort_by(|(_, left), (_, right)| {
-            for ((_, descending), (left, right)) in self
-                .keys
-                .iter()
-                .zip(left.iter().zip(right.iter()))
-            {
-                let ordering = total_order(left, right);
-                let ordering = if *descending { ordering.reverse() } else { ordering };
-                if ordering != Ordering::Equal {
-                    return ordering;
+            let sorted = SortRow {
+                row,
+                keys,
+                directions: self.directions.clone(),
+            };
+            match row_limit {
+                None => {
+                    let charge = sort_row_charge(&sorted.row, &sorted.keys);
+                    self.runtime.workspace.charge(charge, "sorting rows")?;
+                    rows.try_reserve(1).map_err(|_| {
+                        self.runtime.workspace.allocation_error("sorting rows")
+                    })?;
+                    rows.push(sorted);
+                }
+                Some(limit) if rows.len() < limit => {
+                    let charge = sort_row_charge(&sorted.row, &sorted.keys);
+                    self.runtime.workspace.charge(charge, "sorting Top-K rows")?;
+                    rows.try_reserve(1).map_err(|_| {
+                        self.runtime.workspace.allocation_error("sorting Top-K rows")
+                    })?;
+                    rows.push(sorted);
+                }
+                Some(_) => {
+                    let worst = rows.peek().expect("a full Top-K heap has a root");
+                    if sorted.cmp(worst) != Ordering::Less {
+                        continue;
+                    }
+                    let previous = sort_row_charge(&worst.row, &worst.keys);
+                    let retained = sort_row_charge(&sorted.row, &sorted.keys);
+                    if retained > previous {
+                        self.runtime.workspace.charge(
+                            retained - previous,
+                            "replacing a Top-K row",
+                        )?;
+                    }
+                    rows.pop();
+                    rows.try_reserve(1).map_err(|_| {
+                        self.runtime.workspace.allocation_error("replacing a Top-K row")
+                    })?;
+                    rows.push(sorted);
                 }
             }
-            Ordering::Equal
-        });
-        Ok(rows
-            .into_iter()
-            .map(|(row, _)| row)
-            .collect::<Vec<_>>()
-            .into_iter())
+        }
+
+        // The unstable sort is in-place; a stable sort would allocate an
+        // unaccounted scratch buffer proportional to the number of rows.
+        let mut rows = rows.into_vec();
+        rows.sort_unstable_by(|left, right| left.cmp(right));
+        Ok(rows.into_iter())
     }
 }
 
@@ -873,7 +1074,6 @@ struct GroupAccum {
 }
 
 struct AggAccum {
-    spec: planner::AggSpec,
     seen: HashSet<Value>,
     count: u64,
     sum: Option<i64>,
@@ -881,9 +1081,8 @@ struct AggAccum {
 }
 
 impl AggAccum {
-    fn new(spec: planner::AggSpec) -> AggAccum {
+    fn new() -> AggAccum {
         AggAccum {
-            spec,
             seen: HashSet::new(),
             count: 0,
             sum: None,
@@ -891,22 +1090,37 @@ impl AggAccum {
         }
     }
 
-    fn update(&mut self, row: &EvalRow, runtime: &QueryRuntime) -> Result<()> {
-        let value = match &self.spec.arg {
+    fn update(
+        &mut self,
+        spec: &planner::AggSpec,
+        row: &EvalRow,
+        runtime: &QueryRuntime,
+    ) -> Result<()> {
+        let value = match &spec.arg {
             Some(arg) => Some(runtime.expression(arg, row)?),
             None => None,
         };
-        if self.spec.distinct {
+        if spec.distinct {
             if let Some(value) = &value {
                 if value.is_null() {
                     return Ok(());
                 }
-                if !self.seen.insert(value.clone()) {
+                if self.seen.contains(value) {
                     return Ok(());
                 }
+                runtime.workspace.charge(
+                    distinct_value_charge(value),
+                    "evaluating aggregate DISTINCT",
+                )?;
+                self.seen.try_reserve(1).map_err(|_| {
+                    runtime
+                        .workspace
+                        .allocation_error("evaluating aggregate DISTINCT")
+                })?;
+                self.seen.insert(value.clone());
             }
         }
-        match self.spec.func {
+        match spec.func {
             AggFunc::Count => {
                 if value.as_ref().is_none_or(|value| !value.is_null()) {
                     self.count = self.count.checked_add(1).ok_or_else(|| {
@@ -948,13 +1162,21 @@ impl AggAccum {
                 if value.is_null() {
                     return Ok(());
                 }
-                let replace = match (&self.extreme, self.spec.func) {
+                let replace = match (&self.extreme, spec.func) {
                     (None, _) => true,
                     (Some(current), AggFunc::Min) => total_order(&value, current).is_lt(),
                     (Some(current), AggFunc::Max) => total_order(&value, current).is_gt(),
                     _ => false,
                 };
                 if replace {
+                    let previous = self.extreme.as_ref().map_or(0, value_charge);
+                    let retained = value_charge(&value);
+                    if retained > previous {
+                        runtime.workspace.charge(
+                            retained - previous,
+                            "updating MIN/MAX state",
+                        )?;
+                    }
                     self.extreme = Some(value);
                 }
             }
@@ -962,8 +1184,8 @@ impl AggAccum {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value> {
-        let value = match self.spec.func {
+    fn finish(self, spec: &planner::AggSpec) -> Result<Value> {
+        let value = match spec.func {
             AggFunc::Count => Value::BigInt(i64::try_from(self.count).map_err(|_| {
                 DbError::NumericOverflow("COUNT result exceeds BIGINT".into())
             })?),
@@ -1017,7 +1239,10 @@ impl AggregateOperator {
         let mut groups: Vec<GroupAccum> = Vec::new();
         let mut positions: HashMap<Vec<Value>, usize> = HashMap::new();
         while let Some(row) = input.next()? {
-            let mut key = Vec::with_capacity(self.group_by.len());
+            let mut key = Vec::new();
+            key.try_reserve_exact(self.group_by.len()).map_err(|_| {
+                self.runtime.workspace.allocation_error("grouping rows")
+            })?;
             for expr in &self.group_by {
                 key.push(self.runtime.expression(expr, &row)?);
             }
@@ -1025,35 +1250,60 @@ impl AggregateOperator {
                 Some(position) => *position,
                 None => {
                     let position = groups.len();
+                    self.runtime.workspace.charge(
+                        new_group_charge(&row, &key, self.aggs.len()),
+                        "grouping rows",
+                    )?;
+                    positions.try_reserve(1).map_err(|_| {
+                        self.runtime.workspace.allocation_error("grouping rows")
+                    })?;
+                    groups.try_reserve(1).map_err(|_| {
+                        self.runtime.workspace.allocation_error("grouping rows")
+                    })?;
+                    let states = new_agg_states(self.aggs.len(), &self.runtime.workspace)?;
                     positions.insert(key, position);
                     groups.push(GroupAccum {
                         row: row.clone(),
-                        states: self.aggs.iter().cloned().map(AggAccum::new).collect(),
+                        states,
                     });
                     position
                 }
             };
-            for state in &mut groups[position].states {
-                state.update(&row, &self.runtime)?;
+            for (state, spec) in groups[position].states.iter_mut().zip(self.aggs.iter()) {
+                state.update(spec, &row, &self.runtime)?;
             }
         }
         if groups.is_empty() && self.group_by.is_empty() {
+            let row = EvalRow::nulls(self.input_width.values, self.input_width.source);
+            self.runtime.workspace.charge(
+                new_group_charge(&row, &[], self.aggs.len()),
+                "creating an empty aggregate group",
+            )?;
+            groups.try_reserve(1).map_err(|_| {
+                self.runtime
+                    .workspace
+                    .allocation_error("creating an empty aggregate group")
+            })?;
             groups.push(GroupAccum {
-                row: EvalRow::nulls(self.input_width.values, self.input_width.source),
-                states: self.aggs.iter().cloned().map(AggAccum::new).collect(),
+                row,
+                states: new_agg_states(self.aggs.len(), &self.runtime.workspace)?,
             });
         }
 
         let mut output = Vec::new();
         for group in groups {
-            let mut values = Vec::with_capacity(group.states.len());
-            for state in group.states {
-                let spec = state.spec.clone();
-                let value = state.finish()?;
+            let mut values = Vec::new();
+            values.try_reserve_exact(group.states.len()).map_err(|_| {
+                self.runtime
+                    .workspace
+                    .allocation_error("finishing aggregate groups")
+            })?;
+            for (state, spec) in group.states.into_iter().zip(self.aggs.iter()) {
+                let value = state.finish(spec)?;
                 values.push((
                     BoundExpr::Aggregate {
                         func: spec.func,
-                        arg: spec.arg.map(Box::new),
+                        arg: spec.arg.clone().map(Box::new),
                         distinct: spec.distinct,
                     },
                     value,
@@ -1066,10 +1316,126 @@ impl AggregateOperator {
                     continue;
                 }
             }
+            self.runtime.workspace.charge(
+                aggregate_result_charge(&row),
+                "retaining aggregate output",
+            )?;
+            output.try_reserve(1).map_err(|_| {
+                self.runtime
+                    .workspace
+                    .allocation_error("retaining aggregate output")
+            })?;
             output.push(row);
         }
         Ok(output.into_iter())
     }
+}
+
+fn new_agg_states(count: usize, workspace: &QueryWorkspace) -> Result<Vec<AggAccum>> {
+    let mut states = Vec::new();
+    states
+        .try_reserve_exact(count)
+        .map_err(|_| workspace.allocation_error("creating aggregate state"))?;
+    states.extend((0..count).map(|_| AggAccum::new()));
+    Ok(states)
+}
+
+fn value_charge(value: &Value) -> usize {
+    size_of::<Value>().saturating_add(match value {
+        Value::Text(value) => value.len(),
+        _ => 0,
+    })
+}
+
+fn values_charge(values: &[Value]) -> usize {
+    values.iter().fold(size_of::<Vec<Value>>(), |total, value| {
+        total.saturating_add(value_charge(value))
+    })
+}
+
+fn eval_row_charge(row: &EvalRow) -> usize {
+    size_of::<EvalRow>()
+        .saturating_add(values_charge(&row.values))
+        .saturating_add(values_charge(&row.source))
+        .saturating_add(
+            row.group
+                .as_ref()
+                .map_or(0, |group| group_result_charge(group)),
+        )
+}
+
+fn bound_expr_charge(expr: &BoundExpr) -> usize {
+    let own = size_of::<BoundExpr>();
+    match expr {
+        BoundExpr::Literal(value) => own.saturating_add(value_charge(value)),
+        BoundExpr::Param(_)
+        | BoundExpr::Column { .. }
+        | BoundExpr::Exists { .. }
+        | BoundExpr::ScalarSubquery(_) => own,
+        BoundExpr::Binary { left, right, .. } => own
+            .saturating_add(bound_expr_charge(left))
+            .saturating_add(bound_expr_charge(right)),
+        BoundExpr::Unary { operand, .. } | BoundExpr::IsNull { operand, .. } => {
+            own.saturating_add(bound_expr_charge(operand))
+        }
+        BoundExpr::InList { operand, list, .. } => list.iter().fold(
+            own.saturating_add(bound_expr_charge(operand)),
+            |total, item| total.saturating_add(bound_expr_charge(item)),
+        ),
+        BoundExpr::InSubquery { operand, .. } => {
+            own.saturating_add(bound_expr_charge(operand))
+        }
+        BoundExpr::Aggregate { arg, .. } => own.saturating_add(
+            arg.as_deref().map_or(0, bound_expr_charge),
+        ),
+    }
+}
+
+fn group_result_charge(group: &GroupResult) -> usize {
+    group.aggregates.iter().fold(
+        size_of::<GroupResult>().saturating_add(size_of::<Vec<(BoundExpr, Value)>>()),
+        |total, (expr, value)| {
+            total
+                .saturating_add(size_of::<(BoundExpr, Value)>())
+                .saturating_add(bound_expr_charge(expr))
+                .saturating_add(value_charge(value))
+        },
+    )
+}
+
+fn new_group_charge(row: &EvalRow, key: &[Value], agg_count: usize) -> usize {
+    size_of::<GroupAccum>()
+        .saturating_add(eval_row_charge(row))
+        .saturating_add(size_of::<Vec<AggAccum>>())
+        .saturating_add(size_of::<AggAccum>().saturating_mul(agg_count))
+        .saturating_add(size_of::<(Vec<Value>, usize)>())
+        .saturating_add(values_charge(key))
+}
+
+fn sort_row_charge(row: &EvalRow, keys: &[Value]) -> usize {
+    size_of::<SortRow>()
+        .saturating_add(eval_row_charge(row))
+        .saturating_add(values_charge(keys))
+}
+
+fn distinct_row_charge(row: &[Value]) -> usize {
+    values_charge(row).saturating_add(size_of::<usize>())
+}
+
+fn distinct_value_charge(value: &Value) -> usize {
+    value_charge(value).saturating_add(size_of::<usize>())
+}
+
+fn subquery_row_charge(row: &[Value]) -> usize {
+    size_of::<Row>().saturating_add(values_charge(row))
+}
+
+fn aggregate_result_charge(row: &EvalRow) -> usize {
+    size_of::<EvalRow>().saturating_add(
+        row.group
+            .as_ref()
+            .map_or(0, |group| group_result_charge(group)),
+    )
 }
 
 pub(crate) fn execute_write(
