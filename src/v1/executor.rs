@@ -306,11 +306,18 @@ impl QueryWorkspace {
     }
 }
 
+struct SourceLayout {
+    offset: usize,
+    /// Original table column index -> compact position in this scan's output.
+    column_slots: Vec<Option<usize>>,
+}
+
 struct QueryRuntime {
     shared: Arc<Shared>,
     params: Vec<Value>,
-    /// Flattened source offsets used by BoundExpr::Column(source, index).
-    offsets: Vec<usize>,
+    /// Compact source layouts used by BoundExpr::Column(source, index). Write
+    /// statements use their original full rows and leave this empty.
+    sources: Vec<SourceLayout>,
     subqueries: Vec<Vec<Row>>,
     stats: SharedStats,
     workspace: SharedWorkspace,
@@ -321,17 +328,18 @@ impl QueryRuntime {
         shared: Arc<Shared>,
         params: Vec<Value>,
         query: &BoundQuery,
+        plan: &Plan,
         stats: SharedStats,
         workspace: SharedWorkspace,
     ) -> Result<QueryRuntime> {
+        let sources = source_layout(query, plan, &shared)?;
         let subqueries =
             materialize_subqueries(&query.subqueries, &shared, &params, &stats, &workspace)?;
         validate_query_scalar_cardinality(query, &subqueries)?;
-        let offsets = source_offsets(query, &shared)?;
         Ok(QueryRuntime {
             shared,
             params,
-            offsets,
+            sources,
             subqueries,
             stats,
             workspace,
@@ -350,19 +358,19 @@ impl QueryRuntime {
         Ok(QueryRuntime {
             shared,
             params,
-            offsets: vec![0],
+            sources: Vec::new(),
             subqueries,
             stats,
             workspace,
         })
     }
 
-    fn expression(
-        &self,
-        expr: &BoundExpr,
-        row: &EvalRow,
-    ) -> Result<Value> {
+    fn expression(&self, expr: &BoundExpr, row: &EvalRow) -> Result<Value> {
         eval_expr(expr, row, self)
+    }
+
+    fn local_expression(&self, expr: &BoundExpr, row: &EvalRow) -> Result<Value> {
+        eval_expr_impl(expr, row, self, true)
     }
 }
 
@@ -380,6 +388,7 @@ pub(crate) fn stream_query<'s>(
         shared,
         params,
         query,
+        &plan,
         stats.clone(),
         workspace,
     )?);
@@ -420,6 +429,7 @@ fn materialize_subqueries(
             shared.clone(),
             params.to_vec(),
             query,
+            &plan,
             stats.clone(),
             workspace.clone(),
         )?);
@@ -533,20 +543,76 @@ fn validate_expr_scalar_cardinality(expr: &BoundExpr, subqueries: &[Vec<Row>]) -
     Ok(())
 }
 
-fn source_offsets(query: &BoundQuery, shared: &Shared) -> Result<Vec<usize>> {
+fn source_layout(
+    query: &BoundQuery,
+    plan: &Plan,
+    shared: &Shared,
+) -> Result<Vec<SourceLayout>> {
+    let mut scans = Vec::new();
+    collect_scan_columns(plan, &mut scans);
+    if scans.len() != query.sources.len() {
+        return Err(DbError::Internal(format!(
+            "plan has {} scans but query has {} sources",
+            scans.len(),
+            query.sources.len()
+        )));
+    }
+
     let catalog = lock_unpoisoned(&shared.catalog);
-    let mut offsets = Vec::with_capacity(query.sources.len());
+    let mut layouts = Vec::with_capacity(scans.len());
     let mut width = 0usize;
-    for source in &query.sources {
-        offsets.push(width);
-        let table = catalog
+    for (source, (table, columns)) in query.sources.iter().zip(scans) {
+        if source.table != table {
+            return Err(DbError::Internal(format!(
+                "plan scan {table} does not match query source {}",
+                source.table
+            )));
+        }
+        let def = catalog
             .get(&source.table)
             .ok_or_else(|| DbError::UnknownTable(source.table.clone()))?;
+        let mut column_slots = vec![None; def.columns.len()];
+        for (position, column) in columns.iter().copied().enumerate() {
+            let slot = column_slots.get_mut(column).ok_or_else(|| {
+                DbError::Internal(format!(
+                    "plan requests out-of-bounds column {column} from {}",
+                    source.table
+                ))
+            })?;
+            if slot.replace(position).is_some() {
+                return Err(DbError::Internal(format!(
+                    "plan requests column {column} from {} more than once",
+                    source.table
+                )));
+            }
+        }
+        layouts.push(SourceLayout {
+            offset: width,
+            column_slots,
+        });
         width = width
-            .checked_add(table.columns.len())
+            .checked_add(columns.len())
             .ok_or_else(|| DbError::ResourceLimit("query source width overflow".into()))?;
     }
-    Ok(offsets)
+    Ok(layouts)
+}
+
+fn collect_scan_columns<'a>(plan: &'a Plan, scans: &mut Vec<(&'a str, &'a [usize])>) {
+    match plan {
+        Plan::Scan { table, columns, .. } | Plan::IndexScan { table, columns, .. } => {
+            scans.push((table, columns));
+        }
+        Plan::Filter { input, .. }
+        | Plan::Project { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Aggregate { input, .. }
+        | Plan::Distinct { input }
+        | Plan::Limit { input, .. } => collect_scan_columns(input, scans),
+        Plan::Join { left, right, .. } => {
+            collect_scan_columns(left, scans);
+            collect_scan_columns(right, scans);
+        }
+    }
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -561,12 +627,8 @@ struct Width {
 
 fn plan_width(plan: &Plan, shared: &Shared) -> Result<Width> {
     match plan {
-        Plan::Scan { table, .. } | Plan::IndexScan { table, .. } => {
-            let width = lock_unpoisoned(&shared.catalog)
-                .get(table)
-                .ok_or_else(|| DbError::UnknownTable(table.clone()))?
-                .columns
-                .len();
+        Plan::Scan { columns, .. } | Plan::IndexScan { columns, .. } => {
+            let width = columns.len();
             Ok(Width { values: width, source: width })
         }
         Plan::Filter { input, .. }
@@ -595,6 +657,7 @@ enum Operator {
     Filter {
         input: Box<Operator>,
         predicate: BoundExpr,
+        local: bool,
         runtime: Arc<QueryRuntime>,
     },
     Project {
@@ -622,17 +685,22 @@ enum Operator {
 impl Operator {
     fn new(plan: Plan, runtime: Arc<QueryRuntime>) -> Result<Operator> {
         match plan {
-            Plan::Scan { table, .. } => {
-                ScanOperator::new(table, runtime).map(Operator::Scan)
+            Plan::Scan { table, columns, .. } => {
+                ScanOperator::new(table, columns, runtime).map(Operator::Scan)
             }
-            Plan::IndexScan { table, index, range, .. } => {
-                IndexScanOperator::new(table, index, range, runtime).map(Operator::IndexScan)
+            Plan::IndexScan { table, index, range, columns } => {
+                IndexScanOperator::new(table, index, range, columns, runtime)
+                    .map(Operator::IndexScan)
             }
-            Plan::Filter { input, predicate } => Ok(Operator::Filter {
-                input: Box::new(Operator::new(*input, runtime.clone())?),
-                predicate,
-                runtime,
-            }),
+            Plan::Filter { input, predicate } => {
+                let local = matches!(&*input, Plan::Scan { .. } | Plan::IndexScan { .. });
+                Ok(Operator::Filter {
+                    input: Box::new(Operator::new(*input, runtime.clone())?),
+                    predicate,
+                    local,
+                    runtime,
+                })
+            }
             Plan::Project { input, exprs } => Ok(Operator::Project {
                 input: Box::new(Operator::new(*input, runtime.clone())?),
                 exprs,
@@ -703,9 +771,19 @@ impl Operator {
         match self {
             Operator::Scan(scan) => scan.next(),
             Operator::IndexScan(scan) => scan.next(),
-            Operator::Filter { input, predicate, runtime } => {
+            Operator::Filter {
+                input,
+                predicate,
+                local,
+                runtime,
+            } => {
                 while let Some(row) = input.next()? {
-                    if is_true(&runtime.expression(predicate, &row)?) {
+                    let value = if *local {
+                        runtime.local_expression(predicate, &row)?
+                    } else {
+                        runtime.expression(predicate, &row)?
+                    };
+                    if is_true(&value) {
                         return Ok(Some(row));
                     }
                 }
@@ -776,12 +854,17 @@ impl Operator {
 
 struct ScanOperator {
     def: TableDef,
+    columns: Vec<usize>,
     cursor: Cursor,
     runtime: Arc<QueryRuntime>,
 }
 
 impl ScanOperator {
-    fn new(table: String, runtime: Arc<QueryRuntime>) -> Result<ScanOperator> {
+    fn new(
+        table: String,
+        columns: Vec<usize>,
+        runtime: Arc<QueryRuntime>,
+    ) -> Result<ScanOperator> {
         let def = lock_unpoisoned(&runtime.shared.catalog)
             .get(&table)
             .cloned()
@@ -796,7 +879,12 @@ impl ScanOperator {
                 &mut stats,
             )?
         };
-        Ok(ScanOperator { def, cursor, runtime })
+        Ok(ScanOperator {
+            def,
+            columns,
+            cursor,
+            runtime,
+        })
     }
 
     fn next(&mut self) -> Result<Option<EvalRow>> {
@@ -809,7 +897,11 @@ impl ScanOperator {
         };
         lock_unpoisoned(&self.runtime.stats).rows_visited += 1;
         let row = catalog_v1::decode_row(&self.def, &value)?;
-        Ok(Some(EvalRow::new(row)))
+        Ok(Some(EvalRow::new(project_scan_row(
+            &self.def,
+            row,
+            &self.columns,
+        )?)))
     }
 }
 
@@ -817,6 +909,7 @@ struct IndexScanOperator {
     def: TableDef,
     index: IndexChoice,
     prefix: Vec<u8>,
+    columns: Vec<usize>,
     cursor: Cursor,
     runtime: Arc<QueryRuntime>,
 }
@@ -826,6 +919,7 @@ impl IndexScanOperator {
         table: String,
         index: IndexChoice,
         range: planner::KeyRange,
+        columns: Vec<usize>,
         runtime: Arc<QueryRuntime>,
     ) -> Result<IndexScanOperator> {
         let def = lock_unpoisoned(&runtime.shared.catalog)
@@ -862,6 +956,7 @@ impl IndexScanOperator {
             def,
             index,
             prefix,
+            columns,
             cursor,
             runtime,
         })
@@ -925,9 +1020,27 @@ impl IndexScanOperator {
                 }
             };
             let row = catalog_v1::decode_row(&self.def, &value)?;
-            return Ok(Some(EvalRow::new(row)));
+            return Ok(Some(EvalRow::new(project_scan_row(
+                &self.def,
+                row,
+                &self.columns,
+            )?)));
         }
     }
+}
+
+fn project_scan_row(def: &TableDef, row: Row, columns: &[usize]) -> Result<Row> {
+    columns
+        .iter()
+        .map(|column| {
+            row.get(*column).cloned().ok_or_else(|| {
+                DbError::Internal(format!(
+                    "plan requests out-of-bounds column {column} from {}",
+                    def.name
+                ))
+            })
+        })
+        .collect()
 }
 
 struct JoinOperator {
@@ -1728,6 +1841,18 @@ pub(crate) fn execute_write(
 }
 
 fn eval_expr(expr: &BoundExpr, row: &EvalRow, runtime: &QueryRuntime) -> Result<Value> {
+    eval_expr_impl(expr, row, runtime, false)
+}
+
+/// `local` is used only by filters directly above a single-table access path.
+/// Such rows contain just that table's compact projection, not the final JOIN
+/// row, so their source offset is zero rather than the query-wide offset.
+fn eval_expr_impl(
+    expr: &BoundExpr,
+    row: &EvalRow,
+    runtime: &QueryRuntime,
+    local: bool,
+) -> Result<Value> {
     match expr {
         BoundExpr::Literal(value) => Ok(value.clone()),
         BoundExpr::Param(index) => {
@@ -1740,19 +1865,40 @@ fn eval_expr(expr: &BoundExpr, row: &EvalRow, runtime: &QueryRuntime) -> Result<
             })
         }
         BoundExpr::Column { source, index } => {
-            let offset = runtime.offsets.get(*source).ok_or_else(|| {
+            if runtime.sources.is_empty() {
+                // UPDATE/DELETE expressions still operate on complete stored rows.
+                return row.source.get(*index).cloned().ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "row has no value for source {source}, column {index}"
+                    ))
+                });
+            }
+            let layout = runtime.sources.get(*source).ok_or_else(|| {
                 DbError::Internal(format!("unknown bound source {source}"))
             })?;
-            row.source.get(offset + index).cloned().ok_or_else(|| {
-                DbError::Internal(format!(
-                    "row has no value for source {source}, column {index}"
-                ))
-            })
+            let compact = layout
+                .column_slots
+                .get(*index)
+                .and_then(|slot| *slot)
+                .ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "source {source}, column {index} was not included in the scan projection"
+                    ))
+                })?;
+            let offset = if local { 0 } else { layout.offset };
+            row.source
+                .get(offset + compact)
+                .cloned()
+                .ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "row has no value for source {source}, column {index}"
+                    ))
+                })
         }
         BoundExpr::Binary { op, left, right } => {
             if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                let left = logical_operand(eval_expr(left, row, runtime)?)?;
-                let right = logical_operand(eval_expr(right, row, runtime)?)?;
+                let left = logical_operand(eval_expr_impl(left, row, runtime, local)?)?;
+                let right = logical_operand(eval_expr_impl(right, row, runtime, local)?)?;
                 return match op {
                     BinaryOp::And => match (left, right) {
                         (Some(false), _) | (_, Some(false)) => Ok(Value::Boolean(false)),
@@ -1767,12 +1913,12 @@ fn eval_expr(expr: &BoundExpr, row: &EvalRow, runtime: &QueryRuntime) -> Result<
                     _ => unreachable!(),
                 };
             }
-            let left = eval_expr(left, row, runtime)?;
-            let right = eval_expr(right, row, runtime)?;
+            let left = eval_expr_impl(left, row, runtime, local)?;
+            let right = eval_expr_impl(right, row, runtime, local)?;
             eval_binary(*op, left, right)
         }
         BoundExpr::Unary { op, operand } => {
-            let value = eval_expr(operand, row, runtime)?;
+            let value = eval_expr_impl(operand, row, runtime, local)?;
             match op {
                 UnaryOp::Not => match logical_operand(value)? {
                     Some(value) => Ok(Value::Boolean(!value)),
@@ -1792,11 +1938,11 @@ fn eval_expr(expr: &BoundExpr, row: &EvalRow, runtime: &QueryRuntime) -> Result<
             }
         }
         BoundExpr::IsNull { operand, negated } => {
-            let is_null = eval_expr(operand, row, runtime)?.is_null();
+            let is_null = eval_expr_impl(operand, row, runtime, local)?.is_null();
             Ok(Value::Boolean(if *negated { !is_null } else { is_null }))
         }
         BoundExpr::InList { operand, list, negated } => {
-            let operand = eval_expr(operand, row, runtime)?;
+            let operand = eval_expr_impl(operand, row, runtime, local)?;
             if list.is_empty() {
                 return Ok(Value::Boolean(*negated));
             }
@@ -1805,7 +1951,7 @@ fn eval_expr(expr: &BoundExpr, row: &EvalRow, runtime: &QueryRuntime) -> Result<
             }
             let mut saw_null = false;
             for item in list {
-                let item = eval_expr(item, row, runtime)?;
+                let item = eval_expr_impl(item, row, runtime, local)?;
                 if item.is_null() {
                     saw_null = true;
                 } else if eval_binary(BinaryOp::Eq, operand.clone(), item)?
@@ -1824,7 +1970,7 @@ fn eval_expr(expr: &BoundExpr, row: &EvalRow, runtime: &QueryRuntime) -> Result<
             let rows = runtime.subqueries.get(*query).ok_or_else(|| {
                 DbError::Internal(format!("missing materialized subquery {query}"))
             })?;
-            let operand = eval_expr(operand, row, runtime)?;
+            let operand = eval_expr_impl(operand, row, runtime, local)?;
             if rows.is_empty() {
                 return Ok(Value::Boolean(*negated));
             }
