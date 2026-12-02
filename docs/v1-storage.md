@@ -7,6 +7,14 @@
   验收名单 `spec/v1/acceptance-map.md`、`spec/v1/independent-acceptance.md`。
 - 本文口径：**只描述已合入 `src/v1/` 的模块与已实际执行的验证记录**（第 8 节）。
   未实测的阈值一律写「未验证」，不当作通过。
+- 时效提醒（本轮只追加，**不改写历史正文**）：第 0–10 节全部按 main `53760ed`
+  基线编写，其中「门面仍是 `todo!("C1")`、`src/v1` 内 `todo!()` 共 36 处」以及
+  「`tests/v1_recovery.rs`、`tests/v1_storage_acceptance.rs`、`src/bin/v1_load.rs` 均不存在」
+  在当前任务分支 `task/23acf11a7a3e`（HEAD `1e6c58f`）已部分不再成立：
+  `grep -rn "todo!\|unimplemented!" src/v1 | wc -l` → **0**，两个测试入口已交付；
+  但 `src/bin/v1_load.rs` **仍不存在**，R01 负载子进程改为测试二进制自重执行。
+  该入口偏差的逐条对照与实测见**第 11 节**；第 0–10 节的其余基线陈述本轮未逐项
+  复核，留给后续文档/集成岗位更新。
 
 ## 0. 先读三句结论
 
@@ -66,6 +74,11 @@
 此外 `src/bin/v1_load.rs`（A1 派单里的 R01 负载驱动子进程）**未交付**，
 `examples/` 目录不存在，`tests/v1_recovery.rs`、`tests/v1_storage_acceptance.rs`
 等 M1/M2 验收入口也都不存在。
+
+> 上段与「不存在」的表述是 **main `53760ed` 基线**的历史记录，未被改写。
+> 当前任务分支已交付 `tests/v1_storage_acceptance.rs`、`tests/v1_recovery.rs`，
+> 但 `src/bin/v1_load.rs` 在本分支**仍然不存在**——R01 的负载子进程改由测试二进制
+> 自重执行承担。该入口偏差的完整记录与实测证据见第 11 节。
 
 ## 2. 落盘布局与格式
 
@@ -273,3 +286,107 @@ let _ = (recovered.pool, recovered.next_txn_id, recovered.next_lsn);
    「测试侧提交协议」换成产品自身实现后复验。
 4. B5 `planner` + `executor` → R08/R09/R10/R11；C1 门面 → R12；C2/C3 → CLI、migrate、样例。
 5. B6/B7/D1/D2/D3 独立差分、状态机、性能与发布验收 → M4 才能谈产品验收。
+
+## 11. R01 入口偏差：`src/bin/v1_load.rs` 不存在，负载子进程为测试二进制自重执行
+
+> 本节用途：**只记录入口偏差 + 可复现证据，供集成控制器核对**。冻结的
+> `spec/v1/acceptance-map.md`、`spec/v1/independent-acceptance.md` 与 R01–R16 一字未改，
+> 本文也不主张任何验收状态。适用基线：任务分支 `task/23acf11a7a3e` HEAD `1e6c58f`。
+
+### 11.1 冻结文档要求 vs 仓库实际
+
+| 项 | 冻结文档原文（位置） | 仓库实际（`1e6c58f` 实测） |
+|---|---|---|
+| R01 测试入口 | 「测试入口:`tests/v1_storage_acceptance.rs` + `src/bin/v1_load.rs`」（`spec/v1/independent-acceptance.md:133`） | `tests/v1_storage_acceptance.rs` 存在；`src/bin/v1_load.rs` **不存在** |
+| 负载驱动子进程 | 「负载驱动子进程为 `src/bin/v1_load.rs`」+「(仅做数据库操作;数据生成在测试父进程,R01 口径)」（`spec/v1/acceptance-map.md:9-10`）、R01 行 `:14` | 仓库无 `src/bin/` 目录：`ls src/bin` → `No such file or directory`；`git ls-files 'src/bin/*' \| wc -l` → `0`；`Cargo.toml` 无 `[[bin]]`/`path =` 条目，自动发现的唯一产品 bin 是 `src/main.rs`（v0.1 CLI `geekdb`） |
+
+结论：按冻结字面入口，`src/bin/v1_load.rs` 无法作为子进程启动。R01 的实际负载驱动子进程
+是**同一测试文件里的 `acc_bulk_child` 测试函数**——父进程把测试二进制自身 `exec` 出来，用
+libtest 的 `--exact` 只跑该函数（self-exec / 自重执行）。
+
+### 11.2 实际入口的精确位置（`1e6c58f` 行号）
+
+| 角色 | 位置 |
+|---|---|
+| 父进程 spawn（`std::env::current_exe()` + `--exact <name> --nocapture`） | `tests/v1_storage_acceptance.rs:990`（`spawn_child`；`current_exe()` 在 `:991`） |
+| 父进程装载驱动（入口名 `"acc_bulk_child"`、8 个 `GEEKDB_ACC_*` 环境变量、10 ms 采样线程、`GO` 批间门控） | `tests/v1_storage_acceptance.rs:1168`（`run_bulk_child`，入口名 `:1170`，`GO` 写出 `:1233`，峰值合成 `:1260`） |
+| 子进程入口 `#[test] fn acc_bulk_child()` | `tests/v1_storage_acceptance.rs:1397` |
+| 子进程主体 | `tests/v1_storage_acceptance.rs:1271`（`acc_bulk_child_body`） |
+| R01 用例（父进程侧生成数据 + 阈值断言） | `tests/v1_storage_acceptance.rs:1402`（`write_lines(&batch_file, …)` `:1454`；RSS 阈值断言 `:1530`/`:1541`） |
+
+派单/上一轮记录里引用的 `1392`（`acc_bulk_child`）、`1266`（`acc_bulk_child_body`）、
+「`1162` 附近」（`run_bulk_child`）对应提交 `7f0bb1c`；其后 `5920e6d`（+2 行）与
+`1e6c58f`（+3 行）使行号整体下移，函数与语义未变。
+
+### 11.3 测量协议语义未变（偏差只在“子进程载体”，不在“口径”）
+
+逐条对照 `spec/v1/independent-acceptance.md` R01（§3 数据与驱动、可证伪场景 1–4）：
+
+1. **数据生成在父进程**：父进程用固定种子生成 180000 行 × 1500 字节 payload 的 900 条
+   多行 INSERT，写到临时文件 `r01_batches.sql`（`write_lines`，`:1454`），并在父进程侧
+   独立算出期望校验和。**子进程不参与生成**。
+2. **子进程只做数据库操作，且不得整份读入载荷**：子进程 `BufReader::read_line` 逐行取
+   SQL 执行（`:1305`），每批 ack 后阻塞等父进程写 `GO`（`:1320` ↔ `:1233`）；只做
+   `open_with_config(8 MiB)`、`CREATE TABLE`、分批 INSERT，以及
+   `WHERE id > ? ORDER BY id LIMIT 2000` 的 keyset 分页扫描并逐行校验 payload。
+3. **只计被测子进程的 VmHWM**：父进程在子进程存活期间以 10 ms 轮询
+   `/proc/<pid>/status` 的 `VmHWM`（`:1192` 起的采样线程），并与子进程自读值取较大者
+   （`:1260`）；父进程内存不计入被测进程，用例并断言样本数 ≥ 20 否则视为测量不可信
+   （`:1525`）。与场景 4 的差异（**如实记录，不掩盖**）：实现里子进程是在**每批之间**
+   阻塞等父进程的 `GO`（控制管道），而不是“全部完成后额外阻塞一次等父进程读数”；
+   最终峰值因此取自「父进程采样最大值」与「子进程在 `ACC-BATCH` / `ACC-SCAN` 行自报的
+   `VmHWM`」两者较大值，仍满足「取较大者」且不会偏乐观（`VmHWM` 是单调高水位）。
+4. **口径只会更严，不会放松**：子进程载体是 libtest 测试二进制而非专用 `v1_load` bin，
+   其 `VmHWM` **额外包含 libtest 框架 + 测试二进制映像的常驻开销**，全部计入同一个
+   `≤ 131072 KiB` 预算。实测该开销下限（未设 `GEEKDB_ACC_MODE` 的 no-op 模式）：
+   `/usr/bin/time -v <test-bin> --exact acc_bulk_child --nocapture` →
+   Maximum resident set size = **2804 / 2832 / 2840 KiB**（3 次）。因此替代入口不可能给出
+   比 `src/bin/v1_load.rs` 更宽松的 RSS 读数。
+5. **阈值常量仍来自规格，且判定不宽于规格**：`R01_MIN_USER_PAYLOAD_BYTES = 256 MiB`（`:61`）、
+   `R01_BUFFER_POOL_BYTES = 8 MiB`（`:67`）、`R01_MAX_RSS_KIB = 128 * 1024`（`:70`）、
+   行数 180000 / payload 1500 字节（`:63`/`:65`），未下调；RSS 判定用的是
+   `peak_rss_kib < 131072`（`:1530`/`:1541`），比规格写的「≤ 131072 KiB」更严。
+6. **其余字面差异**（同样不放宽阈值，但控制器核对时应知道）：场景 2 原文为
+   `WHERE id > ? ORDER BY id LIMIT ?`，实现里游标 `id > ?` 走参数绑定，分页大小 2000
+   以常量 `R01_KEYSET_PAGE_ROWS` 拼进 SQL（`:1340`），仍满足「分页大小固定且不得一次性
+   收集所有行」；场景 1 的“多行 INSERT”以 `INSERT INTO … VALUES (…), (…)` 批量形式
+   生成（父进程 `:1434-1451`）。
+
+### 11.4 本分支实测（证明替代入口真实可执行，非纯文档声明）
+
+机器：Linux `6.14.0-37-generic` x86_64，Intel i7-14700F，31 GiB RAM，rustc/cargo 1.100.1，
+`--release` 构建。命令与退出码：
+
+```sh
+cargo test --release --test v1_storage_acceptance -- --exact acc_bulk_child --nocapture
+# test acc_bulk_child ... ok → 1 passed / 0 failed / 0 ignored，exit 0（自重执行入口可解析）
+
+cargo test --release --test v1_storage_acceptance -- --exact r01_larger_than_memory_bounded_buffer_pool --nocapture
+# 1 passed / 0 failed / 0 ignored，exit 0，finished in 48.82s
+```
+
+该次运行的 `EVIDENCE` 原文（未删减）：
+
+```
+EVIDENCE R01 generated sql_file=273329047 bytes payload=270000000 bytes batches=900
+EVIDENCE R01 rows=180000 user_payload=270000000 data.gdb=741937152 wal_segments=4 wal_total=53872500 pool=8MiB batches=900 keyset_pages=91 max_pages_read_per_page=179629 total_pages_read=8173395 peak_rss_kib=45620 (limit 131072 KiB, ratio 0.35) samples=2910 child_self_reported_kib=44420
+```
+
+- 子进程（load 阶段）峰值 RSS **45620 KiB < 131072 KiB**，样本 2910 个；重开扫描子进程同样
+  在阈值内；`data.gdb = 741937152` 字节 ≫ 池 8 MiB；插入/扫描行数与父进程独立校验和一致。
+- **状态不变**：`spec/v1/acceptance-map.md` 的 R01 状态列仍是「未验证」，本文不改为「通过」，
+  也不写进冻结文件。上述数字是 QA 侧在本分支的单次实测，是否作为 R01 验收入口登记由
+  独立评审 / 编排器决定。
+- 同一 self-exec 模式也用于 `tests/v1_recovery.rs:371`（R04 崩溃矩阵的子进程载体）；R04 的
+  冻结入口只列 `tests/v1_recovery.rs`，**不构成入口偏差**。
+
+### 11.5 需要控制器裁决的两项
+
+- 若要求字面满足冻结入口，需新增 `src/bin/v1_load.rs` 作为独立负载驱动 bin，并把
+  `run_bulk_child` 的 `current_exe()` 换成 `env!("CARGO_BIN_EXE_v1_load")`。**本子任务未新增该
+  文件**（仅记录偏差），避免在未获集成口径前改动已跑通的测量协议。
+- 第 11.3 节第 3/6 条的两个字面差异（控制管道阻塞时机、`LIMIT` 以常量而非 `?` 传入）是否
+  需要按冻结文本逐字对齐，同样由控制器给定口径；本节只做登记，未自行改动测试。
+- 顺带观察（不属于本节结论）：`max_pages_read_per_page=179629`、`total_pages_read=8173395`
+  说明 keyset 分页每页几乎重读整棵树；R01 阈值不涉及该比值，是否影响 R02/R11 的
+  `pages_read` 口径应由对应子任务评估，此处只留证据、不做判定。

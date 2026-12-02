@@ -121,6 +121,33 @@ cargo test --release --test v1_storage_acceptance             # exit 101：no te
 4. 长期声明：**进程中断（`abort()`）不等同于真实掉电验证**；`docs/v1-storage.md` 与本文
    都必须保留该限制。
 
+### 1.7 R01 入口偏差登记（任务分支 `task/23acf11a7a3e`，HEAD `1e6c58f`）
+
+本节只补充当前任务分支与冻结验收地图的**入口差异**，不改写上面按 main `53760ed` 记录的
+历史事实：
+
+- 第 1.6 节第 1 项的三个缺失入口中，`tests/v1_recovery.rs` 与 `tests/v1_storage_acceptance.rs`
+  已在当前任务分支交付；**`src/bin/v1_load.rs` 仍不存在**（仓库无 `src/bin/` 目录，
+  `Cargo.toml` 无 `[[bin]]`），而 `spec/v1/acceptance-map.md:9`、`:14` 与
+  `spec/v1/independent-acceptance.md:133` 把它列为 R01 负载驱动子进程。
+- 实际入口：测试二进制自重执行。父进程 `spawn_child`（`tests/v1_storage_acceptance.rs:990`，
+  `current_exe()` 在 `:991`）以 `--exact acc_bulk_child` 启动子进程入口（`:1397`，主体
+  `acc_bulk_child_body` 在 `:1271`），驱动在 `:1168`。
+- 测量协议语义未变：父进程预生成 270,000,000 字节载荷与期望校验和，子进程只做数据库
+  操作且逐行读 SQL；只计子进程 `/proc/<pid>/status:VmHWM`。子进程额外包含 libtest 开销
+  （no-op 模式实测峰值 2804/2832/2840 KiB），因此 RSS 口径**更严格而非放宽**。
+- 本分支实测（命令、退出码与 `EVIDENCE` 原文见 `docs/v1-storage.md` 第 11.4 节）：
+
+  ```sh
+  cargo test --release --test v1_storage_acceptance -- --exact r01_larger_than_memory_bounded_buffer_pool --nocapture
+  # 1 passed / 0 failed / 0 ignored，exit 0，finished in 48.82s
+  ```
+
+  子进程峰值 RSS 45620 KiB（上限 131072 KiB，2910 个样本）。
+  **R01 在冻结表里的状态仍为「未验证」**，本文不自行改为通过；是否认可该替代入口或
+  要求补交 `src/bin/v1_load.rs`，由集成控制器 / 编排器决定。
+- 逐条对照与行号证据见 [`v1-storage.md`](v1-storage.md) 第 11 节。
+
 ---
 
 ## 第二部分：v0.1 历史进度记录（原样保留）
