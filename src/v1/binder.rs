@@ -125,6 +125,247 @@ pub fn bind(stmt: &Statement, catalog: &CatalogCache) -> Result<BoundStatement> 
     Ok(BoundStatement { output, param_count: binder.param_count, kind })
 }
 
+/// Re-check bound expressions with the actual parameter values. Binding alone
+/// deliberately gives `?` no type; doing this before opening a scan keeps type
+/// errors deterministic for empty inputs and independent of index selection.
+pub(crate) fn validate_parameters(
+    bound: &BoundStatement,
+    catalog: &CatalogCache,
+    params: &[Value],
+) -> Result<()> {
+    match &bound.kind {
+        BoundKind::Query(query) => validate_query_parameters(query, catalog, params),
+        BoundKind::Insert { table, columns, rows } => {
+            let def = catalog
+                .get(table)
+                .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+            for row in rows {
+                for (position, expr) in row.iter().enumerate() {
+                    let column = columns.get(position).ok_or_else(|| {
+                        DbError::Internal("INSERT column/value arity mismatch".into())
+                    })?;
+                    let expected = def.columns.get(*column).ok_or_else(|| {
+                        DbError::Internal("INSERT target column is out of bounds".into())
+                    })?.data_type;
+                    let found = expression_runtime_type(expr, &[], &[], params, catalog)?;
+                    check_eq(Some(expected), found)?;
+                }
+            }
+            Ok(())
+        }
+        BoundKind::Update { table, assignments, filter, subqueries } => {
+            let def = catalog
+                .get(table)
+                .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+            let sources = vec![def];
+            for (column, expr) in assignments {
+                let expected = def.columns.get(*column).ok_or_else(|| {
+                    DbError::Internal("UPDATE target column is out of bounds".into())
+                })?.data_type;
+                let found = expression_runtime_type(expr, &sources, subqueries, params, catalog)?;
+                check_eq(Some(expected), found)?;
+            }
+            if let Some(filter) = filter {
+                expression_runtime_type(filter, &sources, subqueries, params, catalog)?;
+            }
+            for query in subqueries {
+                validate_query_parameters(query, catalog, params)?;
+            }
+            Ok(())
+        }
+        BoundKind::Delete { table, filter, subqueries } => {
+            let def = catalog
+                .get(table)
+                .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+            let sources = vec![def];
+            if let Some(filter) = filter {
+                expression_runtime_type(filter, &sources, subqueries, params, catalog)?;
+            }
+            for query in subqueries {
+                validate_query_parameters(query, catalog, params)?;
+            }
+            Ok(())
+        }
+        BoundKind::Explain(inner) => validate_parameters(inner, catalog, params),
+        BoundKind::CreateTable(_)
+        | BoundKind::DropTable { .. }
+        | BoundKind::CreateIndex { .. }
+        | BoundKind::DropIndex { .. }
+        | BoundKind::Begin
+        | BoundKind::BeginRead
+        | BoundKind::Commit
+        | BoundKind::Rollback
+        | BoundKind::Checkpoint => Ok(()),
+    }
+}
+
+fn validate_query_parameters(
+    query: &BoundQuery,
+    catalog: &CatalogCache,
+    params: &[Value],
+) -> Result<()> {
+    let mut sources = Vec::with_capacity(query.sources.len());
+    for source in &query.sources {
+        sources.push(
+            catalog
+                .get(&source.table)
+                .ok_or_else(|| DbError::UnknownTable(source.table.clone()))?,
+        );
+    }
+    for source in &query.sources {
+        if let Some((_, on)) = &source.join {
+            expression_runtime_type(on, &sources, &query.subqueries, params, catalog)?;
+        }
+    }
+    for expr in query
+        .projection
+        .iter()
+        .chain(query.filter.iter())
+        .chain(query.group_by.iter())
+        .chain(query.having.iter())
+        .chain(query.order_by.iter().map(|(expr, _)| expr))
+    {
+        expression_runtime_type(expr, &sources, &query.subqueries, params, catalog)?;
+    }
+    for subquery in &query.subqueries {
+        validate_query_parameters(subquery, catalog, params)?;
+    }
+    Ok(())
+}
+
+fn expression_runtime_type(
+    expr: &BoundExpr,
+    sources: &[&TableDef],
+    subqueries: &[BoundQuery],
+    params: &[Value],
+    catalog: &CatalogCache,
+) -> Result<Option<DataType>> {
+    match expr {
+        BoundExpr::Literal(value) => Ok(value.data_type()),
+        BoundExpr::Param(index) => {
+            let position = index.checked_sub(1).ok_or_else(|| {
+                DbError::InvalidOperation("parameter positions are one-based".into())
+            })?;
+            let value = params.get(position).ok_or(DbError::ParameterCount {
+                expected: *index,
+                found: params.len(),
+            })?;
+            Ok(value.data_type())
+        }
+        BoundExpr::Column { source, index } => {
+            let column = sources
+                .get(*source)
+                .and_then(|source| source.columns.get(*index))
+                .ok_or_else(|| {
+                    DbError::Internal(format!(
+                        "bound column source {source}, index {index} is out of bounds"
+                    ))
+                })?;
+            Ok(Some(column.data_type))
+        }
+        BoundExpr::Binary { op, left, right } => {
+            let left = expression_runtime_type(left, sources, subqueries, params, catalog)?;
+            let right = expression_runtime_type(right, sources, subqueries, params, catalog)?;
+            match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                    require_arith(left)?;
+                    require_arith(right)?;
+                    Ok(Some(DataType::BigInt))
+                }
+                BinaryOp::Eq | BinaryOp::Ne => {
+                    check_eq(left, right)?;
+                    Ok(Some(DataType::Boolean))
+                }
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                    check_order(left, right)?;
+                    Ok(Some(DataType::Boolean))
+                }
+                BinaryOp::And | BinaryOp::Or => {
+                    require_logical(left)?;
+                    require_logical(right)?;
+                    Ok(Some(DataType::Boolean))
+                }
+            }
+        }
+        BoundExpr::Unary { op, operand } => {
+            let operand = expression_runtime_type(operand, sources, subqueries, params, catalog)?;
+            match op {
+                UnaryOp::Not => {
+                    require_logical(operand)?;
+                    Ok(Some(DataType::Boolean))
+                }
+                UnaryOp::Neg => {
+                    require_arith(operand)?;
+                    Ok(Some(DataType::BigInt))
+                }
+            }
+        }
+        BoundExpr::IsNull { operand, .. } => {
+            expression_runtime_type(operand, sources, subqueries, params, catalog)?;
+            Ok(Some(DataType::Boolean))
+        }
+        BoundExpr::InList { operand, list, .. } => {
+            let operand = expression_runtime_type(operand, sources, subqueries, params, catalog)?;
+            for item in list {
+                let item = expression_runtime_type(item, sources, subqueries, params, catalog)?;
+                check_eq(operand, item)?;
+            }
+            Ok(Some(DataType::Boolean))
+        }
+        BoundExpr::InSubquery { operand, query, .. } => {
+            let operand = expression_runtime_type(operand, sources, subqueries, params, catalog)?;
+            let subquery = subquery_output_type(*query, subqueries, params, catalog)?;
+            check_eq(operand, subquery)?;
+            Ok(Some(DataType::Boolean))
+        }
+        BoundExpr::Exists { .. } => Ok(Some(DataType::Boolean)),
+        BoundExpr::ScalarSubquery(query) => {
+            subquery_output_type(*query, subqueries, params, catalog)
+        }
+        BoundExpr::Aggregate { func, arg, .. } => {
+            let arg = arg
+                .as_deref()
+                .map(|arg| expression_runtime_type(arg, sources, subqueries, params, catalog))
+                .transpose()?
+                .flatten();
+            match func {
+                AggFunc::Sum | AggFunc::Avg => require_arith(arg)?,
+                _ => {}
+            }
+            Ok(Some(match func {
+                AggFunc::Count | AggFunc::Sum | AggFunc::Avg => DataType::BigInt,
+                AggFunc::Min | AggFunc::Max => match arg {
+                    Some(data_type) => data_type,
+                    None => return Ok(None),
+                },
+            }))
+        }
+    }
+}
+
+fn subquery_output_type(
+    index: usize,
+    subqueries: &[BoundQuery],
+    params: &[Value],
+    catalog: &CatalogCache,
+) -> Result<Option<DataType>> {
+    let query = subqueries.get(index).ok_or_else(|| {
+        DbError::Internal(format!("bound subquery {index} is missing"))
+    })?;
+    let mut sources = Vec::with_capacity(query.sources.len());
+    for source in &query.sources {
+        sources.push(
+            catalog
+                .get(&source.table)
+                .ok_or_else(|| DbError::UnknownTable(source.table.clone()))?,
+        );
+    }
+    let expression = query.projection.first().ok_or_else(|| {
+        DbError::InvalidOperation("subquery returned no columns".into())
+    })?;
+    expression_runtime_type(expression, &sources, &query.subqueries, params, catalog)
+}
+
 impl<'a> Binder<'a> {
     fn bind_statement(&mut self, stmt: &Statement) -> Result<(Vec<OutputColumn>, BoundKind)> {
         match stmt {
@@ -930,31 +1171,35 @@ fn render_expr(expr: &Expr) -> String {
         Expr::Param(_) => "?".to_string(),
         Expr::Column { name, .. } => name.clone(),
         Expr::Binary { op, left, right } => {
-            let l = render_expr(left);
-            let r = render_expr(right);
+            let l = render_expr_child(left);
+            let r = render_expr_child(right);
             match op {
                 BinaryOp::And => format!("{l} and {r}"),
                 BinaryOp::Or => format!("{l} or {r}"),
                 other => format!("{l}{}{r}", op_text(*other)),
             }
         }
-        Expr::Unary { op: UnaryOp::Not, operand } => format!("not {}", render_expr(operand)),
-        Expr::Unary { op: UnaryOp::Neg, operand } => format!("-{}", render_expr(operand)),
+        Expr::Unary { op: UnaryOp::Not, operand } => {
+            format!("not {}", render_expr_child(operand))
+        }
+        Expr::Unary { op: UnaryOp::Neg, operand } => {
+            format!("-{}", render_expr_child(operand))
+        }
         Expr::IsNull { operand, negated } => {
             if *negated {
-                format!("{} is not null", render_expr(operand))
+                format!("{} is not null", render_expr_child(operand))
             } else {
-                format!("{} is null", render_expr(operand))
+                format!("{} is null", render_expr_child(operand))
             }
         }
         Expr::InList { operand, list, negated } => {
             let joined: Vec<String> = list.iter().map(render_expr).collect();
             let keyword = if *negated { "not in" } else { "in" };
-            format!("{} {}({})", render_expr(operand), keyword, joined.join(", "))
+            format!("{} {}({})", render_expr_child(operand), keyword, joined.join(", "))
         }
         Expr::InSubquery { operand, negated, .. } => {
             let keyword = if *negated { "not in" } else { "in" };
-            format!("{} {}(select)", render_expr(operand), keyword)
+            format!("{} {}(select)", render_expr_child(operand), keyword)
         }
         Expr::Exists { negated, .. } => {
             if *negated { "not exists (select)".to_string() } else { "exists (select)".to_string() }
@@ -973,6 +1218,22 @@ fn render_expr(expr: &Expr) -> String {
             };
             format!("{}({})", func_name(*func).to_lowercase(), inner)
         }
+    }
+}
+
+fn render_expr_child(expr: &Expr) -> String {
+    let rendered = render_expr(expr);
+    if matches!(
+        expr,
+        Expr::Binary { .. }
+            | Expr::Unary { .. }
+            | Expr::IsNull { .. }
+            | Expr::InList { .. }
+            | Expr::InSubquery { .. }
+    ) {
+        format!("({rendered})")
+    } else {
+        rendered
     }
 }
 

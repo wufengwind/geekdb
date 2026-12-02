@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{DbError, Result};
 use crate::v1::ast::Statement;
-use crate::v1::binder::{self, BoundStatement, OutputColumn};
+use crate::v1::binder::{self, BoundKind, BoundStatement, OutputColumn};
 use crate::v1::buffer_pool::{BufferPool, SharedPool};
 use crate::v1::catalog_v1::CatalogCache;
 use crate::v1::checkpoint;
-use crate::v1::executor::{ExecOutcome, OutcomeKind, Rows};
+use crate::v1::executor::{self, ExecOutcome, OutcomeKind, Rows};
 use crate::v1::lock::{DbLatch, ExclusiveGuard, SharedGuard};
 use crate::v1::pager::{page_checksum, PageId, ProcessLock, PAGE_SIZE};
 use crate::v1::parser;
@@ -91,7 +91,6 @@ impl Shared {
     }
 }
 
-#[allow(dead_code)]
 enum TxnState {
     Read { guard: SharedGuard },
     Write { guard: ExclusiveGuard, owner: TxnId, undo: UndoLog },
@@ -184,26 +183,48 @@ impl Session {
         Ok(outcomes)
     }
 
-    pub fn query(&mut self, _sql: &str) -> Result<Rows<'_>> {
-        Err(DbError::Unsupported(
-            "v1 streaming query execution is wired by the planner/executor task (B5)".into(),
-        ))
+    pub fn query(&mut self, sql: &str) -> Result<Rows<'_>> {
+        let stmt = parser::parse(sql)?;
+        self.query_statement(&stmt, Vec::new())
     }
 
     pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
         let stmt = parser::parse(sql)?;
-        let bound = {
-            let catalog = self
-                .shared
-                .catalog
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            binder::bind(&stmt, &catalog)?
-        };
-        Ok(PreparedStatement { bound, params: None })
+        // Binding is a catalog read. Take the shared latch so another writer's
+        // transaction-local DDL cache can never leak into a prepared statement.
+        let guard = self.acquire_read_guard()?;
+        let bound = self.bind_statement(&stmt)?;
+        drop(guard);
+        Ok(PreparedStatement { statement: stmt, bound, params: None })
+    }
+
+    fn bind_statement(&self, stmt: &Statement) -> Result<BoundStatement> {
+        let catalog = self
+            .shared
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        binder::bind(stmt, &catalog)
+    }
+
+    fn validate_bound_parameters(&self, bound: &BoundStatement, params: &[Value]) -> Result<()> {
+        let catalog = self
+            .shared
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        binder::validate_parameters(bound, &catalog, params)
     }
 
     fn execute_statement(&mut self, stmt: &Statement) -> Result<ExecOutcome> {
+        self.execute_statement_with_params(stmt, Vec::new())
+    }
+
+    fn execute_statement_with_params(
+        &mut self,
+        stmt: &Statement,
+        params: Vec<Value>,
+    ) -> Result<ExecOutcome> {
         match stmt {
             Statement::Begin => {
                 self.begin()?;
@@ -222,24 +243,223 @@ impl Session {
                 Ok(outcome(OutcomeKind::Rollback))
             }
             Statement::Checkpoint => {
-                if self.in_transaction() {
-                    return Err(DbError::InvalidOperation(
-                        "CHECKPOINT cannot run inside an active transaction".into(),
-                    ));
-                }
-                match self.shared.run_checkpoint() {
-                    Ok(()) => Ok(outcome(OutcomeKind::Checkpoint)),
-                    Err(err @ DbError::LockTimeout) => Err(err),
-                    Err(err) => {
-                        self.shared.mark_faulted();
-                        Err(err)
-                    }
-                }
+                self.execute_checkpoint()?;
+                Ok(outcome(OutcomeKind::Checkpoint))
             }
-            _ => Err(DbError::Unsupported(
-                "v1 statement execution is wired by the planner/executor task (B5)".into(),
-            )),
+            Statement::Select(_) => self.execute_select_statement(stmt, params),
+            Statement::Explain(_) => self.execute_explain_statement(stmt, params),
+            _ => self.execute_write_statement(stmt, params),
         }
+    }
+
+    fn acquire_read_guard(&self) -> Result<Option<SharedGuard>> {
+        if self.txn.is_none() {
+            Ok(Some(self.shared.latch.shared(self.shared.config.lock_timeout)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn query_statement(&mut self, stmt: &Statement, params: Vec<Value>) -> Result<Rows<'_>> {
+        if !matches!(stmt, Statement::Select(_)) {
+            return Err(DbError::InvalidOperation(
+                "streaming query requires a SELECT statement".into(),
+            ));
+        }
+        // Bind, plan, and open the cursor under the same latch that Rows will
+        // retain. An existing transaction already owns the correct latch.
+        let guard = self.acquire_read_guard()?;
+        let bound = self.bind_statement(stmt)?;
+        self.stream_bound(&bound, params, guard)
+    }
+
+    fn stream_bound(
+        &self,
+        bound: &BoundStatement,
+        params: Vec<Value>,
+        guard: Option<SharedGuard>,
+    ) -> Result<Rows<'_>> {
+        check_parameter_count(bound, params.len())?;
+        self.validate_bound_parameters(bound, &params)?;
+        let BoundKind::Query(query) = &bound.kind else {
+            return Err(DbError::InvalidOperation(
+                "streaming query requires a SELECT statement".into(),
+            ));
+        };
+        let plan = executor::make_plan(query, &self.shared, &params)?;
+        executor::stream_query(
+            query,
+            plan,
+            bound.output.clone(),
+            self.shared.clone(),
+            params,
+            guard,
+        )
+    }
+
+    fn execute_select_statement(
+        &mut self,
+        stmt: &Statement,
+        params: Vec<Value>,
+    ) -> Result<ExecOutcome> {
+        let guard = self.acquire_read_guard()?;
+        let bound = self.bind_statement(stmt)?;
+        let columns = bound.output.clone();
+        let mut rows = self.stream_bound(&bound, params, guard)?;
+        let mut output = Vec::new();
+        while let Some(row) = rows.next() {
+            output.push(row?);
+        }
+        let stats = rows.stats();
+        Ok(ExecOutcome {
+            kind: OutcomeKind::Select,
+            columns,
+            rows: output,
+            affected: 0,
+            stats,
+            explain: None,
+        })
+    }
+
+    fn execute_explain_statement(
+        &mut self,
+        stmt: &Statement,
+        params: Vec<Value>,
+    ) -> Result<ExecOutcome> {
+        let guard = self.acquire_read_guard()?;
+        let bound = self.bind_statement(stmt)?;
+        check_parameter_count(&bound, params.len())?;
+        self.validate_bound_parameters(&bound, &params)?;
+        let BoundKind::Explain(inner) = &bound.kind else {
+            return Err(DbError::Internal("EXPLAIN binding changed statement kind".into()));
+        };
+        let BoundKind::Query(query) = &inner.kind else {
+            return Err(DbError::Unsupported(
+                "EXPLAIN currently requires a SELECT statement".into(),
+            ));
+        };
+        let plan = executor::make_plan(query, &self.shared, &params)?;
+        drop(guard);
+        Ok(ExecOutcome {
+            kind: OutcomeKind::Explain,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected: 0,
+            stats: Default::default(),
+            explain: Some(crate::v1::planner::explain(&plan)),
+        })
+    }
+
+    fn execute_checkpoint(&self) -> Result<()> {
+        if self.in_transaction() {
+            return Err(DbError::InvalidOperation(
+                "CHECKPOINT cannot run inside an active transaction".into(),
+            ));
+        }
+        match self.shared.run_checkpoint() {
+            Ok(()) => Ok(()),
+            Err(err @ DbError::LockTimeout) => Err(err),
+            Err(err) => {
+                self.shared.mark_faulted();
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_write_statement(
+        &mut self,
+        stmt: &Statement,
+        params: Vec<Value>,
+    ) -> Result<ExecOutcome> {
+        if self.shared.is_faulted() {
+            return Err(DbError::DatabaseFaulted);
+        }
+        if matches!(self.txn, Some(TxnState::Read { .. })) {
+            return Err(DbError::ReadOnlyTransaction);
+        }
+        let automatic = self.txn.is_none();
+        if automatic {
+            self.begin()?;
+        }
+
+        // Bind only after this session owns the write latch. Besides providing
+        // a stable schema, this hides another transaction's uncommitted DDL.
+        let bound = match self.bind_statement(stmt).and_then(|bound| {
+            check_parameter_count(&bound, params.len())?;
+            self.validate_bound_parameters(&bound, &params)?;
+            Ok(bound)
+        }) {
+            Ok(bound) => bound,
+            Err(error) => {
+                if automatic && self.txn.is_some() {
+                    self.rollback()?;
+                }
+                return Err(error);
+            }
+        };
+
+        let result = match &mut self.txn {
+            Some(TxnState::Write { owner, undo, .. }) => {
+                {
+                    let pool = self.shared.pool_guard();
+                    undo.begin_statement(&pool);
+                }
+                executor::execute_write(
+                    &bound,
+                    self.shared.clone(),
+                    &params,
+                    *owner,
+                    undo,
+                )
+            }
+            _ => {
+                return Err(DbError::Internal(
+                    "write execution did not acquire a write transaction".into(),
+                ));
+            }
+        };
+
+        match result {
+            Ok(outcome) => {
+                if automatic {
+                    self.commit()?;
+                }
+                Ok(outcome)
+            }
+            Err(error) => self.handle_write_error(error, automatic),
+        }
+    }
+
+    fn handle_write_error(&mut self, error: DbError, automatic: bool) -> Result<ExecOutcome> {
+        let statement_rollback = match &mut self.txn {
+            Some(TxnState::Write { undo, .. }) => {
+                let mut catalog = self
+                    .shared
+                    .catalog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut pool = self.shared.pool_guard();
+                catalog.rollback_statement(&mut pool, undo)
+            }
+            _ => Ok(()),
+        };
+        if let Err(rollback_error) = statement_rollback {
+            self.shared.mark_faulted();
+            if self.txn.is_some() {
+                let _ = self.rollback();
+            }
+            return Err(rollback_error);
+        }
+
+        let abort_transaction = automatic
+            || matches!(error, DbError::ResourceLimit(_) | DbError::Io(_));
+        if abort_transaction && self.txn.is_some() {
+            self.rollback()?;
+        }
+        if matches!(error, DbError::Io(_)) {
+            self.shared.mark_faulted();
+        }
+        Err(error)
     }
 
     fn allocate_txn_id(&self) -> Result<TxnId> {
@@ -318,8 +538,14 @@ impl Session {
     }
 
     fn rollback_write(&self, undo: &mut UndoLog) -> Result<()> {
+        let mut catalog = self
+            .shared
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut pool = self.shared.pool_guard();
-        undo.rollback_txn(&mut pool)
+        undo.rollback_txn(&mut pool)?;
+        catalog.reload(&mut pool)
     }
 }
 
@@ -330,6 +556,16 @@ impl Drop for Session {
             let _ = self.rollback_write(&mut undo);
         }
     }
+}
+
+fn check_parameter_count(bound: &BoundStatement, found: usize) -> Result<()> {
+    if bound.param_count != found {
+        return Err(DbError::ParameterCount {
+            expected: bound.param_count,
+            found,
+        });
+    }
+    Ok(())
 }
 
 fn outcome(kind: OutcomeKind) -> ExecOutcome {
@@ -368,6 +604,7 @@ fn build_commit_pages(
 }
 
 pub struct PreparedStatement {
+    statement: Statement,
     bound: BoundStatement,
     params: Option<Vec<Value>>,
 }
@@ -392,15 +629,18 @@ impl PreparedStatement {
         Ok(())
     }
 
-    pub fn execute(&mut self, _session: &mut Session) -> Result<ExecOutcome> {
-        Err(DbError::Unsupported(
-            "prepared statement execution is wired by the planner/executor task (B5)".into(),
-        ))
+    pub fn execute(&mut self, session: &mut Session) -> Result<ExecOutcome> {
+        let params = self.params.clone().unwrap_or_default();
+        session.execute_statement_with_params(&self.statement, params)
     }
 
-    pub fn query<'s>(&mut self, _session: &'s mut Session) -> Result<Rows<'s>> {
-        Err(DbError::Unsupported(
-            "prepared statement streaming is wired by the planner/executor task (B5)".into(),
-        ))
+    pub fn query<'s>(&mut self, session: &'s mut Session) -> Result<Rows<'s>> {
+        if !matches!(self.statement, Statement::Select(_)) {
+            return Err(DbError::InvalidOperation(
+                "PreparedStatement::query requires a SELECT statement".into(),
+            ));
+        }
+        let params = self.params.clone().unwrap_or_default();
+        session.query_statement(&self.statement, params)
     }
 }

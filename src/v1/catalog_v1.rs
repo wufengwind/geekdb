@@ -163,7 +163,7 @@ fn decode_table_def(key: &[u8], value: &[u8]) -> Result<TableDef> {
     Ok(def)
 }
 
-fn decode_row(def: &TableDef, bytes: &[u8]) -> Result<Row> {
+pub(crate) fn decode_row(def: &TableDef, bytes: &[u8]) -> Result<Row> {
     let row: Row = serde_json::from_slice(bytes).map_err(|err| {
         DbError::PageCorrupted(format!("table {}: invalid row blob: {err}", def.name))
     })?;
@@ -734,29 +734,38 @@ fn check_referencing_rows(
             if unchanged {
                 continue;
             }
-            for stored in scan_table_rows(pool, child, stats)? {
-                if &child.name == &parent.name && stored.key.as_slice() == old_key {
-                    // The modified row's own reference is exempt only when the
-                    // row disappears (DELETE) or its foreign-key value moves
-                    // off `old_value`. If the row survives with this FK still
-                    // equal to `old_value`, it is itself a referencing child
-                    // of the key being removed and must block the write.
-                    let leaves_old_value = match new_row {
-                        None => true,
-                        Some(row) => row.get(fk.column) != Some(old_value),
-                    };
-                    if leaves_old_value {
-                        continue;
+            btree::visit_range(
+                pool,
+                child.row_root,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                stats,
+                |_, _, key, value| {
+                    let stored = StoredRow { key, row: decode_row(child, &value)? };
+                    if child.name == parent.name && stored.key.as_slice() == old_key {
+                        // The modified row's own reference is exempt only when the
+                        // row disappears (DELETE) or its foreign-key value moves
+                        // off `old_value`. If the row survives with this FK still
+                        // equal to `old_value`, it is itself a referencing child
+                        // of the key being removed and must block the write.
+                        let leaves_old_value = match new_row {
+                            None => true,
+                            Some(row) => row.get(fk.column) != Some(old_value),
+                        };
+                        if leaves_old_value {
+                            return Ok(());
+                        }
                     }
-                }
-                if stored.row.get(fk.column) == Some(old_value) {
-                    return Err(DbError::ForeignKeyViolation {
-                        table: child.name.clone(),
-                        column: child.columns[fk.column].name.clone(),
-                        parent: format!("{}.{}", parent.name, fk.parent_column),
-                    });
-                }
-            }
+                    if stored.row.get(fk.column) == Some(old_value) {
+                        return Err(DbError::ForeignKeyViolation {
+                            table: child.name.clone(),
+                            column: child.columns[fk.column].name.clone(),
+                            parent: format!("{}.{}", parent.name, fk.parent_column),
+                        });
+                    }
+                    Ok(())
+                },
+            )?;
         }
     }
     Ok(())
@@ -1116,19 +1125,27 @@ impl CatalogCache {
             root: btree::create_root(pool, owner, undo, &mut stats)?,
         };
 
-        for stored in scan_table_rows(pool, &def, &mut stats)? {
-            let Some((key, value)) = index_entry(&index, &stored.row, &stored.key)? else {
-                continue;
-            };
-            if unique && btree::search(pool, index.root, &key, &mut stats)?.is_some() {
-                return Err(DbError::UniqueViolation {
-                    table: def.name.clone(),
-                    index: index.name.clone(),
-                    key: stored.row[column].clone(),
-                });
-            }
-            btree::insert(pool, &mut index.root, &key, &value, owner, undo, &mut stats)?;
-        }
+        btree::visit_range(
+            pool,
+            def.row_root,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            &mut stats,
+            |pool, stats, row_key, row_value| {
+                let row = decode_row(&def, &row_value)?;
+                let Some((key, value)) = index_entry(&index, &row, &row_key)? else {
+                    return Ok(());
+                };
+                if unique && btree::search(pool, index.root, &key, stats)?.is_some() {
+                    return Err(DbError::UniqueViolation {
+                        table: def.name.clone(),
+                        index: index.name.clone(),
+                        key: row[column].clone(),
+                    });
+                }
+                btree::insert(pool, &mut index.root, &key, &value, owner, undo, stats)
+            },
+        )?;
 
         def.indexes.push(index);
         self.persist_def_with_meta(pool, meta, def, owner, undo, &mut stats)
