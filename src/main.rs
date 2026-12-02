@@ -9,7 +9,7 @@
 //! geekdb --data-dir DIR [--execute SQL | --file PATH]   v0.1 engine (behaviour unchanged)
 //! geekdb v1 <data_dir> [-c SQL | --file PATH] [--stats] [--explain SQL]
 //!                                                        v1 kernel: pager, B+Tree, WAL,
-//!                                                        MVCC, executor
+//!                                                        buffer pool, executor
 //! geekdb migrate <v0_dir> <v1_dir>                      v0.1 catalog -> new v1 database
 //! geekdb checkpoint <data_dir>                          explicit v1 checkpoint
 //! ```

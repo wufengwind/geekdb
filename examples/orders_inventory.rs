@@ -198,9 +198,9 @@ fn place_order(db: &Database) {
     assert_eq!(stock, STOCK_BEFORE, "writer sees its committed stock");
     let price = integer(&mut writer, &format!("SELECT price_cents FROM products WHERE sku = {SKU}"));
 
-    // v1 SQL has no arithmetic expressions (spec/v1/sql.md §1), so the
-    // application computes the derived values and the kernel guards the
-    // invariants with CHECK / NOT NULL / REFERENCES.
+    // Read the current values and compute the new state inside the same write
+    // transaction. The kernel guards the resulting invariants with CHECK /
+    // NOT NULL / REFERENCES; no other writer can interleave with this update.
     let new_stock = stock - QUANTITY;
     let total = price * QUANTITY;
 
@@ -416,6 +416,12 @@ fn rejected_oversell(db: &Database) {
     session
         .execute("INSERT INTO orders (id, customer_id, total_cents) VALUES (7099, 1, 0)")
         .expect("insert the order that will be abandoned");
+    session
+        .execute(&format!(
+            "INSERT INTO order_items (id, order_id, sku, quantity, unit_cents) \
+             VALUES (8002, 7099, {SKU}, 1, 500)"
+        ))
+        .expect("insert the order item that will be abandoned");
     match session.execute(&format!("UPDATE products SET stock = -1 WHERE sku = {SKU}")) {
         Err(DbError::CheckViolation { table, expr }) => {
             println!("   kernel rejected the oversell: CHECK `{expr}` violated on {table}");

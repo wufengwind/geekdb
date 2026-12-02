@@ -8,6 +8,5 @@
 //   cargo run --example orders_inventory
 //   cargo run --example order_inventory
 //
-// The include must be the first item in the file: the included module documents
-// itself with `//!` inner doc comments, which rustc only accepts before items.
+// Keep this entry point as a thin alias of the specification-named example.
 include!("orders_inventory.rs");

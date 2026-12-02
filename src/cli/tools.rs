@@ -429,7 +429,12 @@ fn directory_sizes(data_dir: &Path) -> Result<(u64, u64, usize), CliError> {
                 })?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.starts_with("wal-") && name.ends_with(".log") {
-                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let len = entry
+                        .metadata()
+                        .map_err(|e| {
+                            CliError::io(format!("cannot stat '{}': {e}", entry.path().display()))
+                        })?
+                        .len();
                     segments.push((name, len));
                 }
             }
@@ -502,5 +507,4 @@ fn parse_migrate_args(args: &[String]) -> Result<Option<(PathBuf, PathBuf)>, Cli
         )),
     }
 }
-
 

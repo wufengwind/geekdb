@@ -392,25 +392,52 @@ fn seeded_shop_answers_reporting_queries_exactly() {
 #[test]
 fn checkout_transaction_is_atomic_and_visible_after_commit() {
     let dir = TempDir::new("checkout");
-    // A short lock timeout keeps the "second writer is blocked" assertion quick.
-    let db = open_with(dir.path(), config(8 * 1024 * 1024, Duration::from_millis(300)));
+    // A short lock timeout keeps the blocked-reader/writer assertions quick.
+    let db = open_with(
+        dir.path(),
+        config(8 * 1024 * 1024, Duration::from_millis(300)),
+    );
     let mut clerk = db.session().expect("clerk session");
     setup(&mut clerk);
 
-    let impossible = Mutex::new(Vec::<i64>::new());
-    let saw_pre_commit_state = std::sync::atomic::AtomicBool::new(false);
-    let samples = Mutex::new(0usize);
+    // Establish the committed pre-checkout state before the writer takes the
+    // exclusive latch. A read transaction cannot coexist with that writer.
+    let mut observer = db.session().expect("pre-commit observer");
+    observer.begin_read().expect("begin pre-commit read");
+    assert_eq!(
+        scalar_i64(&mut observer, "SELECT stock FROM products WHERE sku = 1000"),
+        37
+    );
+    assert!(
+        rows_of(
+            &mut observer,
+            "SELECT id FROM order_items WHERE order_id = 7100"
+        )
+        .is_empty()
+    );
+    observer.commit().expect("commit pre-commit read");
+    drop(observer);
 
-    // The clerk's transaction is open while the reader runs, so the reader can
-    // only ever see "before" or "after", never a half-applied order.
     begin_write(&mut clerk, Duration::from_secs(10));
     exec(&mut clerk, "INSERT INTO orders VALUES (7100, 3, 1500, TRUE)");
-    exec(&mut clerk, "INSERT INTO order_items VALUES (8100, 7100, 1000, 3, 500)");
+    exec(
+        &mut clerk,
+        "INSERT INTO order_items VALUES (8100, 7100, 1000, 3, 500)",
+    );
     exec(&mut clerk, "UPDATE products SET stock = 34 WHERE sku = 1000");
 
     // Read-your-own-writes inside the transaction.
-    assert_eq!(scalar_i64(&mut clerk, "SELECT stock FROM products WHERE sku = 1000"), 34);
-    assert_eq!(scalar_i64(&mut clerk, "SELECT COUNT(*) FROM order_items WHERE order_id = 7100"), 1);
+    assert_eq!(
+        scalar_i64(&mut clerk, "SELECT stock FROM products WHERE sku = 1000"),
+        34
+    );
+    assert_eq!(
+        scalar_i64(
+            &mut clerk,
+            "SELECT COUNT(*) FROM order_items WHERE order_id = 7100"
+        ),
+        1
+    );
 
     // The writer latch is exclusive: a second session cannot even BEGIN a write
     // transaction while the clerk holds it.
@@ -421,64 +448,75 @@ fn checkout_transaction_is_atomic_and_visible_after_commit() {
         "expected the second writer to be blocked, got {blocked}"
     );
 
+    let reader_started = std::sync::atomic::AtomicBool::new(false);
+    let lock_timeouts = std::sync::atomic::AtomicUsize::new(0);
+    let samples = std::sync::atomic::AtomicUsize::new(0);
+    let observed = Mutex::new(Vec::<(i64, usize)>::new());
+
     thread::scope(|scope| {
-        let impossible = &impossible;
+        let reader_started = &reader_started;
+        let lock_timeouts = &lock_timeouts;
         let samples = &samples;
-        let saw_pre = &saw_pre_commit_state;
-        let _reader = scope.spawn(|| {
+        let observed = &observed;
+        scope.spawn(|| {
             let mut reader = db.session().expect("reader session");
-            while !saw_pre.load(Ordering::SeqCst) {
-                // A reader only waits on the writer latch; it never sees a
-                // half-applied order.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            reader_started.store(true, Ordering::SeqCst);
+            loop {
                 match reader.begin_read() {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        let stock = rows_of(
+                            &mut reader,
+                            "SELECT stock FROM products WHERE sku = 1000",
+                        );
+                        let lines = rows_of(
+                            &mut reader,
+                            "SELECT id FROM order_items WHERE order_id = 7100",
+                        );
+                        let stock = match stock.first().and_then(|r| r.first()) {
+                            Some(Value::BigInt(n)) => *n,
+                            other => panic!("unexpected stock value {other:?}"),
+                        };
+                        reader.commit().expect("commit read");
+                        observed.lock().unwrap().push((stock, lines.len()));
+                        samples.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
                     Err(DbError::LockTimeout) => {
+                        lock_timeouts.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            Instant::now() < deadline,
+                            "reader stayed blocked after the writer committed"
+                        );
                         thread::sleep(Duration::from_millis(1));
-                        continue;
                     }
                     Err(other) => panic!("BEGIN READ failed: {other}"),
                 }
-                let stock = rows_of(&mut reader, "SELECT stock FROM products WHERE sku = 1000");
-                let lines = rows_of(&mut reader, "SELECT id FROM order_items WHERE order_id = 7100");
-                reader.commit().expect("commit read");
-                let stock = match stock.first().and_then(|r| r.first()) {
-                    Some(Value::BigInt(n)) => *n,
-                    other => panic!("unexpected stock value {other:?}"),
-                };
-                assert!(
-                    (stock == 37 && lines.is_empty()) || (stock == 34 && lines.len() == 1),
-                    "torn read: stock {stock} with {} order line(s)",
-                    lines.len()
-                );
-                if stock != 37 && stock != 34 {
-                    impossible.lock().unwrap().push(stock);
-                }
-                if stock == 37 {
-                    saw_pre.store(true, Ordering::SeqCst);
-                }
-                *samples.lock().unwrap() += 1;
             }
         });
 
-        // Wait until the reader has observed the pre-commit state, then commit.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !saw_pre_commit_state.load(Ordering::SeqCst) && Instant::now() < deadline {
+        // Wait for a real bounded conflict before committing. The reader can
+        // only acquire its shared latch afterwards, so it must see the complete
+        // post-commit state and can never observe a half-applied order.
+        let start_deadline = Instant::now() + Duration::from_secs(5);
+        while !reader_started.load(Ordering::SeqCst) && Instant::now() < start_deadline {
+            thread::yield_now();
+        }
+        assert!(reader_started.load(Ordering::SeqCst), "reader did not start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock_timeouts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            lock_timeouts.load(Ordering::SeqCst) > 0,
+            "the reader was not blocked by the active writer"
+        );
         exec(&mut clerk, "COMMIT");
         assert!(!clerk.in_transaction());
     });
 
-    assert!(
-        saw_pre_commit_state.load(Ordering::SeqCst),
-        "the reader never observed the pre-commit state"
-    );
-    assert!(
-        impossible.lock().unwrap().is_empty(),
-        "reader observed impossible stock values: {:?}",
-        *impossible.lock().unwrap()
-    );
-    assert!(*samples.lock().unwrap() >= 1, "the reader never sampled");
+    assert_eq!(samples.load(Ordering::SeqCst), 1);
+    assert_eq!(*observed.lock().unwrap(), vec![(34, 1)]);
 
     // The blocked session can write now that the latch is free.
     begin_write(&mut competitor, Duration::from_secs(10));
@@ -486,7 +524,10 @@ fn checkout_transaction_is_atomic_and_visible_after_commit() {
     exec(&mut competitor, "COMMIT");
 
     // Post-commit truth.
-    assert_eq!(scalar_i64(&mut clerk, "SELECT stock FROM products WHERE sku = 1000"), 34);
+    assert_eq!(
+        scalar_i64(&mut clerk, "SELECT stock FROM products WHERE sku = 1000"),
+        34
+    );
     assert_eq!(
         rows_of(
             &mut clerk,
@@ -502,8 +543,17 @@ fn checkout_transaction_is_atomic_and_visible_after_commit() {
     drop(db);
     let db = open(dir.path());
     let mut s = db.session().unwrap();
-    assert_eq!(scalar_i64(&mut s, "SELECT stock FROM products WHERE sku = 1000"), 34);
-    assert_eq!(scalar_i64(&mut s, "SELECT COUNT(*) FROM order_items WHERE order_id = 7100"), 1);
+    assert_eq!(
+        scalar_i64(&mut s, "SELECT stock FROM products WHERE sku = 1000"),
+        34
+    );
+    assert_eq!(
+        scalar_i64(
+            &mut s,
+            "SELECT COUNT(*) FROM order_items WHERE order_id = 7100"
+        ),
+        1
+    );
     assert_eq!(scalar_i64(&mut s, "SELECT COUNT(*) FROM orders"), 4);
     assert_eq!(scalar_i64(&mut s, "SELECT COUNT(*) FROM customers"), 4);
 }
@@ -659,8 +709,19 @@ fn secondary_indexes_track_writes_and_match_full_scans() {
         vec![vec![bigint(8001)], vec![bigint(8003)]]
     );
 
+    // Add real order history so the full scan spans several pages. Comparing an
+    // index lookup with a one-leaf table would not establish an I/O advantage.
+    let filler: Vec<String> = (0..200)
+        .map(|i| format!("({}, 7001, 1001, 1, 1200)", 10_000 + i))
+        .collect();
+    let added = exec(
+        &mut s,
+        &format!("INSERT INTO order_items VALUES {}", filler.join(",")),
+    );
+    assert_eq!(added.affected, 200);
+
     // The index answer must equal the rows a full scan finds, and it must read
-    // fewer pages than scanning the table.
+    // fewer pages than scanning the multi-page table.
     let indexed = exec(
         &mut s,
         "SELECT id, order_id, sku, quantity FROM order_items WHERE sku = 1002",
@@ -697,7 +758,7 @@ fn secondary_indexes_track_writes_and_match_full_scans() {
         rows_of(&mut s, "SELECT id FROM order_items WHERE sku = 1002 ORDER BY id"),
         vec![vec![bigint(8003)], vec![bigint(8004)]]
     );
-    assert_eq!(scalar_i64(&mut s, "SELECT COUNT(*) FROM order_items"), 4);
+    assert_eq!(scalar_i64(&mut s, "SELECT COUNT(*) FROM order_items"), 204);
 
     // DROP INDEX changes only the access path, never the answer.
     exec(&mut s, "DROP INDEX idx_items_sku");
@@ -720,7 +781,7 @@ fn secondary_indexes_track_writes_and_match_full_scans() {
     let mut s = db.session().unwrap();
     assert_eq!(
         rows_of(&mut s, "SELECT id FROM order_items WHERE order_id = 7003 ORDER BY id"),
-        vec![vec![bigint(8004)], vec![bigint(8003)]]
+        vec![vec![bigint(8004)], vec![bigint(8005)]]
     );
     let e = exec_err(&mut s, "DROP INDEX idx_items_sku");
     assert!(matches!(e, DbError::UnknownIndex(_)), "{e}");
@@ -925,8 +986,8 @@ fn concurrent_transfers_conserve_the_total_balance() {
                         &format!("SELECT balance FROM accounts WHERE id = {from} OR id = {to} ORDER BY id"),
                     );
                     if rows.len() != 2 {
-                        session.rollback().ok();
                         active_writers.fetch_sub(1, Ordering::SeqCst);
+                        session.rollback().ok();
                         failures.lock().unwrap().push("missing accounts".into());
                         return;
                     }
@@ -946,8 +1007,8 @@ fn concurrent_transfers_conserve_the_total_balance() {
                     }
                     let amount = a.min(50);
                     if amount == 0 {
-                        session.rollback().ok();
                         active_writers.fetch_sub(1, Ordering::SeqCst);
+                        session.rollback().ok();
                         continue;
                     }
                     let outcome = session.execute(&format!(
@@ -956,8 +1017,8 @@ fn concurrent_transfers_conserve_the_total_balance() {
                         id = from
                     ));
                     if let Err(e) = outcome {
-                        session.rollback().ok();
                         active_writers.fetch_sub(1, Ordering::SeqCst);
+                        session.rollback().ok();
                         failures.lock().unwrap().push(format!("debit: {e}"));
                         return;
                     }
@@ -966,13 +1027,16 @@ fn concurrent_transfers_conserve_the_total_balance() {
                         new = b + amount,
                         id = to
                     )) {
-                        session.rollback().ok();
                         active_writers.fetch_sub(1, Ordering::SeqCst);
+                        session.rollback().ok();
                         failures.lock().unwrap().push(format!("credit: {e}"));
                         return;
                     }
-                    let committed = session.commit();
+                    // Stop accounting before COMMIT releases the latch. Doing it
+                    // afterwards lets a successor BEGIN and increment before the
+                    // predecessor decrements, which is not overlapping writers.
                     active_writers.fetch_sub(1, Ordering::SeqCst);
+                    let committed = session.commit();
                     if let Err(e) = committed {
                         failures.lock().unwrap().push(format!("commit: {e}"));
                         return;
@@ -1221,17 +1285,30 @@ fn damaged_page_is_reported_instead_of_returning_wrong_rows() {
     bytes[offset] ^= 0xFF;
     fs::write(&data, &bytes).expect("write damaged data.gdb");
 
-    let db = open(dir.path());
-    let mut s = db.session().unwrap();
-    let e = s.execute("SELECT COUNT(*) FROM customers").unwrap_err();
-    match &e {
-        DbError::PageCorrupted(msg) => assert!(
+    // Recovery validates reachable pages, so the damage may be rejected either
+    // while opening or by the first query that reads the page (R04).
+    match Database::open(dir.path()) {
+        Err(DbError::PageCorrupted(msg)) => assert!(
             msg.contains("checksum") || msg.contains("corrupt"),
             "unexpected message: {msg}"
         ),
-        other => panic!("expected PageCorrupted, got {other}"),
+        Err(other) => panic!("expected PageCorrupted while opening, got {other}"),
+        Ok(db) => {
+            let mut s = db.session().unwrap();
+            match s.execute("SELECT COUNT(*) FROM customers") {
+                Err(DbError::PageCorrupted(msg)) => assert!(
+                    msg.contains("checksum") || msg.contains("corrupt"),
+                    "unexpected message: {msg}"
+                ),
+                Err(other) => panic!("expected PageCorrupted while reading, got {other}"),
+                Ok(outcome) => panic!(
+                    "a damaged page returned {} seemingly valid row(s)",
+                    outcome.rows.len()
+                ),
+            }
+        }
     }
-    // Reading a damaged page must not "repair" the file by guessing.
+    // Refusing a damaged page must not "repair" the file by guessing.
     assert_eq!(fs::read(&data).expect("reread data.gdb"), bytes);
 }
 

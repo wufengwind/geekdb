@@ -428,4 +428,3 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, CliError> {
         explain,
     }))
 }
-
