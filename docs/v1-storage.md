@@ -1,6 +1,7 @@
 # GeekDB v1 存储层：设计与使用说明
 
-- 适用基线：main `53760ed`（2026-12-02，含 `123fb06` 的 WAL 取号修复）。
+- 适用基线：本文正文为 main `53760ed`（2026-12-02，含 `123fb06` 的 WAL 取号修复）；
+  **当前基线已推到 `5e15d74`**，差异一律先读下面第 0 节时效说明。
 - 契约依据（冻结，字节级定义以契约为准，本文只作导读，不复制全部字段）：
   `spec/v1/storage-format.md`、`spec/v1/btree.md`、`spec/v1/wal-checkpoint.md`、
   `spec/v1/transactions.md`；产品要求 `spec/PRODUCT_REQUIREMENTS_V1.md` R01–R16；
@@ -8,7 +9,46 @@
 - 本文口径：**只描述已合入 `src/v1/` 的模块与已实际执行的验证记录**（第 8 节）。
   未实测的阈值一律写「未验证」，不当作通过。
 
-## 0. 先读三句结论
+## 0. 时效说明（先读这段；以下 0.1–10 节是基线 `53760ed` 的原始记录，未被重写）
+
+> **本文第 0–10 节写于基线 `53760ed`，作为历史记录原样保留；其中关于骨架与门面
+> 不可用的结论在当前基线 `5e15d74` 上已过期。**
+>
+> 基线 `5e15d74` 的实际状态（逐条命令与退出码见 [progress.md](progress.md) 第 1.4 节）：
+>
+> 1. 第 0.1 节第 1 条已不成立：`geekdb::v1::Database::{open, open_with_config, session,
+>    checkpoint, config}` 已在 `4b44b65`、`9eb11cb` 接线实现；`src/v1/lock.rs`（B4）、
+>    `catalog_v1.rs`（B1）、`planner.rs`/`executor.rs`（B5）、`binder.rs`（B3）、
+>    `parser.rs`（B2）均已实现。本轮实测 `grep -rniE "todo|fixme|xxx" src/` → **0 命中**
+>    （exit 1）——第 1.3 节列出的 `src/v1` 内 **36 处 `todo!()`** 已全部消除。
+> 2. 第 1.2 节“已合入但不属于 M1 的 v1 模块”现在**属于**交付范围（已实现，仍未验收）。
+> 3. 第 4 节的“当前唯一被验证过的用法是组件级装配”已不成立：`v1_executor`/`v1_grouping`/
+>    `v1_subquery`/`v1_planner`/`v1_transactions` 全部从公开 `Database`/`Session` API 驱动
+>    （合计 40 例）。第 4 节的组件级装配仍然有效（供测试与验收 harness 使用），但实现
+>    侧应使用门面。
+> 4. 第 2–6 节的存储语义（目录布局、格式版本、恢复算法、WAL 记录、资源上限、错误语义）
+>    仍然成立；但第 7 节的 R07–R15 对照列已过期：实现已合入，**但没有任何一项通过
+>    独立验收**——`v1_recovery`、`v1_storage_acceptance`、`v1_session`、`v1_isolation`、
+>    `v1_concurrency`、`v1_join`、`v1_aggregate`、`v1_explain`、`v1_api`、`v1_cli`、
+>    `v1_release`、`v1_perf`、`v1_diff_sql`、`v1_state_machine`、`v1_isolation_history`
+>    仍不存在（本轮逐条执行，均 exit 101）。
+> 5. 第 9 节 F-1 已修复（`123fb06`），本基线 `v1_storage_core --features failpoints` →
+>    22 passed / 0 failed。
+> 6. 第 10 节“剩余缺口”：第 1–3 项（B1 catalog、B2/B3 parser+binder、B4 lock+session、
+>    B5 planner+executor）**已交付实现并有开发自测**；第 4 项（C1 门面）实现已接线，但
+>    `v1_api` 与样例仍缺失；第 5 项（C2/C3 CLI、migrate、备份恢复）与第 6 项（D1–D3 性能、
+>    发布、产品验收）**未开始**。
+> 7. 新增口径（本基线实测）：v1 打开只含 v0.1 `geekdb.wal` 的目录会报 `LegacyFormat`
+>    且不写文件，但**反向不成立**：v0.1 引擎/CLI 不识别 v1 目录，会在同一目录另建
+>    `geekdb.wal` 各写各的，且不持 `geekdb.lock`。详见
+>    [progress.md](progress.md) 第 1.8 节。
+>
+> 当前完整进度、R01–R16 实测/未实测划分与剩余验收缺口一律以
+> [docs/progress.md](progress.md) 第一部分与 [`README.md`](../README.md) 为准。
+
+---
+
+## 0.1 原文三句结论（基线 `53760ed` 的记录，未改动）
 
 1. **v1 存储层还不是产品能力。** 产品入口 `geekdb::v1::Database::{open, open_with_config,
    session, checkpoint, config}` 仍是 `todo!("C1")`（`src/v1/mod.rs:81/85/89/93`，调用即
