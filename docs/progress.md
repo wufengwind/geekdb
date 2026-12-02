@@ -150,6 +150,18 @@ cargo test --release --test v1_storage_acceptance             # exit 101：no te
   **R01 在冻结表里的状态仍为「未验证」**，本文不自行改为通过；是否认可该替代入口或
   要求补交 `src/bin/v1_load.rs`，由集成控制器 / 编排器决定。
 - 逐条对照与行号证据见 [`v1-storage.md`](v1-storage.md) 第 11 节。
+- **返修轮重跑（任务分支 `task/7066222ec095`，交接 `e347b53e61a2`，起点 `8a113f8`）**：两条
+  规定命令重新实跑并通过——`cargo test --release --test v1_storage_acceptance` 3 次均
+  **exit 0、10 passed / 0 failed / 0 ignored**（341.78 / 342.47 / 340.90 s），
+  `cargo test --test v1_recovery --features failpoints` 2 次均 **exit 0、3 passed / 0 failed /
+  0 ignored**（38.72 / 38.45 s）；R01 `VmHWM` 峰值 45772 / 44476 / 45788 KiB（均 < 131072 KiB，
+  样本 3050 / 2935 / 2937），全部只取测试自身打印的 `EVIDENCE R01` 行。
+  派单返修项 `cargo test --test v1_storage_acceptance --features failpoints` 的 900 s 超时
+  **已定位为超时上限过小，而非挂死或用例被跳过**：该命令（debug profile，且不是冻结入口）
+  实测 **exit 0、11 passed / 0 failed / 0 ignored、2641.30 s ≈ 44 分钟**，仅 r01 / r02 两个用例
+  超过 60 s 看门狗。控制器复验请按规定用 `--release`（≈350 s），若确需跑不带 `--release` 的
+  `--features failpoints` 组合，超时上限须 ≥ 2700 s。未改任何代码、测试、阈值或种子；
+  记录见 [`final-validation.md`](final-validation.md) 第 11 节。
 
 ---
 
