@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::error::{DbError, Result};
 use crate::v1::pager::{PageId, PAGE_SIZE};
@@ -37,20 +39,28 @@ pub fn record_checksum(bytes: &[u8]) -> u32 {
 }
 
 pub fn encode_record(rec: &Record) -> Result<Vec<u8>> {
-    let (record_type, txn_id, lsn, payload) = match rec {
-        Record::Commit(commit) => (
+    match rec {
+        Record::Commit(commit) => assemble_record(
             RECORD_COMMIT,
             commit.txn_id,
             commit.lsn,
-            encode_commit_payload(commit)?,
+            &encode_commit_payload(commit)?,
         ),
         Record::Checkpoint(checkpoint) => {
             let mut payload = Vec::with_capacity(8 + PAGE_SIZE);
             payload.extend_from_slice(&checkpoint.checkpoint_lsn.to_le_bytes());
             payload.extend_from_slice(checkpoint.meta.as_slice());
-            (RECORD_CHECKPOINT, 0, checkpoint.checkpoint_lsn, payload)
+            assemble_record(
+                RECORD_CHECKPOINT,
+                0,
+                checkpoint.checkpoint_lsn,
+                &payload,
+            )
         }
-    };
+    }
+}
+
+fn assemble_record(record_type: u8, txn_id: TxnId, lsn: Lsn, payload: &[u8]) -> Result<Vec<u8>> {
     let record_len = u32::try_from(WAL_HEADER_LEN as u64 + payload.len() as u64 + 4)
         .map_err(|_| DbError::InvalidOperation("WAL record exceeds u32 length".into()))?;
     let payload_len = u32::try_from(payload.len())
@@ -64,7 +74,7 @@ pub fn encode_record(rec: &Record) -> Result<Vec<u8>> {
     bytes.extend_from_slice(&txn_id.to_le_bytes());
     bytes.extend_from_slice(&lsn.to_le_bytes());
     bytes.extend_from_slice(&payload_len.to_le_bytes());
-    bytes.extend_from_slice(&payload);
+    bytes.extend_from_slice(payload);
     let checksum = crc32fast::hash(&bytes[4..]);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     Ok(bytes)
@@ -212,24 +222,146 @@ pub struct ScanOutcome {
 }
 
 pub struct WalV1 {
-    _private: (),
+    wal_dir: PathBuf,
+    segment_bytes: u64,
+    current_seq: u64,
+    current_file: File,
+    current_size: u64,
+    total_bytes: u64,
+    next_lsn: Lsn,
+}
+
+fn segment_path(wal_dir: &Path, seq: u64) -> PathBuf {
+    wal_dir.join(format!("wal-{seq:06}.log"))
+}
+
+fn parse_segment_name(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("wal-")?.strip_suffix(".log")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 impl WalV1 {
-    pub fn open(_dir: &Path, _segment_bytes: u64) -> Result<WalV1> {
-        todo!("A5: 定位/创建当前段,不做恢复")
+    /// 定位/创建当前段,不做恢复。`dir` 为数据库根目录,段位于 `dir/wal/`。
+    /// 段序号从 1 开始、严格连续;缺号或非法条目报 WalCorrupted。
+    pub fn open(dir: &Path, segment_bytes: u64) -> Result<WalV1> {
+        if segment_bytes == 0 {
+            return Err(DbError::InvalidConfig(
+                "wal segment_bytes must be positive".into(),
+            ));
+        }
+        let wal_dir = dir.join("wal");
+        fs::create_dir_all(&wal_dir)?;
+        let mut seqs = Vec::new();
+        let mut total_bytes = 0u64;
+        for entry in fs::read_dir(&wal_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or_else(|| {
+                DbError::WalCorrupted("non-utf8 wal segment name".into())
+            })?;
+            let seq = parse_segment_name(name).ok_or_else(|| {
+                DbError::WalCorrupted(format!("unexpected wal entry {name}"))
+            })?;
+            if seq == 0 {
+                return Err(DbError::WalCorrupted(format!(
+                    "segment sequence must start at 1, found {name}"
+                )));
+            }
+            let meta = entry.metadata()?;
+            if !meta.is_file() {
+                return Err(DbError::WalCorrupted(format!(
+                    "wal entry {name} is not a regular file"
+                )));
+            }
+            total_bytes += meta.len();
+            seqs.push(seq);
+        }
+        seqs.sort_unstable();
+        for pair in seqs.windows(2) {
+            if pair[1] != pair[0] + 1 {
+                return Err(DbError::WalCorrupted(format!(
+                    "wal segment sequence gap: {} -> {}",
+                    pair[0], pair[1]
+                )));
+            }
+        }
+        let current_seq = seqs.last().copied().unwrap_or(1);
+        let current_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(segment_path(&wal_dir, current_seq))?;
+        let current_size = current_file.metadata()?.len();
+        Ok(WalV1 {
+            wal_dir,
+            segment_bytes,
+            current_seq,
+            current_file,
+            current_size,
+            total_bytes,
+            next_lsn: 1,
+        })
     }
 
     pub fn next_lsn(&self) -> Lsn {
-        todo!("A5")
+        self.next_lsn
     }
 
-    pub fn append_commit(&mut self, _rec: &CommitRecord) -> Result<()> {
-        todo!("A5: write_all→flush→sync_all;Io 上抛;含 v1_wal_mid_write/after_sync 注入点")
+    pub fn append_commit(&mut self, rec: &CommitRecord) -> Result<()> {
+        let next = rec.lsn.checked_add(1).ok_or_else(|| {
+            DbError::InvalidOperation("commit lsn overflow".into())
+        })?;
+        let bytes = assemble_record(
+            RECORD_COMMIT,
+            rec.txn_id,
+            rec.lsn,
+            &encode_commit_payload(rec)?,
+        )?;
+        self.append_bytes(&bytes)?;
+        self.next_lsn = self.next_lsn.max(next);
+        Ok(())
     }
 
-    pub fn append_checkpoint(&mut self, _rec: &CheckpointRecord) -> Result<()> {
-        todo!("A5: 同上")
+    pub fn append_checkpoint(&mut self, rec: &CheckpointRecord) -> Result<()> {
+        let next = rec.checkpoint_lsn.checked_add(1).ok_or_else(|| {
+            DbError::InvalidOperation("checkpoint lsn overflow".into())
+        })?;
+        let mut payload = Vec::with_capacity(8 + PAGE_SIZE);
+        payload.extend_from_slice(&rec.checkpoint_lsn.to_le_bytes());
+        payload.extend_from_slice(rec.meta.as_slice());
+        let bytes = assemble_record(RECORD_CHECKPOINT, 0, rec.checkpoint_lsn, &payload)?;
+        self.append_bytes(&bytes)?;
+        self.next_lsn = self.next_lsn.max(next);
+        Ok(())
+    }
+
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let len = bytes.len() as u64;
+        if self.current_size > 0 && self.current_size + len > self.segment_bytes {
+            self.rotate()?;
+        }
+        self.current_file.write_all(bytes)?;
+        self.current_file.flush()?;
+        self.current_file.sync_all()?;
+        self.current_size += len;
+        self.total_bytes += len;
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> Result<()> {
+        let next_seq = self.current_seq.checked_add(1).ok_or_else(|| {
+            DbError::InvalidOperation("wal segment sequence overflow".into())
+        })?;
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(segment_path(&self.wal_dir, next_seq))?;
+        self.current_file = file;
+        self.current_seq = next_seq;
+        self.current_size = 0;
+        Ok(())
     }
 
     pub fn scan(_dir: &Path) -> Result<ScanOutcome> {
@@ -241,6 +373,6 @@ impl WalV1 {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        todo!("A5")
+        self.total_bytes
     }
 }
