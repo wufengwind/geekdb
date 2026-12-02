@@ -379,6 +379,12 @@ EVIDENCE R01 rows=180000 user_payload=270000000 data.gdb=741937152 wal_segments=
   独立评审 / 编排器决定。
 - 同一 self-exec 模式也用于 `tests/v1_recovery.rs:371`（R04 崩溃矩阵的子进程载体）；R04 的
   冻结入口只列 `tests/v1_recovery.rs`，**不构成入口偏差**。
+- **最终验收重跑（恢复子任务 4，HEAD `3cd1f77`）**：两条规定命令各重跑 2 次均 exit 0
+  （`cargo test --release --test v1_storage_acceptance` → 10 passed / 0 failed / 0 ignored；
+  `cargo test --test v1_recovery --features failpoints` → 3 passed / 0 failed / 0 ignored），
+  R01 峰值 RSS 另取 3 个 `VmHWM` 样本：**45056 / 45816 / 45796 KiB**（样本数 2873 / 2896 /
+  2897），全部 < 131072 KiB。原文与差异说明见 [`final-validation.md`](final-validation.md) 第 10 节；
+  上面的单次记录按原样保留。
 
 ### 11.5 需要控制器裁决的两项
 

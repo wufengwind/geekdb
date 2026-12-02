@@ -143,7 +143,10 @@ cargo test --release --test v1_storage_acceptance             # exit 101：no te
   # 1 passed / 0 failed / 0 ignored，exit 0，finished in 48.82s
   ```
 
-  子进程峰值 RSS 45620 KiB（上限 131072 KiB，2910 个样本）。
+  子进程峰值 RSS 45620 KiB（上限 131072 KiB，2910 个样本）；恢复子任务 4 的最终验收重跑
+  （两条规定命令各 2 次：10 passed / 3 passed，均 exit 0、0 ignored；R01 `VmHWM` 峰值
+  45056 / 45816 / 45796 KiB，样本 2873 / 2896 / 2897）见
+  [`final-validation.md`](final-validation.md) 第 10 节。
   **R01 在冻结表里的状态仍为「未验证」**，本文不自行改为通过；是否认可该替代入口或
   要求补交 `src/bin/v1_load.rs`，由集成控制器 / 编排器决定。
 - 逐条对照与行号证据见 [`v1-storage.md`](v1-storage.md) 第 11 节。
