@@ -104,7 +104,9 @@ impl Db {
     }
 
     fn rollback_statement(&mut self) {
-        self.undo.rollback_statement(&mut self.pool).unwrap();
+        self.catalog
+            .rollback_statement(&mut self.pool, &mut self.undo)
+            .unwrap();
     }
 
     fn try_create_table(&mut self, def: TableDef) -> Result<(), DbError> {
@@ -544,6 +546,60 @@ fn multi_row_statement_rolls_back_all_rows_on_a_later_constraint_failure() {
     assert!(db.rows("users").is_empty(), "statement rollback must undo earlier rows");
     db.reopen();
     assert!(db.rows("users").is_empty());
+}
+
+#[test]
+fn multi_row_statement_root_split_rolls_back_and_table_stays_usable() {
+    let mut db = Db::new("multi-row-split");
+    db.create_table(table_def(
+        "numbers",
+        vec![column("id", DataType::BigInt, false, true, false, None)],
+        Some(0),
+    ));
+    db.commit();
+
+    // Insert enough rows into one statement to force the primary-key B+Tree
+    // root (and therefore the cached TableDef.row_root) to advance. A later
+    // duplicate rollback used to leave the in-memory cache pointing at a
+    // truncated page, making the table unusable for the rest of the session.
+    db.begin_statement();
+    for id in 1..=400 {
+        db.catalog
+            .insert_row(
+                &mut db.pool,
+                "numbers",
+                vec![Value::BigInt(id)],
+                OWNER,
+                &mut db.undo,
+            )
+            .unwrap();
+    }
+    let err = db
+        .catalog
+        .insert_row(
+            &mut db.pool,
+            "numbers",
+            vec![Value::BigInt(7)],
+            OWNER,
+            &mut db.undo,
+        )
+        .unwrap_err();
+    assert!(matches!(err, DbError::PrimaryKeyViolation { .. }));
+    db.rollback_statement();
+
+    assert!(db.rows("numbers").is_empty(), "the whole statement must roll back");
+    assert!(db.lookup("numbers", &pk(7)).is_none());
+
+    // The same session can still read and write the rolled-back table.
+    db.insert("numbers", vec![Value::BigInt(1)]);
+    assert_eq!(
+        db.lookup("numbers", &pk(1)).unwrap(),
+        vec![Value::BigInt(1)]
+    );
+
+    db.commit();
+    db.reopen();
+    assert_eq!(db.rows("numbers").len(), 1);
 }
 
 // ---------------------------------------------------------------------------

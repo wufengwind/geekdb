@@ -114,7 +114,9 @@ impl Db {
     }
 
     fn rollback_statement(&mut self) {
-        self.undo.rollback_statement(&mut self.pool).unwrap();
+        self.catalog
+            .rollback_statement(&mut self.pool, &mut self.undo)
+            .unwrap();
     }
 
     fn try_create_table(&mut self, def: TableDef) -> Result<(), DbError> {
@@ -1026,6 +1028,63 @@ fn drop_table_is_blocked_by_an_existing_foreign_key_and_succeeds_after_child_dro
     assert!(db.catalog.tables().is_empty());
     db.reopen();
     assert!(db.catalog.tables().is_empty());
+}
+
+#[test]
+fn drop_index_is_blocked_when_a_foreign_key_depends_on_it() {
+    let mut db = Db::new("drop-index-fk");
+    let parent = table_def(
+        "parents",
+        vec![
+            column("id", geekdb::DataType::BigInt, false, true, false),
+            column("code", geekdb::DataType::Text, true, false, true),
+        ],
+        Some(0),
+    );
+    db.create_table(parent);
+
+    let mut child = table_def(
+        "children",
+        vec![
+            column("id", geekdb::DataType::BigInt, false, true, false),
+            column("parent_code", geekdb::DataType::Text, true, false, false),
+        ],
+        Some(0),
+    );
+    child.foreign_keys.push(ForeignKeyDef {
+        column: 1,
+        parent_table: "parents".into(),
+        parent_column: "code".into(),
+    });
+    db.create_table(child);
+    db.insert("parents", vec![Value::BigInt(1), Value::Text("p1".into())]);
+    db.commit();
+
+    let unique_index = db
+        .catalog
+        .get("parents")
+        .unwrap()
+        .indexes
+        .iter()
+        .find(|index| index.column == 1 && index.unique)
+        .expect("UNIQUE column must have an implicit unique index")
+        .name
+        .clone();
+
+    let err = db.try_drop_index(&unique_index).unwrap_err();
+    assert!(
+        matches!(err, DbError::ForeignKeyViolation { .. }),
+        "dropping a unique index that backs an FK must be rejected, got {err:?}"
+    );
+    db.rollback_statement();
+    db.commit();
+
+    assert!(db.catalog.index_owner(&unique_index).is_some());
+    db.insert("children", vec![Value::BigInt(10), Value::Text("p1".into())]);
+    db.commit();
+    db.reopen();
+    assert!(db.catalog.index_owner(&unique_index).is_some());
+    assert_eq!(db.rows("children").len(), 1);
 }
 
 // ---------------------------------------------------------------------------

@@ -815,6 +815,49 @@ impl CatalogCache {
             )?
         };
 
+        Self::populate_from_entries(&mut cache, entries)?;
+        Ok(cache)
+    }
+
+    /// Rebuild the in-memory schema cache from the catalog tree currently
+    /// resident in `pool`. Used on the statement-rollback path after
+    /// [`UndoLog::rollback_statement`] has restored every captured page: the
+    /// restored tree is the statement pre-image, so reloading it repairs any
+    /// cached `row_root`/index-root/`next_rowid` values that were published
+    /// mid-statement before a later row failed.
+    pub fn reload(&mut self, pool: &mut BufferPool) -> Result<()> {
+        let meta = read_meta_pool(pool)?;
+        let catalog_root = meta.catalog_root;
+        let mut rebuilt = CatalogCache::new();
+        rebuilt.catalog_root = catalog_root;
+        if catalog_root != 0 {
+            let mut stats = ExecStats::default();
+            let entries = btree::scan_range(
+                pool,
+                catalog_root,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                &mut stats,
+            )?;
+            Self::populate_from_entries(&mut rebuilt, entries)?;
+        }
+        *self = rebuilt;
+        Ok(())
+    }
+
+    pub fn rollback_statement(
+        &mut self,
+        pool: &mut BufferPool,
+        undo: &mut UndoLog,
+    ) -> Result<()> {
+        undo.rollback_statement(pool)?;
+        self.reload(pool)
+    }
+
+    fn populate_from_entries(
+        cache: &mut CatalogCache,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<()> {
         let mut table_ids = BTreeMap::new();
         for (key, value) in entries {
             let def = decode_table_def(&key, &value)?;
@@ -853,7 +896,7 @@ impl CatalogCache {
         for def in cache.tables.values() {
             validate_table_def(&cache.tables, def)?;
         }
-        Ok(cache)
+        Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<&TableDef> {
@@ -1102,6 +1145,44 @@ impl CatalogCache {
             .iter()
             .position(|index| index.name == name)
             .ok_or_else(|| DbError::UnknownIndex(name.to_string()))?;
+
+        // A unique index may be the only physical support for a foreign key
+        // that references this column (the write path looks the index up, not
+        // just ColumnSpec.unique). Dropping it would leave a catalog that
+        // passes DDL validation but fails every future child row write, so the
+        // drop is rejected symmetrically with DROP TABLE.
+        let index = &def.indexes[position];
+        if index.unique {
+            let parent_column = def
+                .columns
+                .get(index.column)
+                .ok_or_else(|| DbError::InvalidSchema(format!(
+                    "index {} names column {} but table {} has {} columns",
+                    index.name,
+                    index.column,
+                    def.name,
+                    def.columns.len()
+                )))?;
+            let still_unique = def.pk_column == Some(index.column)
+                || def.indexes.iter().enumerate().any(|(idx, other)| {
+                    idx != position && other.column == index.column && other.unique
+                });
+            if !still_unique {
+                for child in self.tables.values() {
+                    for fk in &child.foreign_keys {
+                        if fk.parent_table == table_name
+                            && fk.parent_column.as_str() == parent_column.name.as_str()
+                        {
+                            return Err(DbError::ForeignKeyViolation {
+                                table: child.name.clone(),
+                                column: child.columns[fk.column].name.clone(),
+                                parent: format!("{table_name}.{}", parent_column.name),
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         *meta = read_meta_pool(pool)?;
         let mut stats = ExecStats::default();
