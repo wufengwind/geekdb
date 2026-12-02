@@ -576,7 +576,9 @@ fn reopen_continues_current_segment_without_recovery() {
     drop(wal);
 
     let mut reopened = WalV1::open(dir.path(), 2 * rec_len).unwrap();
-    assert_eq!(reopened.next_lsn(), 1);
+    // wal-checkpoint.md 第 5 节第 6 步:重新打开非空日志时,写者必须接在
+    // 已有记录之后取号,不能从 1 重新开始,否则会写出更小的 lsn。
+    assert_eq!(reopened.next_lsn(), 6);
     assert_eq!(reopened.total_bytes(), 5 * rec_len);
     assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3]);
 

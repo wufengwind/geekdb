@@ -309,6 +309,62 @@ fn validate_record_header(bytes: &[u8]) -> Result<usize> {
     Ok(record_len)
 }
 
+/// 只读地扫过全部段,返回已有记录的最大 lsn + 1(wal-checkpoint.md 第 5 节第 6 步)。
+/// 与 `scan` 相同的判定顺序:a–f 中仅最后一段允许物理残尾,残尾不参与计数;
+/// 头部/校验和/payload/非末段截断仍报 `WalCorrupted`,但本函数不修改任何文件。
+fn next_lsn_from_disk(wal_dir: &Path) -> Result<Lsn> {
+    if !wal_dir.exists() {
+        return Ok(1);
+    }
+    let seqs = list_segment_seqs(wal_dir)?;
+    let Some(&last_seq) = seqs.last() else {
+        return Ok(1);
+    };
+    let mut max_lsn = 0u64;
+    for seq in &seqs {
+        let data = fs::read(segment_path(wal_dir, *seq))?;
+        let is_last = *seq == last_seq;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let remaining = &data[offset..];
+            // b. 剩余不足头部 → 物理残尾,仅最后一段允许。
+            if remaining.len() < WAL_HEADER_LEN {
+                if !is_last {
+                    return Err(DbError::WalCorrupted(format!(
+                        "segment {seq:06} ends with {} unreadable header bytes; \
+                         only the current segment may be truncated",
+                        remaining.len()
+                    )));
+                }
+                break;
+            }
+            // c. 头部一致性先于截尾判定,长度损坏不得伪装截断。
+            let record_len = validate_record_header(remaining)?;
+            // d. 头部一致但剩余不足整记录 → 物理残尾,仅最后一段允许。
+            if remaining.len() < record_len {
+                if !is_last {
+                    return Err(DbError::WalCorrupted(format!(
+                        "segment {seq:06} ends inside a record; \
+                         only the current segment may be truncated"
+                    )));
+                }
+                break;
+            }
+            // e. 完整记录:checksum/payload 结构必须合法。
+            let rec = decode_record(&remaining[..record_len])?;
+            let lsn = match &rec {
+                Record::Commit(commit) => commit.lsn,
+                Record::Checkpoint(checkpoint) => checkpoint.checkpoint_lsn,
+            };
+            max_lsn = max_lsn.max(lsn);
+            offset += record_len;
+        }
+    }
+    Ok(max_lsn
+        .checked_add(1)
+        .ok_or_else(|| DbError::WalCorrupted("record lsn overflow computing next_lsn".into()))?)
+}
+
 /// 回收判定所需的段覆盖信息:段内最大记录 lsn 与最大 checkpoint lsn。
 struct SegmentCoverage {
     max_lsn: Lsn,
@@ -379,6 +435,10 @@ impl WalV1 {
             .append(true)
             .open(segment_path(&wal_dir, current_seq))?;
         let current_size = current_file.metadata()?.len();
+        // wal-checkpoint.md 第 5 节第 6 步:写者重新打开非空日志时,必须接在
+        // 已有记录之后,不能从 1 重新取号,否则会写出更小的 lsn 并破坏严格的
+        // 递增恢复判定。
+        let next_lsn = next_lsn_from_disk(&wal_dir)?;
         Ok(WalV1 {
             wal_dir,
             segment_bytes,
@@ -386,7 +446,7 @@ impl WalV1 {
             current_file,
             current_size,
             total_bytes,
-            next_lsn: 1,
+            next_lsn,
         })
     }
 
