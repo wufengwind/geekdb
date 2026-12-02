@@ -859,6 +859,451 @@ fn scan_segment_gap_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// scan 子任务4:完整判定矩阵(torn-tail 边界 / 各类损坏不改动文件 /
+// lsn 回退跨段 / 缺号变体 / max_txn_id 口径),预期均由 wal-checkpoint.md 第5节推导。
+// ---------------------------------------------------------------------------
+
+fn setup_single_commit(dir: &TempDir) -> Vec<u8> {
+    let mut wal = WalV1::open(dir.path(), 1024 * 1024).unwrap();
+    wal.append_commit(&empty_commit(1, 1)).unwrap();
+    drop(wal);
+    fs::read(dir.segment(1)).unwrap()
+}
+
+fn snapshot_segments(dir: &TempDir, seqs: &[u64]) -> Vec<Vec<u8>> {
+    seqs.iter()
+        .map(|seq| fs::read(dir.segment(*seq)).unwrap())
+        .collect()
+}
+
+fn assert_scan_corrupted_unchanged(dir: &TempDir, seqs: &[u64]) {
+    let before = snapshot_segments(dir, seqs);
+    assert_scan_corrupted(dir.path());
+    assert_eq!(
+        snapshot_segments(dir, seqs),
+        before,
+        "corruption must not modify any segment file"
+    );
+}
+
+#[test]
+fn scan_torn_tail_header_boundary_31_and_32() {
+    // 剩余 31(<32)走 b 分支;剩余 32(头部可读且一致、不足整记录 40)走 d 分支。
+    // 两者都截到最后完整记录边界,保留前面两条完整记录。
+    let rec_len = empty_commit_len();
+    assert_eq!(rec_len, 40);
+    for tail in [31usize, 32] {
+        let dir = TempDir::new("scan-tail-boundary");
+        let mut wal = WalV1::open(dir.path(), 1024 * 1024).unwrap();
+        wal.append_commit(&empty_commit(1, 1)).unwrap();
+        wal.append_commit(&empty_commit(2, 2)).unwrap();
+        drop(wal);
+        let base = fs::read(dir.segment(1)).unwrap();
+        let next = encode_record(&Record::Commit(empty_commit(3, 3))).unwrap();
+        let mut file = base.clone();
+        file.extend_from_slice(&next[..tail]);
+        fs::write(dir.segment(1), &file).unwrap();
+
+        let out = WalV1::scan(dir.path()).unwrap();
+        assert_eq!(
+            out.records,
+            vec![Record::Commit(empty_commit(1, 1)), Record::Commit(empty_commit(2, 2))]
+        );
+        assert_eq!(out.truncated_bytes, tail as u64);
+        assert_eq!(out.max_txn_id, 2);
+        assert_eq!(fs::read(dir.segment(1)).unwrap(), base);
+    }
+}
+
+#[test]
+fn scan_torn_tail_garbage_below_header_truncates() {
+    // 剩余 <32 时头部不可读,内容(哪怕全 0xFF)不参与判定,直接物理截尾(b 先于 c)。
+    let dir = TempDir::new("scan-tail-garbage");
+    let base = setup_single_commit(&dir);
+    let mut file = base.clone();
+    file.extend_from_slice(&[0xFFu8; 20]);
+    fs::write(dir.segment(1), &file).unwrap();
+
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(out.records, vec![Record::Commit(empty_commit(1, 1))]);
+    assert_eq!(out.truncated_bytes, 20);
+    assert_eq!(out.max_txn_id, 1);
+    assert_eq!(fs::read(dir.segment(1)).unwrap(), base);
+}
+
+#[test]
+fn scan_torn_tail_fresh_db_truncates_to_empty() {
+    let dir = TempDir::new("scan-tail-fresh");
+    fs::create_dir_all(dir.wal_dir()).unwrap();
+    let next = encode_record(&Record::Commit(empty_commit(1, 1))).unwrap();
+    fs::write(dir.segment(1), &next[..20]).unwrap();
+
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert!(out.records.is_empty());
+    assert_eq!(out.truncated_bytes, 20);
+    assert_eq!(out.max_txn_id, 0);
+    assert_eq!(segment_len(&dir, 1), 0);
+}
+
+#[test]
+fn scan_torn_tail_whole_last_segment_dropped() {
+    // 最后一段只含半条记录(轮转后写入中崩溃):整段截到 0,前段不动。
+    let dir = TempDir::new("scan-tail-only");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    wal.append_commit(&empty_commit(1, 1)).unwrap();
+    drop(wal);
+    let seg1 = fs::read(dir.segment(1)).unwrap();
+    let next = encode_record(&Record::Commit(empty_commit(2, 2))).unwrap();
+    fs::write(dir.segment(2), &next[..15]).unwrap();
+
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(out.records, vec![Record::Commit(empty_commit(1, 1))]);
+    assert_eq!(out.truncated_bytes, 15);
+    assert_eq!(out.max_txn_id, 1);
+    assert_eq!(fs::read(dir.segment(1)).unwrap(), seg1);
+    assert_eq!(segment_len(&dir, 2), 0);
+}
+
+#[test]
+fn scan_empty_last_segment_normal_end() {
+    // 剩余 0 → 正常结束(a):轮转已建空段但尚未写入,不算截尾、不改文件。
+    let dir = TempDir::new("scan-empty-last");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    wal.append_commit(&empty_commit(1, 1)).unwrap();
+    drop(wal);
+    fs::write(dir.segment(2), b"").unwrap();
+    let seg1 = fs::read(dir.segment(1)).unwrap();
+
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(out.records, vec![Record::Commit(empty_commit(1, 1))]);
+    assert_eq!(out.truncated_bytes, 0);
+    assert_eq!(out.max_txn_id, 1);
+    assert_eq!(fs::read(dir.segment(1)).unwrap(), seg1);
+    assert_eq!(segment_len(&dir, 2), 0);
+}
+
+#[test]
+fn scan_torn_tail_across_segments_only_last_truncated() {
+    let dir = TempDir::new("scan-tail-multiseg");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=3u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    drop(wal);
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2]);
+    let seg1 = fs::read(dir.segment(1)).unwrap();
+    let seg2_base = fs::read(dir.segment(2)).unwrap();
+    let big = CommitRecord { txn_id: 4, lsn: 4, pages: vec![(7, page_image(4))] };
+    let next = encode_record(&Record::Commit(big)).unwrap();
+    let mut file = seg2_base.clone();
+    file.extend_from_slice(&next[..100]); // >=32、头部一致、不足整记录
+    fs::write(dir.segment(2), &file).unwrap();
+
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(
+        out.records,
+        vec![
+            Record::Commit(empty_commit(1, 1)),
+            Record::Commit(empty_commit(2, 2)),
+            Record::Commit(empty_commit(3, 3)),
+        ]
+    );
+    assert_eq!(out.truncated_bytes, 100);
+    assert_eq!(out.max_txn_id, 3);
+    assert_eq!(fs::read(dir.segment(1)).unwrap(), seg1, "non-last segment untouched");
+    assert_eq!(fs::read(dir.segment(2)).unwrap(), seg2_base);
+}
+
+#[test]
+fn scan_corrupt_version_full_and_short_prefix_unchanged() {
+    // 坏 version:整记录在 → e 损坏;仅剩 36 字节(>=32、本会判截尾)→ c 先报损坏。
+    for prefix in [None, Some(36usize)] {
+        let dir = TempDir::new("scan-bad-version");
+        let base = setup_single_commit(&dir);
+        let mut next = encode_record(&Record::Commit(empty_commit(2, 2))).unwrap();
+        put_u16(&mut next, 8, 3);
+        let tail = match prefix {
+            Some(n) => &next[..n],
+            None => &next[..],
+        };
+        let mut file = base.clone();
+        file.extend_from_slice(tail);
+        fs::write(dir.segment(1), &file).unwrap();
+        assert_scan_corrupted_unchanged(&dir, &[1]);
+    }
+}
+
+#[test]
+fn scan_corrupt_record_len_below_minimum_unchanged() {
+    for bad in [0u32, 35] {
+        let dir = TempDir::new("scan-len-min");
+        let base = setup_single_commit(&dir);
+        let mut next = encode_record(&Record::Commit(empty_commit(2, 2))).unwrap();
+        put_u32(&mut next, 0, bad);
+        let mut file = base.clone();
+        file.extend_from_slice(&next);
+        fs::write(dir.segment(1), &file).unwrap();
+        assert_scan_corrupted_unchanged(&dir, &[1]);
+    }
+}
+
+#[test]
+fn scan_corrupt_len_payload_mismatch_resigned_unchanged() {
+    // checksum 重签合法,但 record_len != 36+payload_len → c 报损坏,不得伪装截尾。
+    let dir = TempDir::new("scan-len-mismatch");
+    let base = setup_single_commit(&dir);
+    let original = encode_record(&Record::Commit(empty_commit(2, 2))).unwrap();
+    let payload_len = get_u32(&original, 28);
+    for bad in [payload_len + 1, payload_len - 1, 0] {
+        let mut next = original.clone();
+        put_u32(&mut next, 28, bad);
+        resign(&mut next);
+        let mut file = base.clone();
+        file.extend_from_slice(&next);
+        fs::write(dir.segment(1), &file).unwrap();
+        assert_scan_corrupted_unchanged(&dir, &[1]);
+    }
+}
+
+#[test]
+fn scan_corrupt_payload_structure_resigned_unchanged() {
+    // Commit page_count 与 payload 长度不一致(头部关系一致、checksum 合法)→ e 损坏。
+    let dir = TempDir::new("scan-payload-count");
+    let base = setup_single_commit(&dir);
+    let rec = CommitRecord { txn_id: 2, lsn: 2, pages: vec![(4, page_image(5))] };
+    let mut next = encode_record(&Record::Commit(rec)).unwrap();
+    put_u32(&mut next, 32, 2); // 声称 2 页,实际 1 页
+    resign(&mut next);
+    let mut file = base.clone();
+    file.extend_from_slice(&next);
+    fs::write(dir.segment(1), &file).unwrap();
+    assert_scan_corrupted_unchanged(&dir, &[1]);
+
+    // Checkpoint payload 长度错误(头部关系一致、checksum 合法)→ e 损坏。
+    let dir2 = TempDir::new("scan-checkpoint-payload");
+    let base2 = setup_single_commit(&dir2);
+    let cp = CheckpointRecord { checkpoint_lsn: 1, meta: page_image(9) };
+    let bytes = encode_record(&Record::Checkpoint(cp)).unwrap();
+    let mut short = bytes[..bytes.len() - 1].to_vec();
+    let new_len = short.len() as u32;
+    put_u32(&mut short, 0, new_len);
+    put_u32(&mut short, 28, new_len - 36);
+    resign(&mut short);
+    let mut file2 = base2.clone();
+    file2.extend_from_slice(&short);
+    fs::write(dir2.segment(1), &file2).unwrap();
+    assert_scan_corrupted_unchanged(&dir2, &[1]);
+}
+
+#[test]
+fn scan_corrupt_type_reserved_checkpoint_txn_resigned_unchanged() {
+    for kind in ["type", "reserved", "cp-txn"] {
+        let dir = TempDir::new("scan-header-fields");
+        let base = setup_single_commit(&dir);
+        let mut next = if kind == "cp-txn" {
+            let cp = CheckpointRecord { checkpoint_lsn: 1, meta: page_image(9) };
+            encode_record(&Record::Checkpoint(cp)).unwrap()
+        } else {
+            encode_record(&Record::Commit(empty_commit(2, 2))).unwrap()
+        };
+        match kind {
+            "type" => next[10] = 3,
+            "reserved" => next[11] = 1,
+            "cp-txn" => put_u64(&mut next, 12, 5),
+            _ => unreachable!(),
+        }
+        resign(&mut next);
+        let mut file = base.clone();
+        file.extend_from_slice(&next);
+        fs::write(dir.segment(1), &file).unwrap();
+        assert_scan_corrupted_unchanged(&dir, &[1]);
+    }
+}
+
+#[test]
+fn scan_earlier_corruption_blocks_last_segment_truncation() {
+    // 前段完整记录损坏 + 最后一段残尾:必须先报损坏,且不得截断任何文件(f 不掩盖 e)。
+    let dir = TempDir::new("scan-corrupt-before-tail");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=3u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    drop(wal);
+    let mut seg1 = fs::read(dir.segment(1)).unwrap();
+    seg1[rec_len as usize + 20] ^= 0x01; // 第二条记录 lsn 字节翻转 → checksum 失败
+    fs::write(dir.segment(1), &seg1).unwrap();
+    let seg2_base = fs::read(dir.segment(2)).unwrap();
+    let next = encode_record(&Record::Commit(empty_commit(4, 4))).unwrap();
+    let mut seg2 = seg2_base.clone();
+    seg2.extend_from_slice(&next[..10]);
+    fs::write(dir.segment(2), &seg2).unwrap();
+
+    assert_scan_corrupted_unchanged(&dir, &[1, 2]);
+}
+
+#[test]
+fn scan_non_last_segment_corrupt_header_unchanged() {
+    let dir = TempDir::new("scan-nonlast-bad-magic");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=3u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    drop(wal);
+    let mut seg1 = fs::read(dir.segment(1)).unwrap();
+    put_u32(&mut seg1, 4, 0); // 第一段首记录坏 magic
+    fs::write(dir.segment(1), &seg1).unwrap();
+    assert_scan_corrupted_unchanged(&dir, &[1, 2]);
+}
+
+#[test]
+fn scan_lsn_regression_across_segments_unchanged() {
+    let rec_len = empty_commit_len();
+
+    // Commit lsn 跨段回退。
+    let dir = TempDir::new("scan-lsn-cross-decrease");
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    wal.append_commit(&empty_commit(1, 5)).unwrap();
+    wal.append_commit(&empty_commit(2, 3)).unwrap();
+    drop(wal);
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2]);
+    assert_scan_corrupted_unchanged(&dir, &[1, 2]);
+
+    // Commit lsn 跨段相等(严格递增被违反)。
+    let dir2 = TempDir::new("scan-lsn-cross-equal");
+    let mut wal = WalV1::open(dir2.path(), rec_len).unwrap();
+    wal.append_commit(&empty_commit(1, 5)).unwrap();
+    wal.append_commit(&empty_commit(2, 5)).unwrap();
+    drop(wal);
+    assert_scan_corrupted_unchanged(&dir2, &[1, 2]);
+
+    // Checkpoint lsn 跨段回退。
+    let dir3 = TempDir::new("scan-cp-cross-back");
+    let mut wal = WalV1::open(dir3.path(), rec_len).unwrap();
+    wal.append_commit(&empty_commit(1, 5)).unwrap();
+    wal.append_checkpoint(&CheckpointRecord { checkpoint_lsn: 3, meta: page_image(9) })
+        .unwrap();
+    drop(wal);
+    assert_scan_corrupted_unchanged(&dir3, &[1, 2]);
+}
+
+#[test]
+fn scan_checkpoint_equal_lsn_across_segments_allowed() {
+    // 第4节 B:checkpoint_lsn = 最后提交 lsn,允许与前一 Commit 相等(跨段亦然)。
+    let dir = TempDir::new("scan-cp-cross-equal");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    wal.append_commit(&empty_commit(1, 5)).unwrap();
+    let cp = CheckpointRecord { checkpoint_lsn: 5, meta: page_image(9) };
+    wal.append_checkpoint(&cp).unwrap();
+    wal.append_commit(&empty_commit(2, 6)).unwrap();
+    drop(wal);
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3]);
+
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(
+        out.records,
+        vec![
+            Record::Commit(empty_commit(1, 5)),
+            Record::Checkpoint(cp),
+            Record::Commit(empty_commit(2, 6)),
+        ]
+    );
+    assert_eq!(out.truncated_bytes, 0);
+    assert_eq!(out.max_txn_id, 2);
+}
+
+#[test]
+fn scan_commit_equal_to_checkpoint_lsn_rejected() {
+    // Checkpoint 之后的 Commit 仍须严格递增:lsn 相等 → 损坏。
+    let dir = TempDir::new("scan-commit-after-cp-equal");
+    let mut wal = WalV1::open(dir.path(), 1024 * 1024).unwrap();
+    wal.append_commit(&empty_commit(1, 5)).unwrap();
+    wal.append_checkpoint(&CheckpointRecord { checkpoint_lsn: 5, meta: page_image(9) })
+        .unwrap();
+    wal.append_commit(&empty_commit(2, 5)).unwrap();
+    drop(wal);
+    assert_scan_corrupted_unchanged(&dir, &[1]);
+}
+
+#[test]
+fn scan_reclaimed_prefix_contiguous_ok() {
+    // 回收前缀后 [2,3] 仍连续:scan 正常,记录从 lsn3 起。
+    let dir = TempDir::new("scan-reclaimed");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=5u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    drop(wal);
+    fs::remove_file(dir.segment(1)).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![2, 3]);
+
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(
+        out.records,
+        vec![
+            Record::Commit(empty_commit(3, 3)),
+            Record::Commit(empty_commit(4, 4)),
+            Record::Commit(empty_commit(5, 5)),
+        ]
+    );
+    assert_eq!(out.truncated_bytes, 0);
+    assert_eq!(out.max_txn_id, 5);
+}
+
+#[test]
+fn scan_gap_after_reclaimed_prefix_rejected() {
+    let dir = TempDir::new("scan-gap-reclaimed");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=7u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    drop(wal);
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3, 4]);
+    fs::remove_file(dir.segment(1)).unwrap();
+    fs::remove_file(dir.segment(3)).unwrap(); // [2,4] 缺号
+    assert_scan_corrupted(dir.path());
+}
+
+#[test]
+fn scan_rejects_unexpected_entries() {
+    let stray = TempDir::new("scan-stray");
+    fs::create_dir_all(stray.wal_dir()).unwrap();
+    fs::write(stray.wal_dir().join("notes.txt"), b"x").unwrap();
+    assert_scan_corrupted(stray.path());
+
+    let zero = TempDir::new("scan-seq-zero");
+    fs::create_dir_all(zero.wal_dir()).unwrap();
+    fs::write(zero.segment(0), b"").unwrap();
+    assert_scan_corrupted(zero.path());
+}
+
+#[test]
+fn scan_max_txn_id_tracks_commits_only() {
+    // max_txn_id 取所有 Commit 的最大事务号;Checkpoint(txn_id=0)不参与;
+    // 后提交的事务号可以更小(事务号分配序 ≠ 提交序)。
+    let dir = TempDir::new("scan-max-txn");
+    let mut wal = WalV1::open(dir.path(), 1024 * 1024).unwrap();
+    wal.append_commit(&empty_commit(9, 1)).unwrap();
+    wal.append_commit(&empty_commit(2, 2)).unwrap();
+    wal.append_checkpoint(&CheckpointRecord { checkpoint_lsn: 2, meta: page_image(9) })
+        .unwrap();
+    wal.append_commit(&empty_commit(4, 3)).unwrap();
+    drop(wal);
+
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(out.records.len(), 4);
+    assert_eq!(out.max_txn_id, 9);
+    assert_eq!(out.truncated_bytes, 0);
+}
+
+// ---------------------------------------------------------------------------
 // failpoints:两个 WAL 边界的独立子进程崩溃(R04;--features failpoints)
 // ---------------------------------------------------------------------------
 
