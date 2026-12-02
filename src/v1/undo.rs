@@ -16,6 +16,7 @@ pub struct PreImage {
 struct Allocation {
     id: PageId,
     appended: bool,
+    was_in_txn: bool,
     drop_on_stmt_rollback: bool,
 }
 
@@ -125,6 +126,7 @@ impl UndoLog {
             self.txn_allocations.push(Allocation {
                 id,
                 appended,
+                was_in_txn: false,
                 drop_on_stmt_rollback: appended,
             });
         }
@@ -132,6 +134,7 @@ impl UndoLog {
             self.stmt_allocations.push(Allocation {
                 id,
                 appended,
+                was_in_txn: already_allocated,
                 drop_on_stmt_rollback: appended && !already_allocated,
             });
         }
@@ -238,6 +241,11 @@ impl UndoLog {
             self.txn.remove(&id);
         }
         pool.pager().truncate(self.stmt_page_count)?;
+        for allocation in &allocations {
+            if !allocation.was_in_txn {
+                self.txn_allocations.retain(|entry| entry.id != allocation.id);
+            }
+        }
         self.stmt.clear();
         self.stmt_order.clear();
         self.stmt_allocations.clear();
