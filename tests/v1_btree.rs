@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use geekdb::DbError;
-use geekdb::v1::btree::{create_root, insert, range, search};
+use geekdb::v1::btree::{create_root, delete, free_tree, insert, range, search};
 use geekdb::v1::buffer_pool::{BufferPool, SharedPool};
 use geekdb::v1::pager::{
     Meta, Pager, MAX_INLINE_ROW, PAGE_INTERNAL, PAGE_LEAF, PAGE_SIZE,
@@ -225,6 +225,23 @@ fn cursor_honours_bounds_and_crosses_right_siblings() {
     }
 }
 
+fn commit_and_flush(pool: &mut BufferPool, undo: &mut UndoLog, owner: u64, lsn: u64) {
+    for id in pool.dirty_of(owner) {
+        pool.release_owner(id, lsn).unwrap();
+    }
+    let pages = pool.pager().page_count();
+    pool.pager().set_durable_pages(pages);
+    undo.commit_clear();
+    pool.flush_committed().unwrap();
+}
+
+fn page_image(pool: &mut BufferPool, id: u32) -> Vec<u8> {
+    pool.fetch(id).unwrap();
+    let image = pool.read(id).unwrap().to_vec();
+    pool.unpin(id);
+    image
+}
+
 fn long_key(index: u64, len: usize) -> Vec<u8> {
     let mut key = index.to_be_bytes().to_vec();
     key.resize(len, (index % 251) as u8);
@@ -375,6 +392,156 @@ fn overflow_threshold_roundtrip_and_upsert_recycles_old_chain() {
     assert_eq!(meta_in_pool(&mut pool).freelist_count, 1);
     assert_eq!(pool.pager().page_count(), page_count, "freelist pages must be reused before file growth");
     assert_eq!(search(&mut pool, root, b"large", &mut ExecStats::default()).unwrap(), Some(replacement));
+}
+
+#[test]
+fn delete_recycles_pages_shrinks_root_and_survives_restarts() {
+    let dir = TempDir::new("delete-restart-reuse");
+    let pager = Pager::create(&dir.data_file()).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    let mut undo = UndoLog::new();
+    undo.begin_statement(&pool);
+    let mut stats = ExecStats::default();
+    let mut root = create_root(&mut pool, 1, &mut undo, &mut stats).unwrap();
+    const ROWS: u64 = 180;
+    for index in 0..ROWS {
+        insert(
+            &mut pool,
+            &mut root,
+            &long_key(index, 700),
+            &format!("value-{index:04}").into_bytes(),
+            1,
+            &mut undo,
+            &mut stats,
+        )
+        .unwrap();
+    }
+    let original_pages = pool.pager().page_count();
+    assert!(tree_height(&mut pool, root) >= 3);
+    commit_and_flush(&mut pool, &mut undo, 1, 1);
+
+    let mut undo = UndoLog::new();
+    undo.begin_statement(&pool);
+    let before_missing = page_image(&mut pool, root);
+    assert!(!delete(
+        &mut pool,
+        &mut root,
+        &long_key(ROWS + 1, 700),
+        2,
+        &mut undo,
+        &mut stats,
+    )
+    .unwrap());
+    assert_eq!(page_image(&mut pool, root), before_missing);
+    assert!(pool.dirty_of(2).is_empty());
+
+    for index in 3..ROWS {
+        assert!(delete(
+            &mut pool,
+            &mut root,
+            &long_key(index, 700),
+            2,
+            &mut undo,
+            &mut stats,
+        )
+        .unwrap(), "existing key {index} must be deleted");
+    }
+    assert_eq!(tree_height(&mut pool, root), 1, "empty internal roots must contract");
+    assert_eq!(meta_in_pool(&mut pool).freelist_count as u64 + 2, original_pages);
+    for index in 0..ROWS {
+        let actual = search(&mut pool, root, &long_key(index, 700), &mut ExecStats::default()).unwrap();
+        assert_eq!(actual, (index < 3).then(|| format!("value-{index:04}").into_bytes()));
+    }
+    commit_and_flush(&mut pool, &mut undo, 2, 2);
+    drop(pool);
+
+    let pager = Pager::open(&dir.data_file()).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    for index in 0..ROWS {
+        let actual = search(&mut pool, root, &long_key(index, 700), &mut ExecStats::default()).unwrap();
+        assert_eq!(actual, (index < 3).then(|| format!("value-{index:04}").into_bytes()));
+    }
+    let pool = Arc::new(Mutex::new(pool));
+    let (rows, _) = collect_range(&pool, root, Bound::Unbounded, Bound::Unbounded);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].0, long_key(0, 700));
+    assert_eq!(rows[2].0, long_key(2, 700));
+    let mut pool = Arc::into_inner(pool).unwrap().into_inner().unwrap();
+
+    let mut undo = UndoLog::new();
+    undo.begin_statement(&pool);
+    for index in 3..ROWS {
+        insert(
+            &mut pool,
+            &mut root,
+            &long_key(index, 700),
+            &format!("value-{index:04}").into_bytes(),
+            3,
+            &mut undo,
+            &mut stats,
+        )
+        .unwrap();
+    }
+    assert_eq!(pool.pager().page_count(), original_pages, "all required pages should come from the freelist");
+    assert_eq!(meta_in_pool(&mut pool).freelist_count, 0);
+    for index in 0..ROWS {
+        assert_eq!(
+            search(&mut pool, root, &long_key(index, 700), &mut ExecStats::default()).unwrap(),
+            Some(format!("value-{index:04}").into_bytes())
+        );
+    }
+    commit_and_flush(&mut pool, &mut undo, 3, 3);
+    drop(pool);
+
+    let pager = Pager::open(&dir.data_file()).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    for index in 0..ROWS {
+        assert_eq!(
+            search(&mut pool, root, &long_key(index, 700), &mut ExecStats::default()).unwrap(),
+            Some(format!("value-{index:04}").into_bytes()),
+            "restarted/reused tree mismatch at {index}"
+        );
+    }
+    let pool = Arc::new(Mutex::new(pool));
+    let (rows, _) = collect_range(&pool, root, Bound::Unbounded, Bound::Unbounded);
+    assert_eq!(rows.len(), ROWS as usize);
+}
+
+#[test]
+fn delete_and_free_tree_release_overflow_and_all_tree_pages() {
+    let dir = TempDir::new("delete-overflow-free-tree");
+    let pager = Pager::create(&dir.data_file()).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    let mut undo = UndoLog::new();
+    undo.begin_statement(&pool);
+    let mut stats = ExecStats::default();
+    let mut root = create_root(&mut pool, 1, &mut undo, &mut stats).unwrap();
+    let large = vec![0x33; 9000];
+    insert(&mut pool, &mut root, b"a", b"left", 1, &mut undo, &mut stats).unwrap();
+    insert(&mut pool, &mut root, b"large", &large, 1, &mut undo, &mut stats).unwrap();
+    insert(&mut pool, &mut root, b"z", b"right", 1, &mut undo, &mut stats).unwrap();
+
+    assert!(delete(&mut pool, &mut root, b"large", 1, &mut undo, &mut stats).unwrap());
+    assert_eq!(meta_in_pool(&mut pool).freelist_count, 3);
+    assert_eq!(search(&mut pool, root, b"large", &mut ExecStats::default()).unwrap(), None);
+    let after_delete = page_image(&mut pool, root);
+    let free_after_delete = meta_in_pool(&mut pool).freelist_count;
+    assert!(!delete(&mut pool, &mut root, b"large", 1, &mut undo, &mut stats).unwrap());
+    assert_eq!(page_image(&mut pool, root), after_delete);
+    assert_eq!(meta_in_pool(&mut pool).freelist_count, free_after_delete);
+
+    let replacement = vec![0x44; 5000];
+    insert(&mut pool, &mut root, b"large", &replacement, 1, &mut undo, &mut stats).unwrap();
+    let pages = pool.pager().page_count();
+    free_tree(&mut pool, root, 1, &mut undo, &mut stats).unwrap();
+    assert_eq!(meta_in_pool(&mut pool).freelist_count as u64 + 1, pages);
+
+    let new_root = create_root(&mut pool, 1, &mut undo, &mut stats).unwrap();
+    assert_eq!(pool.pager().page_count(), pages);
+    assert_eq!(meta_in_pool(&mut pool).freelist_count as u64 + 2, pages);
+    root = new_root;
+    insert(&mut pool, &mut root, b"reused", b"ok", 1, &mut undo, &mut stats).unwrap();
+    assert_eq!(search(&mut pool, root, b"reused", &mut ExecStats::default()).unwrap(), Some(b"ok".to_vec()));
 }
 
 #[test]

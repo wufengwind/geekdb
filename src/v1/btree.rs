@@ -774,25 +774,335 @@ fn insert_recursive(
     result
 }
 
+struct DeletePathEntry {
+    id: PageId,
+    internal: InternalPage,
+    child_index: usize,
+}
+
+enum DeleteOutcome {
+    /// The page remains in place; `Some` is its changed subtree minimum.
+    Present(Option<Vec<u8>>),
+    /// An empty leaf was unlinked and freed.
+    Removed,
+    /// An empty internal page was freed and replaced by its only child.
+    Replaced { child: PageId, new_min: Option<Vec<u8>> },
+}
+
+fn rightmost_leaf(pool: &mut BufferPool, root: PageId, stats: &mut ExecStats) -> Result<PageId> {
+    let mut current = root;
+    pool.fetch(current)?;
+    stats.pages_read += 1;
+    loop {
+        if pool.read(current)?[0] == PAGE_LEAF {
+            pool.unpin(current);
+            return Ok(current);
+        }
+        let internal = match decode_internal(current, pool.read(current)?) {
+            Ok(internal) => internal,
+            Err(error) => {
+                pool.unpin(current);
+                return Err(error);
+            }
+        };
+        let child = internal.rightmost_child;
+        if let Err(error) = pool.fetch(child) {
+            pool.unpin(current);
+            return Err(error);
+        }
+        stats.pages_read += 1;
+        pool.unpin(current);
+        current = child;
+    }
+}
+
+fn locate_leaf_for_delete(
+    pool: &mut BufferPool,
+    root: PageId,
+    key: &[u8],
+    stats: &mut ExecStats,
+) -> Result<(Vec<DeletePathEntry>, PageId, LeafPage, Option<PageId>)> {
+    let mut path = Vec::new();
+    let mut current = root;
+    let mut previous_leaf = None;
+    pool.fetch(current)?;
+    stats.pages_read += 1;
+    loop {
+        if pool.read(current)?[0] == PAGE_LEAF {
+            let decoded = decode_leaf(current, pool.read(current)?);
+            if decoded.is_err() {
+                pool.unpin(current);
+            }
+            // Keep the successful leaf pin for delete_from_leaf, which always
+            // releases it on both the found and not-found paths.
+            return decoded.map(|leaf| (path, current, leaf, previous_leaf));
+        }
+        let internal = match decode_internal(current, pool.read(current)?) {
+            Ok(internal) => internal,
+            Err(error) => {
+                pool.unpin(current);
+                return Err(error);
+            }
+        };
+        let child_index = internal.child_index(key);
+        let next_previous = if child_index == 0 {
+            previous_leaf
+        } else {
+            match rightmost_leaf(pool, internal.child_at(child_index - 1), stats) {
+                Ok(leaf) => Some(leaf),
+                Err(error) => {
+                    pool.unpin(current);
+                    return Err(error);
+                }
+            }
+        };
+        let child = internal.child_at(child_index);
+        path.push(DeletePathEntry {
+            id: current,
+            internal,
+            child_index,
+        });
+        if let Err(error) = pool.fetch(child) {
+            pool.unpin(current);
+            return Err(error);
+        }
+        stats.pages_read += 1;
+        pool.unpin(current);
+        previous_leaf = next_previous;
+        current = child;
+    }
+}
+
+fn delete_from_leaf(
+    pool: &mut BufferPool,
+    id: PageId,
+    mut leaf: LeafPage,
+    key: &[u8],
+    is_root: bool,
+    previous_leaf: Option<PageId>,
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<Option<DeleteOutcome>> {
+    let Ok(index) = leaf.cells.binary_search_by(|cell| cell.key.as_slice().cmp(key)) else {
+        pool.unpin(id);
+        return Ok(None);
+    };
+    let result = (|| {
+        undo.capture(pool, id, owner)?;
+        let old = leaf.cells.remove(index);
+        if old.kind == 1 {
+            free_overflow(pool, &old.value, owner, undo, stats)?;
+        }
+        if leaf.cells.is_empty() && !is_root {
+            if let Some(previous) = previous_leaf {
+                pool.fetch(previous)?;
+                stats.pages_read += 1;
+                let unlinked = (|| {
+                    let mut predecessor = decode_leaf(previous, pool.read(previous)?)?;
+                    undo.capture(pool, previous, owner)?;
+                    predecessor.right_sibling = leaf.right_sibling;
+                    encode_leaf(pool.write(previous)?, &predecessor)
+                })();
+                pool.unpin(previous);
+                unlinked?;
+            }
+            undo.free(pool, id, owner)?;
+            Ok(DeleteOutcome::Removed)
+        } else {
+            encode_leaf(pool.write(id)?, &leaf)?;
+            let new_min = if index == 0 {
+                leaf.cells.first().map(|cell| cell.key.clone())
+            } else {
+                None
+            };
+            Ok(DeleteOutcome::Present(new_min))
+        }
+    })();
+    pool.unpin(id);
+    result.map(Some)
+}
+
+fn apply_delete_to_parent(
+    pool: &mut BufferPool,
+    entry: DeletePathEntry,
+    outcome: DeleteOutcome,
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<DeleteOutcome> {
+    if matches!(outcome, DeleteOutcome::Present(None)) {
+        return Ok(DeleteOutcome::Present(None));
+    }
+    if let DeleteOutcome::Present(Some(_)) = outcome {
+        if entry.child_index == 0 && !entry.internal.cells.is_empty() {
+            // The minimum is stored in an ancestor, not in this parent.
+            return Ok(outcome);
+        }
+    }
+
+    pool.fetch(entry.id)?;
+    stats.pages_read += 1;
+    let mut internal = entry.internal;
+    let child_index = entry.child_index;
+    let result: Result<DeleteOutcome> = (|| {
+        undo.capture(pool, entry.id, owner)?;
+        let new_min = match outcome {
+            DeleteOutcome::Present(new_min) => {
+                if child_index > 0 {
+                    if let Some(new_min) = new_min {
+                        internal.cells[child_index - 1].key = new_min;
+                    }
+                    None
+                } else {
+                    new_min
+                }
+            }
+            DeleteOutcome::Removed => {
+                if child_index < internal.cells.len() {
+                    // This key is the minimum of the child following the
+                    // removed one; it becomes the preceding child's upper key.
+                    let following_min = internal.cells.remove(child_index).key;
+                    if child_index == 0 {
+                        Some(following_min)
+                    } else {
+                        internal.cells[child_index - 1].key = following_min;
+                        None
+                    }
+                } else {
+                    let previous = internal.cells.pop().ok_or_else(|| {
+                        corrupted(entry.id, "cannot remove the only internal child")
+                    })?;
+                    internal.rightmost_child = previous.child;
+                    None
+                }
+            }
+            DeleteOutcome::Replaced { child, new_min } => {
+                if child_index < internal.cells.len() {
+                    internal.cells[child_index].child = child;
+                } else {
+                    internal.rightmost_child = child;
+                }
+                if child_index == 0 {
+                    new_min
+                } else {
+                    if let Some(new_min) = new_min {
+                        internal.cells[child_index - 1].key = new_min;
+                    }
+                    None
+                }
+            }
+        };
+
+        if internal.cells.is_empty() {
+            let child = internal.rightmost_child;
+            undo.free(pool, entry.id, owner)?;
+            Ok(DeleteOutcome::Replaced {
+                child,
+                new_min,
+            })
+        } else {
+            encode_internal(pool.write(entry.id)?, &internal)?;
+            Ok(DeleteOutcome::Present(new_min))
+        }
+    })();
+    pool.unpin(entry.id);
+    result
+}
+
 pub fn delete(
-    _pool: &mut BufferPool,
-    _root: &mut PageId,
-    _key: &[u8],
-    _owner: TxnId,
-    _undo: &mut UndoLog,
-    _stats: &mut ExecStats,
+    pool: &mut BufferPool,
+    root: &mut PageId,
+    key: &[u8],
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
 ) -> Result<bool> {
-    todo!("A4: 空页摘链归还 freelist;根收缩;不做部分下溢再平衡")
+    if *root == 0 || key.len() > MAX_KEY_LEN {
+        return Ok(false);
+    }
+    let (path, leaf_id, leaf, previous_leaf) =
+        locate_leaf_for_delete(pool, *root, key, stats)?;
+    let Some(mut outcome) = delete_from_leaf(
+        pool,
+        leaf_id,
+        leaf,
+        key,
+        path.is_empty(),
+        previous_leaf,
+        owner,
+        undo,
+        stats,
+    )?
+    else {
+        return Ok(false);
+    };
+
+    let path_len = path.len();
+    for (depth, entry) in path.into_iter().rev().enumerate() {
+        let is_root = depth + 1 == path_len;
+        outcome = apply_delete_to_parent(pool, entry, outcome, owner, undo, stats)?;
+        if is_root {
+            if let DeleteOutcome::Replaced { child, .. } = outcome {
+                *root = child;
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn free_subtree(
+    pool: &mut BufferPool,
+    id: PageId,
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<()> {
+    pool.fetch(id)?;
+    stats.pages_read += 1;
+    let result = (|| {
+        match pool.read(id)?[0] {
+            PAGE_LEAF => {
+                let leaf = decode_leaf(id, pool.read(id)?)?;
+                for cell in &leaf.cells {
+                    if cell.kind == 1 {
+                        free_overflow(pool, &cell.value, owner, undo, stats)?;
+                    }
+                }
+            }
+            PAGE_INTERNAL => {
+                let internal = decode_internal(id, pool.read(id)?)?;
+                let mut children: Vec<PageId> =
+                    internal.cells.iter().map(|cell| cell.child).collect();
+                children.push(internal.rightmost_child);
+                for child in children {
+                    free_subtree(pool, child, owner, undo, stats)?;
+                }
+            }
+            other => {
+                return Err(corrupted(
+                    id,
+                    format!("expected a B+Tree page, found type {other}"),
+                ));
+            }
+        }
+        undo.free(pool, id, owner)
+    })();
+    pool.unpin(id);
+    result
 }
 
 pub fn free_tree(
-    _pool: &mut BufferPool,
-    _root: PageId,
-    _owner: TxnId,
-    _undo: &mut UndoLog,
-    _stats: &mut ExecStats,
+    pool: &mut BufferPool,
+    root: PageId,
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
 ) -> Result<()> {
-    todo!("A4: 整树(含溢出链)归还 freelist")
+    if root != 0 {
+        free_subtree(pool, root, owner, undo, stats)?;
+    }
+    Ok(())
 }
 
 pub fn range(
