@@ -948,6 +948,59 @@ fn self_referential_foreign_key_allows_own_row_and_restricts_children() {
     assert!(db.rows("nodes").is_empty());
 }
 
+#[test]
+fn self_referential_update_moving_primary_key_does_not_leave_dangling_reference() {
+    let mut db = Db::new("self-fk-update");
+    let mut def = table_def(
+        "nodes",
+        vec![
+            column("id", geekdb::DataType::BigInt, false, true, false),
+            column("parent_id", geekdb::DataType::BigInt, true, false, false),
+        ],
+        Some(0),
+    );
+    def.foreign_keys.push(ForeignKeyDef {
+        column: 1,
+        parent_table: "nodes".into(),
+        parent_column: "id".into(),
+    });
+    db.create_table(def);
+    db.insert("nodes", vec![Value::BigInt(1), Value::BigInt(1)]);
+    db.commit();
+
+    // Moving the primary key while the row still references its now-removed
+    // old key is a RESTRICT violation: the updated row itself is a referencing
+    // child that survives the statement.
+    let err = db
+        .try_update(
+            "nodes",
+            &pk(1),
+            vec![Value::BigInt(2), Value::BigInt(1)],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DbError::ForeignKeyViolation {
+            table: "nodes".into(),
+            column: "parent_id".into(),
+            parent: "nodes.id".into(),
+        }
+    );
+    db.rollback_statement();
+    db.commit();
+
+    assert_eq!(
+        db.lookup("nodes", &pk(1)).unwrap(),
+        vec![Value::BigInt(1), Value::BigInt(1)]
+    );
+    assert!(db.lookup("nodes", &pk(2)).is_none());
+    db.reopen();
+    assert_eq!(
+        db.rows("nodes"),
+        vec![(pk(1), vec![Value::BigInt(1), Value::BigInt(1)])]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 8. DROP INDEX / DROP TABLE metadata and page reclamation
 // ---------------------------------------------------------------------------
@@ -1085,6 +1138,69 @@ fn drop_index_is_blocked_when_a_foreign_key_depends_on_it() {
     db.reopen();
     assert!(db.catalog.index_owner(&unique_index).is_some());
     assert_eq!(db.rows("children").len(), 1);
+}
+
+#[test]
+fn dropping_implicit_unique_index_is_rejected_so_the_constraint_survives() {
+    let mut db = Db::new("drop-implicit-unique");
+    db.create_table(users_table());
+    db.insert(
+        "users",
+        vec![
+            Value::BigInt(1),
+            Value::Text("dup@example.test".into()),
+            Value::Text("alice".into()),
+            Value::Null,
+        ],
+    );
+    db.commit();
+
+    let unique_index = db
+        .catalog
+        .get("users")
+        .unwrap()
+        .indexes
+        .iter()
+        .find(|index| index.column == 1 && index.unique)
+        .expect("UNIQUE column must have an implicit unique index")
+        .name
+        .clone();
+
+    let err = db.try_drop_index(&unique_index).unwrap_err();
+    assert!(
+        matches!(err, DbError::InvalidOperation(_)),
+        "dropping the only index backing a UNIQUE column must be rejected, got {err:?}"
+    );
+    db.rollback_statement();
+    db.commit();
+
+    assert!(db.catalog.index_owner(&unique_index).is_some());
+    assert!(db.catalog.get("users").unwrap().columns[1].unique);
+    let err = db
+        .try_insert(
+            "users",
+            vec![
+                Value::BigInt(2),
+                Value::Text("dup@example.test".into()),
+                Value::Text("bob".into()),
+                Value::Null,
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DbError::UniqueViolation {
+            table: "users".into(),
+            index: unique_index.clone(),
+            key: Value::Text("dup@example.test".into()),
+        }
+    );
+    db.rollback_statement();
+    db.commit();
+
+    db.reopen();
+    assert!(db.catalog.get("users").unwrap().columns[1].unique);
+    assert!(db.catalog.index_owner(&unique_index).is_some());
 }
 
 // ---------------------------------------------------------------------------

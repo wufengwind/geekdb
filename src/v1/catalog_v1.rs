@@ -736,8 +736,18 @@ fn check_referencing_rows(
             }
             for stored in scan_table_rows(pool, child, stats)? {
                 if &child.name == &parent.name && stored.key.as_slice() == old_key {
-                    // The row itself is being deleted/updated.
-                    continue;
+                    // The modified row's own reference is exempt only when the
+                    // row disappears (DELETE) or its foreign-key value moves
+                    // off `old_value`. If the row survives with this FK still
+                    // equal to `old_value`, it is itself a referencing child
+                    // of the key being removed and must block the write.
+                    let leaves_old_value = match new_row {
+                        None => true,
+                        Some(row) => row.get(fk.column) != Some(old_value),
+                    };
+                    if leaves_old_value {
+                        continue;
+                    }
                 }
                 if stored.row.get(fk.column) == Some(old_value) {
                     return Err(DbError::ForeignKeyViolation {
@@ -1180,6 +1190,19 @@ impl CatalogCache {
                             });
                         }
                     }
+                }
+
+                // A UNIQUE column constraint is physically enforced through
+                // `check_unique`, which only walks `def.indexes`. Dropping the
+                // last unique index on a column that declares UNIQUE would
+                // silently disable the constraint while the persisted schema
+                // still claims it, so reject the drop instead of leaving the
+                // catalog inconsistent.
+                if def.columns[index.column].unique {
+                    return Err(DbError::InvalidOperation(format!(
+                        "cannot drop index {name}: it backs the UNIQUE constraint on {table_name}.{}",
+                        parent_column.name
+                    )));
                 }
             }
         }
