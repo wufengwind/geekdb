@@ -4,6 +4,7 @@ pub mod engine;
 pub mod error;
 pub mod parser;
 pub mod storage;
+pub mod v1;
 pub mod value;
 pub mod wal;
 
