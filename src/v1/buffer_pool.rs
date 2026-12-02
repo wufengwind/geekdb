@@ -316,6 +316,21 @@ impl BufferPool {
         }
     }
 
+    /// Replace the contents of the resident frame with an already-validated
+    /// page image and clear its dirty/owner state. Used by the checkpoint to
+    /// keep page 0's in-memory image in sync after phase C lands the meta page
+    /// directly through the pager. A non-resident page is left untouched; the
+    /// next fetch reads the durable image from disk.
+    pub(crate) fn refresh_resident(&mut self, id: PageId, image: &[u8; PAGE_SIZE]) {
+        if let Some(idx) = self.frame_index(id) {
+            let frame = &mut self.frames[idx];
+            frame.data.copy_from_slice(image);
+            frame.dirty = false;
+            frame.owner = None;
+            frame.referenced = true;
+        }
+    }
+
     pub fn dirty_of(&self, owner: TxnId) -> Vec<PageId> {
         let mut pages: Vec<PageId> = self
             .frames

@@ -7,7 +7,7 @@ use geekdb::v1::btree::{insert, search};
 use geekdb::v1::buffer_pool::BufferPool;
 use geekdb::v1::checkpoint::{recover, run_checkpoint, Recovered};
 use geekdb::v1::keycode::encode_key;
-use geekdb::v1::pager::{page_checksum, Pager, PAGE_SIZE};
+use geekdb::v1::pager::{page_checksum, Meta, Pager, PAGE_SIZE};
 use geekdb::v1::stats::ExecStats;
 use geekdb::v1::undo::UndoLog;
 use geekdb::v1::wal_v1::{CommitRecord, WalV1};
@@ -340,6 +340,106 @@ fn checkpoint_then_recover_applies_post_checkpoint_tail() {
     // 最后提交 lsn 保持 checkpoint 之后的新提交号。
     let meta = recovered.pool.pager().read_meta().unwrap();
     assert_eq!(meta.last_checkpoint_lsn, checkpoint_lsn);
+}
+
+#[test]
+fn recover_syncs_durable_pages_so_rollback_keeps_committed_pages() {
+    let dir = TempDir::new("recover-durable-pages");
+    // (a) Commit one row without flushing the data page: the WAL carries the
+    // only copy of page 1 and the commit meta advances total_pages to 2.
+    let (pool, wal) = build_committed_db(dir.path(), 1);
+    drop(pool);
+    drop(wal);
+
+    let mut recovered = recover(dir.path(), &test_config()).unwrap();
+    let meta = recovered.pool.pager().read_meta().unwrap();
+    assert_eq!(meta.total_pages, 2, "replayed commit adopts the larger total_pages");
+    assert_eq!(
+        recovered.pool.pager().durable_pages(),
+        2,
+        "durable_pages must mirror the adopted meta.total_pages after recovery"
+    );
+
+    // (b) Standard session path: a transaction that appends an overflow page,
+    // then rolls back. The truncation boundary must be the committed 2 pages,
+    // not the stale pre-replay durable_pages of 1.
+    let mut undo = UndoLog::new();
+    let mut stats = ExecStats::default();
+    let mut root = 1u32;
+    let owner = recovered.next_txn_id;
+    undo.begin_statement(&recovered.pool);
+    insert(
+        &mut recovered.pool,
+        &mut root,
+        &key(999),
+        &vec![0xABu8; 10_000],
+        owner,
+        &mut undo,
+        &mut stats,
+    )
+    .unwrap();
+    undo.rollback_txn(&mut recovered.pool).unwrap();
+    assert_eq!(recovered.pool.pager().page_count(), 2);
+    drop(recovered.pool);
+
+    // The committed page 1 must survive, so the database stays re-openable and
+    // the committed row remains visible after the next recovery.
+    let mut pager = Pager::open(&dir.path().join("data.gdb")).unwrap();
+    let meta = pager.read_meta().unwrap();
+    assert_eq!(meta.total_pages, 2);
+    drop(pager);
+
+    let mut reopened = recover(dir.path(), &test_config()).unwrap();
+    assert_rows(&mut reopened, 0, 1);
+}
+
+#[test]
+fn checkpoint_refreshes_page0_frame_so_later_commit_keeps_anchor() {
+    let dir = TempDir::new("checkpoint-page0-refresh");
+    let (mut pool, mut wal) = build_committed_db(dir.path(), ROW_COUNT);
+    run_checkpoint(&mut pool, &mut wal).unwrap();
+    let checkpoint_lsn = wal.next_lsn() - 1;
+
+    // Phase C lands page 0 on disk; the resident frame must carry the same
+    // anchor, otherwise a later commit touching page 0 encodes a stale
+    // last_checkpoint_lsn == 0 in its WAL post-image.
+    {
+        pool.fetch(0).unwrap();
+        let mut image = [0u8; PAGE_SIZE];
+        image.copy_from_slice(pool.read(0).unwrap());
+        pool.unpin(0);
+        let meta = Meta::decode(&image).unwrap();
+        assert_eq!(meta.last_checkpoint_lsn, checkpoint_lsn);
+    }
+
+    // A subsequent allocation commit dirties page 0 and must not regress the
+    // already-published checkpoint anchor.
+    let mut undo = UndoLog::new();
+    let mut stats = ExecStats::default();
+    let mut root = 1u32;
+    let owner = ROW_COUNT + 1;
+    let big = vec![0xCDu8; 3000];
+    undo.begin_statement(&pool);
+    insert(&mut pool, &mut root, &key(1000), &big, owner, &mut undo, &mut stats).unwrap();
+    commit_txn(&mut pool, &mut wal, &mut undo, owner);
+    drop(pool);
+    drop(wal);
+
+    let mut recovered = recover(dir.path(), &test_config()).unwrap();
+    assert_eq!(recovered.next_lsn, ROW_COUNT + 2);
+    assert_eq!(recovered.next_txn_id, ROW_COUNT + 2);
+    assert_rows(&mut recovered, 0, ROW_COUNT);
+    let mut st = ExecStats::default();
+    assert_eq!(
+        search(&mut recovered.pool, 1, &key(1000), &mut st).unwrap(),
+        Some(big),
+        "the post-checkpoint overflow row must be visible"
+    );
+    let meta = recovered.pool.pager().read_meta().unwrap();
+    assert_eq!(
+        meta.last_checkpoint_lsn, checkpoint_lsn,
+        "a later commit must not roll the published checkpoint anchor backward"
+    );
 }
 
 #[test]

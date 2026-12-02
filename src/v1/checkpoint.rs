@@ -266,6 +266,12 @@ pub fn recover(data_dir: &Path, config: &Config) -> Result<Recovered> {
     let adopted_image = encode_meta_image(&adopted_meta, meta_lsn);
     pager.write_page(0, &adopted_image)?;
     pager.sync()?;
+    // `durable_pages` is the in-memory mirror of `meta.total_pages`. Pager::open
+    // initialized it from the pre-replay disk meta, so when a replayed commit
+    // extended `total_pages` we must advance it before the pool is rebuilt;
+    // otherwise a later undo rollback truncates a `post-commit` tail that is
+    // actually committed and leaves `data.gdb` shorter than `meta.total_pages`.
+    pager.set_durable_pages(adopted_meta.total_pages);
 
     // Step 6: rebuild the bounded buffer pool and counters for the kernel.
     let capacity_pages = config.buffer_pool_bytes / PAGE_SIZE;
@@ -321,6 +327,11 @@ pub fn run_checkpoint(pool: &mut BufferPool, wal: &mut WalV1) -> Result<()> {
     // Phase C: land the updated meta page on page 0 and sync the data file.
     pool.pager().write_page(0, &checkpoint_meta)?;
     pool.pager().sync()?;
+    // After landing directly through the pager, refresh the pool's resident
+    // page 0 frame. A later commit encodes page 0's post-image from this
+    // frame; a stale frame would carry `last_checkpoint_lsn == 0` and roll the
+    // already-published checkpoint anchor backward during recovery.
+    pool.refresh_resident(0, &checkpoint_meta);
     if failpoints::is_active("v1_checkpoint_before_delete") {
         failpoints::crash("v1_checkpoint_before_delete");
     }
