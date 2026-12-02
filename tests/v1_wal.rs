@@ -1454,3 +1454,487 @@ fn v1_wal_after_sync_crash_scan_sees_complete_record() {
     assert_eq!(out.truncated_bytes, 0);
     assert_eq!(out.max_txn_id, 3);
 }
+// ---------------------------------------------------------------------------
+// delete_segments_below:回收判定(wal-checkpoint.md 第 3 节)
+// 仅删全记录 ≤ checkpoint_lsn 且非当前段;含边界 checkpoint 记录的段保留;
+// 升序逐个 unlink、中途崩溃可重入;损坏不删该段。预期由契约 + R03 推导。
+// ---------------------------------------------------------------------------
+
+fn checkpoint_at(lsn: u64) -> CheckpointRecord {
+    CheckpointRecord { checkpoint_lsn: lsn, meta: page_image(9) }
+}
+
+fn checkpoint_len() -> u64 {
+    encode_record(&Record::Checkpoint(checkpoint_at(1))).unwrap().len() as u64
+}
+
+#[test]
+fn delete_removes_covered_non_current_segments() {
+    let dir = TempDir::new("delete-covered");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=6u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3]);
+    let seg3 = fs::read(dir.segment(3)).unwrap();
+
+    // 边界 4:段1(lsn1,2)、段2(lsn3,4) 全覆盖且非当前 → 删;段3 当前保留。
+    wal.delete_segments_below(4).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![3]);
+    assert_eq!(fs::read(dir.segment(3)).unwrap(), seg3);
+    assert_eq!(wal.total_bytes(), 2 * rec_len);
+}
+
+#[test]
+fn delete_keeps_current_segment_even_when_covered() {
+    let dir = TempDir::new("delete-current");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 1024 * 1024).unwrap();
+    for lsn in 1..=3u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1]);
+    let seg1 = fs::read(dir.segment(1)).unwrap();
+
+    // 全部记录 ≤ 3,但段1 是当前段 → 永不回收。
+    wal.delete_segments_below(3).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1]);
+    assert_eq!(fs::read(dir.segment(1)).unwrap(), seg1);
+    assert_eq!(wal.total_bytes(), 3 * rec_len);
+}
+
+#[test]
+fn delete_keeps_non_current_boundary_checkpoint_segment() {
+    let dir = TempDir::new("delete-boundary-cp");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    wal.append_commit(&empty_commit(1, 1)).unwrap();        // 段1
+    wal.append_checkpoint(&checkpoint_at(1)).unwrap();      // 段2(边界 checkpoint)
+    wal.append_commit(&empty_commit(2, 2)).unwrap();        // 段3(当前)
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3]);
+    let seg2 = fs::read(dir.segment(2)).unwrap();
+    let seg3 = fs::read(dir.segment(3)).unwrap();
+
+    // 边界 1:段1 覆盖无 checkpoint → 删;段2 含 lsn==1 的 checkpoint → 保留
+    // (即便非当前且全覆盖);段3 当前保留。
+    wal.delete_segments_below(1).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![2, 3]);
+    assert_eq!(fs::read(dir.segment(2)).unwrap(), seg2);
+    assert_eq!(fs::read(dir.segment(3)).unwrap(), seg3);
+    assert_eq!(wal.total_bytes(), checkpoint_len() + rec_len);
+}
+
+#[test]
+fn delete_reclaims_older_checkpoint_segment() {
+    let dir = TempDir::new("delete-old-cp");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    wal.append_commit(&empty_commit(1, 1)).unwrap();        // 段1
+    wal.append_checkpoint(&checkpoint_at(1)).unwrap();      // 段2(旧 checkpoint)
+    wal.append_commit(&empty_commit(2, 2)).unwrap();        // 段3
+    wal.append_checkpoint(&checkpoint_at(2)).unwrap();      // 段4(边界 checkpoint)
+    wal.append_commit(&empty_commit(3, 3)).unwrap();        // 段5(当前)
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3, 4, 5]);
+
+    // 边界 2:段1/2/3 全覆盖且不含 lsn==2 的 checkpoint → 删(旧 checkpoint 段2
+    // 必须回收,否则 R03「旧段已回收」不成立);段4 含边界 checkpoint 保留;段5 当前。
+    wal.delete_segments_below(2).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![4, 5]);
+    assert_eq!(wal.total_bytes(), checkpoint_len() + rec_len);
+}
+
+#[test]
+fn delete_keeps_non_current_segment_with_record_above_boundary() {
+    let dir = TempDir::new("delete-above");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=6u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3]);
+    let seg2 = fs::read(dir.segment(2)).unwrap();
+
+    // 边界 3:段1(lsn1,2) 覆盖 → 删;段2(lsn3,4) 含 4>3 非覆盖 → 保留(非当前);
+    // 段3 当前保留。
+    wal.delete_segments_below(3).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![2, 3]);
+    assert_eq!(fs::read(dir.segment(2)).unwrap(), seg2);
+    assert_eq!(wal.total_bytes(), 4 * rec_len);
+}
+
+#[test]
+fn delete_reentrant_after_simulated_mid_delete_crash() {
+    let dir = TempDir::new("delete-reentrant");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    for lsn in 1..=5u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    drop(wal);
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3, 4, 5]);
+
+    // 模拟 D 中途崩溃:升序已删段1、段2,剩余连续后缀 [3,4,5]。
+    fs::remove_file(dir.segment(1)).unwrap();
+    fs::remove_file(dir.segment(2)).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![3, 4, 5]);
+
+    // 重入:重新 open(重算 total_bytes)后继续删除剩余覆盖段。
+    let mut reopened = WalV1::open(dir.path(), rec_len).unwrap();
+    assert_eq!(reopened.total_bytes(), 3 * rec_len);
+    reopened.delete_segments_below(5).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![5]);
+    assert_eq!(reopened.total_bytes(), rec_len);
+
+    // 再次重入幂等:已无覆盖非当前段,不再删除。
+    reopened.delete_segments_below(5).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![5]);
+    assert_eq!(reopened.total_bytes(), rec_len);
+}
+
+#[test]
+fn delete_corrupt_first_segment_rejected_unchanged() {
+    let dir = TempDir::new("delete-corrupt-first");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    for lsn in 1..=3u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    let mut seg1 = fs::read(dir.segment(1)).unwrap();
+    seg1[20] ^= 0x01; // lsn 字节翻转 → checksum 失败
+    fs::write(dir.segment(1), &seg1).unwrap();
+    let before: Vec<Vec<u8>> = (1..=3).map(|s| fs::read(dir.segment(s)).unwrap()).collect();
+
+    match wal.delete_segments_below(3) {
+        Err(DbError::WalCorrupted(_)) => {}
+        other => panic!("expected WalCorrupted, got {other:?}"),
+    }
+    // 首段即损坏:升序处理第一段就报错,任何段都未删除。
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2, 3]);
+    let after: Vec<Vec<u8>> = (1..=3).map(|s| fs::read(dir.segment(s)).unwrap()).collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn delete_corrupt_later_segment_stops_ascending_unchanged() {
+    let dir = TempDir::new("delete-corrupt-later");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), rec_len).unwrap();
+    for lsn in 1..=3u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    let mut seg2 = fs::read(dir.segment(2)).unwrap();
+    seg2[20] ^= 0x01;
+    fs::write(dir.segment(2), &seg2).unwrap();
+    let seg2_before = fs::read(dir.segment(2)).unwrap();
+    let seg3_before = fs::read(dir.segment(3)).unwrap();
+
+    match wal.delete_segments_below(3) {
+        Err(DbError::WalCorrupted(_)) => {}
+        other => panic!("expected WalCorrupted, got {other:?}"),
+    }
+    // 段1 覆盖先被删;段2 损坏报 WalCorrupted 且不删;段3 当前未触及。
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![2, 3]);
+    assert_eq!(fs::read(dir.segment(2)).unwrap(), seg2_before);
+    assert_eq!(fs::read(dir.segment(3)).unwrap(), seg3_before);
+}
+
+#[test]
+fn delete_non_current_partial_tail_rejected() {
+    let dir = TempDir::new("delete-nonlast-tail");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=3u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2]);
+    let mut seg1 = fs::read(dir.segment(1)).unwrap();
+    seg1.extend_from_slice(&[0u8; 10]); // 非当前段残尾 → 损坏(仅当前段可截尾)
+    fs::write(dir.segment(1), &seg1).unwrap();
+    let before = fs::read(dir.segment(1)).unwrap();
+
+    match wal.delete_segments_below(3) {
+        Err(DbError::WalCorrupted(_)) => {}
+        other => panic!("expected WalCorrupted, got {other:?}"),
+    }
+    assert_eq!(fs::read(dir.segment(1)).unwrap(), before);
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1, 2]);
+}
+
+#[test]
+fn delete_then_open_scan_and_append_continue() {
+    let dir = TempDir::new("delete-reopen");
+    let rec_len = empty_commit_len();
+    let mut wal = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    for lsn in 1..=6u64 {
+        wal.append_commit(&empty_commit(lsn, lsn)).unwrap();
+    }
+    wal.delete_segments_below(4).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![3]);
+    drop(wal);
+
+    // 回收前缀后 [3] 连续:open/scan 正常,记录从 lsn5 起。
+    let mut reopened = WalV1::open(dir.path(), 2 * rec_len).unwrap();
+    assert_eq!(reopened.total_bytes(), 2 * rec_len);
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(
+        out.records,
+        vec![Record::Commit(empty_commit(5, 5)), Record::Commit(empty_commit(6, 6))]
+    );
+    assert_eq!(out.max_txn_id, 6);
+
+    // 当前段已满,续写轮转新段,序号连续。
+    reopened.append_commit(&empty_commit(7, 7)).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![3, 4]);
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert_eq!(out.records.len(), 3);
+    assert_eq!(out.max_txn_id, 7);
+}
+
+#[test]
+fn delete_empty_wal_is_noop() {
+    let dir = TempDir::new("delete-empty");
+    let mut wal = WalV1::open(dir.path(), 4096).unwrap();
+    wal.delete_segments_below(0).unwrap();
+    assert_eq!(segment_seqs(&dir.wal_dir()), vec![1]);
+    assert_eq!(wal.total_bytes(), 0);
+    assert_eq!(segment_len(&dir, 1), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 与页管理集成:真实 pager + buffer_pool 驱动第 2 节提交序列。
+// 大基线单行更新的新增 WAL 只含本事务脏页且 <1MiB(禁全库快照,R03);
+// 按 scan 结果把页后像重放到数据文件对应偏移,重复重放验证幂等。
+// ---------------------------------------------------------------------------
+
+use geekdb::v1::btree::{insert, search};
+use geekdb::v1::buffer_pool::BufferPool;
+use geekdb::v1::keycode::encode_key;
+use geekdb::v1::pager::{page_checksum, Meta, Pager};
+use geekdb::v1::stats::ExecStats;
+use geekdb::v1::undo::UndoLog;
+use geekdb::Value;
+
+/// 第 2 节提交协议(顺序冻结):
+/// 1. lsn = next_lsn;后像 = 本事务脏页,page_lsn=lsn 并重算校验和;
+/// 2. append_commit(write+flush+sync);
+/// 3. 逐脏页 release_owner(commit_lsn);pager.set_durable_pages;
+/// 4. 清事务。返回提交 lsn。
+fn commit_dirty_pages(
+    pool: &mut BufferPool,
+    wal: &mut WalV1,
+    undo: &mut UndoLog,
+    owner: u64,
+) -> u64 {
+    let lsn = wal.next_lsn();
+    let ids = pool.dirty_of(owner);
+    let mut pages = Vec::with_capacity(ids.len());
+    for id in &ids {
+        pool.fetch(*id).unwrap();
+        let mut image = [0u8; PAGE_SIZE];
+        image.copy_from_slice(pool.read(*id).unwrap());
+        pool.unpin(*id);
+        image[4..12].copy_from_slice(&lsn.to_le_bytes());
+        let checksum = page_checksum(&image);
+        image[12..16].copy_from_slice(&checksum.to_le_bytes());
+        pages.push((*id, Box::new(image)));
+    }
+    wal.append_commit(&CommitRecord { txn_id: owner, lsn, pages }).unwrap();
+    for id in &ids {
+        pool.release_owner(*id, lsn).unwrap();
+    }
+    let durable = pool.pager().page_count();
+    pool.pager().set_durable_pages(durable);
+    undo.commit_clear();
+    lsn
+}
+
+fn baseline_value(i: u64) -> Vec<u8> {
+    vec![(i % 251) as u8; 1400]
+}
+
+fn updated_value(i: u64) -> Vec<u8> {
+    vec![((i % 251) as u8) ^ 0xFF; 1400]
+}
+
+/// 检查点四阶段(第 4 节)由测试侧驱动:A 刷脏页 → B 发布 → C 落 meta → D 回收。
+fn drive_checkpoint(pool: &mut BufferPool, wal: &mut WalV1, checkpoint_lsn: u64) {
+    pool.flush_committed().unwrap(); // A
+    pool.fetch(0).unwrap();
+    let mut meta_image = [0u8; PAGE_SIZE];
+    meta_image.copy_from_slice(pool.read(0).unwrap());
+    pool.unpin(0);
+    let ck = page_checksum(&meta_image);
+    meta_image[12..16].copy_from_slice(&ck.to_le_bytes());
+    let mut meta = Meta::decode(&meta_image).unwrap();
+    meta.last_checkpoint_lsn = checkpoint_lsn;
+    let mut cp_meta = [0u8; PAGE_SIZE];
+    meta.encode(&mut cp_meta);
+    cp_meta[4..12].copy_from_slice(&checkpoint_lsn.to_le_bytes());
+    let ck = page_checksum(&cp_meta);
+    cp_meta[12..16].copy_from_slice(&ck.to_le_bytes());
+    wal.append_checkpoint(&CheckpointRecord { checkpoint_lsn, meta: Box::new(cp_meta) })
+        .unwrap(); // B
+    pool.pager().write_meta(&meta).unwrap(); // C
+    pool.pager().sync().unwrap();
+    wal.delete_segments_below(checkpoint_lsn).unwrap(); // D
+}
+
+#[test]
+fn pager_pool_incremental_commit_and_idempotent_replay() {
+    let dir = TempDir::new("integration");
+    let data_path = dir.path().join("data.gdb");
+    let pager = Pager::create(&data_path).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    // 小段以便基线 WAL 跨多段,回收可观察。
+    let mut wal = WalV1::open(dir.path(), 256 * 1024).unwrap();
+    let mut undo = UndoLog::new();
+    let mut stats = ExecStats::default();
+    let mut root: u32 = 0;
+    let mut txn_id = 0u64;
+
+    // 大基线:3000 行 × 1400 字节内联载荷(≈4.2 MiB 用户数据,远超 1 MiB),
+    // 分批提交(每批走第 2 节协议),no-steal 下避免池被未提交页占满。
+    const ROWS: u64 = 3000;
+    const BATCH: u64 = 64;
+    let mut start = 0u64;
+    while start < ROWS {
+        let end = (start + BATCH).min(ROWS);
+        txn_id += 1;
+        undo.begin_statement(&pool);
+        for i in start..end {
+            let key = encode_key(&[Value::BigInt(i as i64)]);
+            insert(&mut pool, &mut root, &key, &baseline_value(i), txn_id, &mut undo, &mut stats)
+                .unwrap();
+        }
+        commit_dirty_pages(&mut pool, &mut wal, &mut undo, txn_id);
+        pool.flush_committed().unwrap();
+        start = end;
+    }
+    assert!(root != 0);
+    let baseline_pages = pool.pager().page_count();
+    assert!(baseline_pages > 256, "baseline must span far more than one page");
+    let data_len = fs::metadata(&data_path).unwrap().len();
+    assert!(data_len > 1024 * 1024, "baseline data file must exceed 1 MiB");
+
+    // 基线后显式检查点 + 回收:旧段(全记录 ≤ checkpoint_lsn)删除,当前段保留。
+    let baseline_checkpoint_lsn = wal.next_lsn() - 1;
+    let wal_bytes_before = wal.total_bytes();
+    let segments_before = segment_seqs(&dir.wal_dir());
+    assert!(segments_before.len() > 1, "baseline WAL must span multiple segments");
+    drive_checkpoint(&mut pool, &mut wal, baseline_checkpoint_lsn);
+    let segments_after = segment_seqs(&dir.wal_dir());
+    assert_eq!(segments_after.len(), 1, "covered non-current segments reclaimed");
+    assert!(segments_after[0] >= *segments_before.last().unwrap());
+    assert!(wal.total_bytes() < wal_bytes_before);
+    // 剩余段号连续、当前段可继续追加。
+    assert!(segments_after.windows(2).all(|p| p[1] == p[0] + 1));
+
+    // 单行更新(中间一行,等长内联值 → 不分裂、不分配),走同一提交协议,
+    // 但不刷盘:更新只存在于 WAL 与池内存,数据文件仍是旧值。
+    let target = ROWS / 2;
+    let key = encode_key(&[Value::BigInt(target as i64)]);
+    txn_id += 1;
+    undo.begin_statement(&pool);
+    insert(&mut pool, &mut root, &key, &updated_value(target), txn_id, &mut undo, &mut stats)
+        .unwrap();
+    let dirty = pool.dirty_of(txn_id);
+    assert_eq!(dirty.len(), 1, "single-row upsert dirties exactly one leaf page");
+    let update_lsn = commit_dirty_pages(&mut pool, &mut wal, &mut undo, txn_id);
+    assert!(update_lsn > baseline_checkpoint_lsn);
+
+    // 按 scan 结果取新增 Commit,独立断言增量口径(R03)。
+    let outcome = WalV1::scan(dir.path()).unwrap();
+    let update_rec = outcome
+        .records
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            Record::Commit(c) if c.lsn == update_lsn => Some(c),
+            _ => None,
+        })
+        .expect("update commit must be present in scan outcome");
+    let mut rec_ids: Vec<u32> = update_rec.pages.iter().map(|(id, _)| *id).collect();
+    rec_ids.sort_unstable();
+    let mut dirty_sorted = dirty.clone();
+    dirty_sorted.sort_unstable();
+    assert_eq!(rec_ids, dirty_sorted, "record contains exactly this txn's dirty pages");
+    assert_eq!(update_rec.pages.len(), dirty.len());
+    assert!(
+        (update_rec.pages.len() as u64) < baseline_pages / 10,
+        "page_count must be far smaller than baseline total pages"
+    );
+    let rec_bytes = encode_record(&Record::Commit(update_rec.clone())).unwrap();
+    assert!(rec_bytes.len() < 1024 * 1024, "new WAL record must be < 1 MiB");
+    assert!(
+        (rec_bytes.len() as u64) < data_len,
+        "a full-database snapshot would exceed the record budget"
+    );
+    for (_, image) in &update_rec.pages {
+        let plsn = u64::from_le_bytes(image[4..12].try_into().unwrap());
+        assert_eq!(plsn, update_lsn, "post-image page_lsn must equal record lsn");
+        let stored = u32::from_le_bytes(image[12..16].try_into().unwrap());
+        assert_eq!(stored, page_checksum(&image[..]), "post-image checksum must be valid");
+    }
+
+    // 重放前:数据文件仍是旧值(更新未刷盘)。
+    let disk_before = fs::read(&data_path).unwrap();
+    {
+        let p = Pager::open(&data_path).unwrap();
+        let mut verify = BufferPool::new(p, 256).unwrap();
+        let mut st = ExecStats::default();
+        assert_eq!(
+            search(&mut verify, root, &key, &mut st).unwrap(),
+            Some(baseline_value(target)),
+            "before replay the data file must still hold the old row"
+        );
+    }
+
+    // 按 scan 结果把页后像重放到数据文件对应偏移(page_id * 4096),再 sync。
+    {
+        let mut rp = Pager::open(&data_path).unwrap();
+        for (id, image) in &update_rec.pages {
+            rp.write_page(*id, image).unwrap();
+        }
+        rp.sync().unwrap();
+    }
+    let disk_after = fs::read(&data_path).unwrap();
+    assert_ne!(disk_before, disk_after, "replay must change the data file");
+    {
+        let p = Pager::open(&data_path).unwrap();
+        let mut verify = BufferPool::new(p, 256).unwrap();
+        let mut st = ExecStats::default();
+        assert_eq!(
+            search(&mut verify, root, &key, &mut st).unwrap(),
+            Some(updated_value(target)),
+            "after replay the updated row must be visible"
+        );
+    }
+
+    // 重复重放:整页后像按偏移覆盖写,结果字节级幂等。
+    {
+        let mut rp = Pager::open(&data_path).unwrap();
+        for (id, image) in &update_rec.pages {
+            rp.write_page(*id, image).unwrap();
+        }
+        rp.sync().unwrap();
+    }
+    let disk_after2 = fs::read(&data_path).unwrap();
+    assert_eq!(disk_after, disk_after2, "repeated replay must be idempotent");
+
+    // 重放后库可继续:再次检查点 + 回收,重开仍见已提交更新。
+    let cp2 = wal.next_lsn() - 1;
+    drive_checkpoint(&mut pool, &mut wal, cp2);
+    drop(pool);
+    drop(wal);
+    let reopened = Pager::open(&data_path).unwrap();
+    let mut verify = BufferPool::new(reopened, 256).unwrap();
+    let mut st = ExecStats::default();
+    assert_eq!(
+        search(&mut verify, root, &key, &mut st).unwrap(),
+        Some(updated_value(target)),
+        "committed update must survive checkpoint + reopen"
+    );
+    let out = WalV1::scan(dir.path()).unwrap();
+    assert!(out.records.iter().any(|r| matches!(r, Record::Checkpoint(c) if c.checkpoint_lsn == cp2)));
+}

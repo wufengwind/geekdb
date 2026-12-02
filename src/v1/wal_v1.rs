@@ -309,6 +309,54 @@ fn validate_record_header(bytes: &[u8]) -> Result<usize> {
     Ok(record_len)
 }
 
+/// 回收判定所需的段覆盖信息:段内最大记录 lsn 与最大 checkpoint lsn。
+struct SegmentCoverage {
+    max_lsn: Lsn,
+    max_checkpoint_lsn: Option<Lsn>,
+}
+
+/// 解析非当前段的全部记录以判定覆盖范围。非当前段不允许物理残尾
+/// (仅最后/当前段可截尾),头部/校验和/payload 损坏 → WalCorrupted。
+fn segment_coverage(data: &[u8], seq: u64) -> Result<SegmentCoverage> {
+    let mut max_lsn = 0;
+    let mut max_checkpoint_lsn: Option<Lsn> = None;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let remaining = &data[offset..];
+        if remaining.len() < WAL_HEADER_LEN {
+            return Err(DbError::WalCorrupted(format!(
+                "segment {seq:06} ends with {} unreadable header bytes; \
+                 only the current segment may be truncated",
+                remaining.len()
+            )));
+        }
+        let record_len = validate_record_header(remaining)?;
+        if remaining.len() < record_len {
+            return Err(DbError::WalCorrupted(format!(
+                "segment {seq:06} ends inside a record; \
+                 only the current segment may be truncated"
+            )));
+        }
+        let lsn = match decode_record(&remaining[..record_len])? {
+            Record::Commit(commit) => commit.lsn,
+            Record::Checkpoint(checkpoint) => {
+                max_checkpoint_lsn = Some(
+                    max_checkpoint_lsn
+                        .unwrap_or(0)
+                        .max(checkpoint.checkpoint_lsn),
+                );
+                checkpoint.checkpoint_lsn
+            }
+        };
+        max_lsn = max_lsn.max(lsn);
+        offset += record_len;
+    }
+    Ok(SegmentCoverage {
+        max_lsn,
+        max_checkpoint_lsn,
+    })
+}
+
 impl WalV1 {
     /// 定位/创建当前段,不做恢复。`dir` 为数据库根目录,段位于 `dir/wal/`。
     /// 段序号从 1 开始、严格连续;缺号或非法条目报 WalCorrupted。
@@ -506,8 +554,30 @@ impl WalV1 {
         Ok(outcome)
     }
 
-    pub fn delete_segments_below(&mut self, _checkpoint_lsn: Lsn) -> Result<()> {
-        todo!("A5: 仅删除全记录 ≤ checkpoint_lsn 且非当前段;升序可重入")
+    /// 回收(wal-checkpoint.md 第 3 节,仅检查点第 4 阶段调用):删除**所有记录
+    /// lsn ≤ checkpoint_lsn** 且非当前段的段;含本次 checkpoint 记录
+    /// (checkpoint_lsn 等于边界)的段保留。按序号升序逐个 unlink,中途崩溃后
+    /// 剩余段仍是连续后缀,重入继续删除即可。被删段字节数从 total_bytes 扣除。
+    /// 段内记录损坏(头部/校验和/payload/残尾)→ WalCorrupted,不删除该段。
+    pub fn delete_segments_below(&mut self, checkpoint_lsn: Lsn) -> Result<()> {
+        let seqs = list_segment_seqs(&self.wal_dir)?;
+        for seq in seqs {
+            // 当前段永不回收;序号升序且当前段为最大序号,遇到即可停止。
+            if seq == self.current_seq {
+                break;
+            }
+            let path = segment_path(&self.wal_dir, seq);
+            let data = fs::read(&path)?;
+            let coverage = segment_coverage(&data, seq)?;
+            // 含边界 checkpoint 记录的段保留(恢复可能需要采纳其 meta 后像);
+            // 更早的 checkpoint 记录不保护所在段,否则旧段永远无法回收(R03)。
+            let keeps_boundary_checkpoint = coverage.max_checkpoint_lsn == Some(checkpoint_lsn);
+            if coverage.max_lsn <= checkpoint_lsn && !keeps_boundary_checkpoint {
+                fs::remove_file(&path)?;
+                self.total_bytes = self.total_bytes.saturating_sub(data.len() as u64);
+            }
+        }
+        Ok(())
     }
 
     pub fn total_bytes(&self) -> u64 {
