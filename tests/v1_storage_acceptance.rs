@@ -2934,6 +2934,7 @@ fn acc_r06_child() {
     };
     let dir = PathBuf::from(std::env::var("GEEKDB_ACC_DIR").expect("GEEKDB_ACC_DIR"));
     let rows: u64 = std::env::var("GEEKDB_ACC_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let table = std::env::var("GEEKDB_ACC_TABLE").unwrap_or_else(|_| "L_TABLE".into());
     match mode.as_str() {
         // 期望:父进程仍持有库 → open 必须失败为 DatabaseBusy。
         "busy" => match Database::open(&dir) {
@@ -2948,7 +2949,7 @@ fn acc_r06_child() {
                     let mut s = db.session().unwrap();
                     for id in 0..rows {
                         let key = 900_000 + id;
-                        match s.execute(&format!("INSERT INTO L_TABLE VALUES ({key}, {key})")) {
+                        match s.execute(&format!("INSERT INTO {table} VALUES ({key}, 'r06-{key}')")) {
                             Ok(_) => {}
                             Err(e) => {
                                 println!("R06-INSERT-ERR={}", err_tag(&e));
@@ -3090,15 +3091,18 @@ fn r06_lock_timeout_session_lifecycle_and_busy() {
         Value::BigInt(12),
         "R06: a failing multi-row statement must leave no partial rows"
     );
+    // api.md §1:execute_script 执行期首错即停,之前语句保持生效,之后语句不执行。
     let script_res = d.execute_script("INSERT INTO L_TABLE VALUES (810, 1); INSERT INTO L_TABLE VALUES (810, 2); INSERT INTO L_TABLE VALUES (811, 3);");
     println!("EVIDENCE R06 script with a violation -> {}", match &script_res { Ok(_) => "Ok".into(), Err(e) => err_tag(&e) });
     let count_after_script = scalar(&mut d, "SELECT COUNT(*) FROM L_TABLE");
     println!("EVIDENCE R06 count after script = {count_after_script:?}");
-    assert!(count_after_script == Value::BigInt(13) || count_after_script == Value::BigInt(14), "script must keep at least the valid statements and stay consistent, got {count_after_script:?}");
-    assert_eq!(scalar(&mut d, "SELECT COUNT(*) FROM L_TABLE WHERE id = 811"), Value::BigInt(1), "valid statement after a violating one must be applied");
+    assert!(matches!(script_res, Err(DbError::PrimaryKeyViolation { .. })), "R06: api.md — script must report the first violating statement as PrimaryKeyViolation, got {script_res:?}");
+    assert_eq!(count_after_script, Value::BigInt(13), "R06: execute_script stops at the first error and keeps only statements before it (810 once)");
+    assert_eq!(scalar(&mut d, "SELECT COUNT(*) FROM L_TABLE WHERE id = 810"), Value::BigInt(1), "the valid statement before the violation must stay applied");
+    assert_eq!(scalar(&mut d, "SELECT COUNT(*) FROM L_TABLE WHERE id = 811"), Value::BigInt(0), "statements after the first error must not be executed");
 
     // --- 5. 第二进程打开同一目录必须 DatabaseBusy;释放后必须可 open 并续写。
-    let out = run_r06_child("busy", &dir, 0);
+    let out = run_r06_child("busy", &dir, 0, "L_TABLE");
     println!("EVIDENCE R06 second process open: {out:?}");
     assert_eq!(out.first().map(|s| s.as_str()), Some("R06-OPEN=DatabaseBusy"), "R06: a second process must get DatabaseBusy while the first holds the directory");
 
@@ -3136,7 +3140,7 @@ fn r06_lock_timeout_session_lifecycle_and_busy() {
     db2.checkpoint().expect("checkpoint after resource error");
     drop(t1);
     drop(db2);
-    let out = run_r06_child("write", &tight, 5);
+    let out = run_r06_child("write", &tight, 5, "BIG_T");
     println!("EVIDENCE R06 after close, fresh process: {out:?}");
     assert!(out.iter().any(|l| l == "R06-OPEN=Ok"), "R06: the directory must be openable by a new process after the owner closed it");
     assert!(out.iter().any(|l| l == "R06-CHILD-INSERTED=5"), "second process must be able to write: {out:?}");
@@ -3187,13 +3191,14 @@ fn r06_lock_timeout_session_lifecycle_and_busy() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn run_r06_child(mode: &str, dir: &Path, rows: u64) -> Vec<String> {
+fn run_r06_child(mode: &str, dir: &Path, rows: u64, table: &str) -> Vec<String> {
     let mut child = spawn_child(
         "acc_r06_child",
         &[
             ("GEEKDB_ACC_MODE", mode.to_string()),
             ("GEEKDB_ACC_DIR", dir.to_string_lossy().into_owned()),
             ("GEEKDB_ACC_ROWS", rows.to_string()),
+            ("GEEKDB_ACC_TABLE", table.to_string()),
         ],
     );
     let (lines, status) = child_lines(&mut child);

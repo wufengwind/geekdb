@@ -736,6 +736,7 @@ fn r04_crash_boundary_recovery_matrix() {
             //   §5e 的「lsn 严格递增」据此判定为 Commit 序列严格 + 整体不回退。
             let mut last_commit_lsn = 0u64;
             let mut last_any = 0u64;
+            let mut latest_checkpoint_lsn: Option<u64> = None;
             for rec in &wal.records {
                 assert!(rec.lsn >= 1, "R04 [{boundary} seed {seed}]: WAL lsn must start at 1");
                 assert!(rec.lsn >= last_any, "R04 [{boundary} seed {seed}]: lsn must never regress, got {:?}", wal.records.iter().map(|r| r.lsn).collect::<Vec<_>>());
@@ -750,14 +751,21 @@ fn r04_crash_boundary_recovery_matrix() {
                     if last_commit_lsn > 0 {
                         assert!(cl <= last_commit_lsn, "R04 [{boundary} seed {seed}]: §4B — checkpoint_lsn must be the last committed lsn, got {cl} > {last_commit_lsn}");
                     }
-                    let meta_page = read_data_page(&db_dir.join("data.gdb"), 0);
-                    let disk_anchor = u64_at(&meta_page, 48);
-                    assert!(
-                        disk_anchor == cl || disk_anchor < cl,
-                        "R04 [{boundary} seed {seed}]: §4B/C — page 0 anchor must be the published checkpoint lsn or an older one (B landed, C not yet), got {disk_anchor} > {cl}"
-                    );
+                    latest_checkpoint_lsn = Some(latest_checkpoint_lsn.map_or(cl, |p| p.max(cl)));
                 }
                 last_any = rec.lsn;
+            }
+            // §4B/C 的口径应该对「最新」那条 Checkpoint 记录成立:旧 Checkpoint
+            // 记录可能仍留在段里,而 page 0 已被更晚的 C 阶段推进,不能逐条拿
+            // 当前 page 0 anchor 与旧记录比较。B 后 C 前崩溃时 page 0 落后,
+            // C 后崩溃时 page 0 已等于最新 checkpoint_lsn。
+            if let Some(latest_cl) = latest_checkpoint_lsn {
+                let meta_page = read_data_page(&db_dir.join("data.gdb"), 0);
+                let disk_anchor = u64_at(&meta_page, 48);
+                assert!(
+                    disk_anchor <= latest_cl,
+                    "R04 [{boundary} seed {seed}]: §4B/C — page 0 anchor must be the published checkpoint lsn or an older one (B landed, C not yet), got {disk_anchor} > {latest_cl}"
+                );
             }
             // 只有 mid_write 会让 T3 的 commit 记录消失。
             let commits = wal.records.iter().filter(|r| r.kind == RECORD_COMMIT).count();
