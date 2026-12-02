@@ -326,6 +326,7 @@ impl QueryRuntime {
     ) -> Result<QueryRuntime> {
         let subqueries =
             materialize_subqueries(&query.subqueries, &shared, &params, &stats, &workspace)?;
+        validate_query_scalar_cardinality(query, &subqueries)?;
         let offsets = source_offsets(query, &shared)?;
         Ok(QueryRuntime {
             shared,
@@ -436,6 +437,100 @@ fn materialize_subqueries(
         result.push(rows);
     }
     Ok(result)
+}
+
+// Scalar cardinality is a property of the materialized subquery, not of how
+// many outer rows happen to reach its expression. Validate every scalar use as
+// soon as materialization finishes so empty inputs and LIMIT 0 cannot hide an
+// invalid multi-row scalar subquery.
+fn validate_query_scalar_cardinality(
+    query: &BoundQuery,
+    subqueries: &[Vec<Row>],
+) -> Result<()> {
+    for source in &query.sources {
+        if let Some((_, on)) = &source.join {
+            validate_expr_scalar_cardinality(on, subqueries)?;
+        }
+    }
+    for expr in query
+        .projection
+        .iter()
+        .chain(query.filter.iter())
+        .chain(query.group_by.iter())
+        .chain(query.having.iter())
+        .chain(query.order_by.iter().map(|(expr, _)| expr))
+        .chain(query.limit.iter())
+        .chain(query.offset.iter())
+    {
+        validate_expr_scalar_cardinality(expr, subqueries)?;
+    }
+    Ok(())
+}
+
+fn validate_write_scalar_cardinality(
+    bound: &BoundStatement,
+    subqueries: &[Vec<Row>],
+) -> Result<()> {
+    match &bound.kind {
+        BoundKind::Update {
+            assignments,
+            filter,
+            ..
+        } => {
+            for (_, expr) in assignments {
+                validate_expr_scalar_cardinality(expr, subqueries)?;
+            }
+            if let Some(filter) = filter {
+                validate_expr_scalar_cardinality(filter, subqueries)?;
+            }
+        }
+        BoundKind::Delete {
+            filter: Some(filter),
+            ..
+        } => validate_expr_scalar_cardinality(filter, subqueries)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_expr_scalar_cardinality(expr: &BoundExpr, subqueries: &[Vec<Row>]) -> Result<()> {
+    match expr {
+        BoundExpr::ScalarSubquery(index) => {
+            let rows = subqueries.get(*index).ok_or_else(|| {
+                DbError::Internal(format!("missing materialized subquery {index}"))
+            })?;
+            if rows.len() > 1 {
+                return Err(DbError::InvalidOperation(
+                    "scalar subquery returned more than one row".into(),
+                ));
+            }
+        }
+        BoundExpr::Binary { left, right, .. } => {
+            validate_expr_scalar_cardinality(left, subqueries)?;
+            validate_expr_scalar_cardinality(right, subqueries)?;
+        }
+        BoundExpr::Unary { operand, .. } | BoundExpr::IsNull { operand, .. } => {
+            validate_expr_scalar_cardinality(operand, subqueries)?;
+        }
+        BoundExpr::InList { operand, list, .. } => {
+            validate_expr_scalar_cardinality(operand, subqueries)?;
+            for item in list {
+                validate_expr_scalar_cardinality(item, subqueries)?;
+            }
+        }
+        BoundExpr::InSubquery { operand, .. } => {
+            validate_expr_scalar_cardinality(operand, subqueries)?;
+        }
+        BoundExpr::Aggregate { arg: Some(arg), .. } => {
+            validate_expr_scalar_cardinality(arg, subqueries)?;
+        }
+        BoundExpr::Literal(_)
+        | BoundExpr::Param(_)
+        | BoundExpr::Column { .. }
+        | BoundExpr::Exists { .. }
+        | BoundExpr::Aggregate { arg: None, .. } => {}
+    }
+    Ok(())
 }
 
 fn source_offsets(query: &BoundQuery, shared: &Shared) -> Result<Vec<usize>> {
@@ -1479,6 +1574,7 @@ pub(crate) fn execute_write(
                 subqueries,
                 stats.clone(),
             )?;
+            validate_write_scalar_cardinality(bound, &runtime.subqueries)?;
             let mut catalog = lock_unpoisoned(&shared.catalog);
             let def = catalog
                 .get(table)
@@ -1535,6 +1631,7 @@ pub(crate) fn execute_write(
                 subqueries,
                 stats.clone(),
             )?;
+            validate_write_scalar_cardinality(bound, &runtime.subqueries)?;
             let mut catalog = lock_unpoisoned(&shared.catalog);
             let def = catalog
                 .get(table)
