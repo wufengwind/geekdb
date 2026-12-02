@@ -1048,8 +1048,10 @@ fn read_lines(path: &Path) -> Vec<String> {
     BufReader::new(f).lines().map(|l| l.expect("read line")).collect()
 }
 
+/// 字符串字面量转义:spec/v1/sql.md §1 词法「`''` 转义」——正文里的每个 `'`
+/// 必须加倍,否则载荷会提前闭合字面量。与 `tests/v1_recovery.rs:148` 一致。
 fn sql_quote(s: &str) -> String {
-    format!("'{}'", s.replace("''", "''"))
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 fn fmt_i64(v: i64) -> String {
@@ -2610,6 +2612,166 @@ fn r02_persistent_btree_indexes_and_reuse() {
 
 
 
+
+// ===========================================================================
+// R02 回归 —— 含单引号的 TEXT 载荷:转义语义 + 原样持久化/回读
+// ===========================================================================
+//
+// 规格依据:spec/v1/sql.md §1(`''` 转义)、PRODUCT_REQUIREMENTS_V1 §R02
+// (TEXT 载荷必须逐字节持久化并原样回读)。历史缺陷:本文件的 `sql_quote`
+// 曾被写成 `s.replace("''", "''")` —— 把原文替换成原文,是空操作,任何含
+// 单引号的载荷都会退化成未闭合/被截断的字面量。下面的夹具只用公开 API
+// (Session::execute / query / checkpoint / 重启重开),不触碰任何冻结种子、
+// 行数或阈值;在未修复的实现上,第 0 步的金标准断言与第 1 步的 INSERT 都会失败。
+
+/// 含单引号的确定性 TEXT 载荷:覆盖空串、单个/连续/首尾引号、注入样式串,
+/// 以及超过 `MAX_INLINE_ROW = 2048` 的长载荷(引号必须走溢出链也能原样回读)。
+fn quoted_payloads() -> Vec<String> {
+    let mut v: Vec<String> = vec![
+        "O'Brien".into(),
+        "".into(),
+        "'".into(),
+        "''".into(),
+        "'''".into(),
+        "'leading and trailing '".into(),
+        "it's a 'test' of '' doubling".into(),
+        "'); DROP TABLE Q_TEXT; --".into(),
+        "back\\slash 'and' quote".into(),
+        "'".repeat(9).into(),
+    ];
+    // 两条 >2048B 的载荷:每 100 字符插一个单引号,末尾也以引号结束。
+    for (base, len) in [('a', 3000usize), ('Z', 2101usize)] {
+        let mut s = String::with_capacity(len + 1);
+        for i in 0..len {
+            if i % 100 == 37 {
+                s.push('\'');
+            } else {
+                s.push(char::from(base as u8 - (i % 7) as u8));
+            }
+        }
+        s.push('\'');
+        v.push(s);
+    }
+    v
+}
+
+#[test]
+fn r02_sql_quote_single_quotes_roundtrip_and_restart() {
+    let payloads = quoted_payloads();
+    let quoted: Vec<&String> = payloads.iter().filter(|p| p.contains('\'')).collect();
+    assert!(
+        quoted.len() >= payloads.len() - 1,
+        "fixture must be about single quotes (only {} of {} payloads contain one)",
+        quoted.len(),
+        payloads.len()
+    );
+
+    // --- 0. 转义语义金标准(空转义实现必在此失败)。
+    assert_eq!(sql_quote("O'Brien"), "'O''Brien'", "sql_quote must double every single quote");
+    assert_eq!(sql_quote("'"), "''''");
+    assert_eq!(sql_quote("a''b"), "'a''''b'");
+    assert_eq!(sql_quote("plain"), "'plain'", "quote-free text must stay untouched");
+    for p in &payloads {
+        let q = sql_quote(p);
+        let n = p.chars().filter(|c| *c == '\'').count();
+        assert_eq!(
+            q.chars().count(),
+            p.chars().count() + 2 + n,
+            "R02/quote: escaping payload {p:?} must add exactly one quote per quote (got {q})"
+        );
+        assert!(q.starts_with('\'') && q.ends_with('\''), "R02/quote: literal must be quoted: {q}");
+        assert!(
+            !q[1..q.len() - 1].replace("''", "").contains('\''),
+            "R02/quote: payload {p:?} escaped to {q} still has a bare quote — the literal would close early"
+        );
+    }
+
+    // --- 1. 经公开 API 插入(显式事务)。
+    let dir = temp_dir("qtext");
+    let db = Database::open_with_config(&dir, v1_config(8 * 1024 * 1024)).expect("open qtext db");
+    let mut s = db.session().unwrap();
+    must_exec(&mut s, "CREATE TABLE Q_TEXT (id BIGINT PRIMARY KEY, payload TEXT)");
+    s.begin().expect("begin quoted txn");
+    for (i, p) in payloads.iter().enumerate() {
+        let id = (i + 1) as i64;
+        must_exec(&mut s, &format!("INSERT INTO Q_TEXT VALUES ({id}, {})", sql_quote(p)));
+    }
+    s.commit().expect("commit quoted txn");
+
+    // 注入样式串必须只是数据:表与行数都不能被改写。
+    assert_eq!(
+        scalar(&mut s, "SELECT COUNT(*) FROM Q_TEXT"),
+        Value::BigInt(payloads.len() as i64),
+        "R02/quote: escaped payloads must be data, not syntax (row count changed)"
+    );
+
+    // --- 2. 逐行字节级回读。
+    let (rows, _) = must_select(&mut s, "SELECT id, payload FROM Q_TEXT ORDER BY id");
+    assert_eq!(rows.len(), payloads.len(), "R02/quote: all rows must be readable");
+    let mut mismatch = 0usize;
+    for (i, p) in payloads.iter().enumerate() {
+        let id = match &rows[i][0] {
+            Value::BigInt(v) => *v,
+            other => panic!("unexpected pk {other:?}"),
+        };
+        assert_eq!(id, (i + 1) as i64, "R02/quote: pk must match the fixture order");
+        if rows[i][1] != Value::Text(p.clone()) {
+            mismatch += 1;
+            println!("EVIDENCE R02 quote id={id} want={p:?} got={:?}", rows[i][1]);
+        }
+    }
+    assert_eq!(
+        mismatch, 0,
+        "R02: {mismatch} of {} single-quote TEXT payloads did not round-trip byte-for-byte",
+        payloads.len()
+    );
+
+    // --- 3. 同样的字面量出现在 WHERE 谓词里也必须命中同一行。
+    for (i, p) in payloads.iter().enumerate() {
+        let (hit, _) = must_select(
+            &mut s,
+            &format!("SELECT id FROM Q_TEXT WHERE payload = {}", sql_quote(p)),
+        );
+        assert_eq!(
+            hit.len(),
+            1,
+            "R02/quote: equality probe on escaped payload {p:?} must hit exactly one row, got {}",
+            hit.len()
+        );
+        assert_eq!(hit[0][0], Value::BigInt((i + 1) as i64), "R02/quote: payload {p:?} matched the wrong row");
+    }
+
+    // --- 4. 检查点 + 关闭重开:引号数据必须留在磁盘上。
+    db.checkpoint().expect("checkpoint quoted rows");
+    drop(s);
+    drop(db);
+    let db2 = Database::open(&dir).expect("reopen qtext db");
+    let mut s2 = db2.session().unwrap();
+    let (rows2, _) = must_select(&mut s2, "SELECT id, payload FROM Q_TEXT ORDER BY id");
+    assert_eq!(rows2.len(), payloads.len(), "R02/quote: quoted rows must survive restart");
+    let mut lost = 0usize;
+    for (i, p) in payloads.iter().enumerate() {
+        if rows2[i][1] != Value::Text(p.clone()) {
+            lost += 1;
+            println!("EVIDENCE R02 quote restart id={} want={p:?} got={:?}", i + 1, rows2[i][1]);
+        }
+    }
+    assert_eq!(
+        lost, 0,
+        "R02: {lost} single-quote TEXT payloads changed on disk after checkpoint + restart"
+    );
+    println!(
+        "EVIDENCE R02 quote-escape fixture: {} payloads (longest {} bytes, {} containing quotes) \
+         round-tripped via INSERT/SELECT/WHERE/checkpoint/reopen",
+        payloads.len(),
+        payloads.iter().map(|p| p.len()).max().unwrap_or(0),
+        quoted.len()
+    );
+
+    drop(s2);
+    drop(db2);
+    let _ = fs::remove_dir_all(&dir);
+}
 
 // ===========================================================================
 // R03 — 增量 WAL、检查点、段安全回收(不做全量 catalog 序列化)
