@@ -722,3 +722,132 @@ fn foreign_key_rejects_missing_parent_and_accepts_null() {
     assert!(db.lookup("parents", &pk(1)).is_some());
     assert!(db.lookup("children", &pk(11)).is_some());
 }
+
+// ---------------------------------------------------------------------------
+// Multi-row UNIQUE failure within a single statement (R07 atomic rollback)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multi_row_unique_duplicate_in_one_statement_rolls_back_atomically() {
+    // Two rows of the *same* INSERT collide with each other on a UNIQUE index
+    // (not just against pre-existing data). The whole statement must roll back
+    // including the first row that was already accepted.
+    let mut db = Db::new("multi-row-unique");
+    db.create_table(table_def(
+        "users",
+        vec![
+            column("id", DataType::BigInt, false, true, false, None),
+            column("email", DataType::Text, true, false, false, None),
+        ],
+        Some(0),
+    ));
+    db.begin_statement();
+    db.catalog
+        .create_index(
+            &mut db.pool,
+            &mut db.meta,
+            "users_email_unique",
+            "users",
+            1,
+            true,
+            OWNER,
+            &mut db.undo,
+        )
+        .unwrap();
+    db.commit();
+
+    db.begin_statement();
+    db.catalog
+        .insert_row(
+            &mut db.pool,
+            "users",
+            vec![Value::BigInt(1), Value::Text("dup@example.test".into())],
+            OWNER,
+            &mut db.undo,
+        )
+        .unwrap();
+    let err = db
+        .catalog
+        .insert_row(
+            &mut db.pool,
+            "users",
+            vec![Value::BigInt(2), Value::Text("dup@example.test".into())],
+            OWNER,
+            &mut db.undo,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::UniqueViolation { .. }),
+        "intra-statement duplicate must report UniqueViolation, got {err:?}"
+    );
+    db.rollback_statement();
+    db.commit();
+
+    assert!(db.rows("users").is_empty(), "the first accepted row must also roll back");
+    db.reopen();
+    assert!(db.rows("users").is_empty(), "no partial state may survive reopen");
+}
+
+// ---------------------------------------------------------------------------
+// RESTRICT on a cross-table parent PRIMARY KEY update (R07 FK execution)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn foreign_key_rejects_parent_primary_key_update_with_referencing_child() {
+    // Existing coverage checks RESTRICT on parent DELETE and on self-referential
+    // updates; this exercises a cross-table parent PK move that would orphan a
+    // live child row, and asserts the failed statement leaves both tables intact.
+    let mut db = Db::new("fk-parent-update");
+    db.create_table(table_def(
+        "parents",
+        vec![column("id", DataType::BigInt, false, true, false, None)],
+        Some(0),
+    ));
+    let mut child = table_def(
+        "children",
+        vec![
+            column("id", DataType::BigInt, false, true, false, None),
+            column("parent_id", DataType::BigInt, true, false, false, None),
+        ],
+        Some(0),
+    );
+    child.foreign_keys.push(geekdb::v1::catalog_v1::ForeignKeyDef {
+        column: 1,
+        parent_table: "parents".into(),
+        parent_column: "id".into(),
+    });
+    db.create_table(child);
+    db.insert("parents", vec![Value::BigInt(10)]);
+    db.insert("children", vec![Value::BigInt(1), Value::BigInt(10)]);
+    db.commit();
+
+    let err = db
+        .try_update("parents", &pk(10), vec![Value::BigInt(20)])
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DbError::ForeignKeyViolation {
+            table: "children".into(),
+            column: "parent_id".into(),
+            parent: "parents.id".into(),
+        },
+        "moving a parent PK still referenced by a child must be RESTRICTed"
+    );
+    db.rollback_statement();
+    db.commit();
+
+    assert_eq!(db.lookup("parents", &pk(10)).unwrap(), vec![Value::BigInt(10)]);
+    assert!(db.lookup("parents", &pk(20)).is_none());
+    assert_eq!(
+        db.lookup("children", &pk(1)).unwrap(),
+        vec![Value::BigInt(1), Value::BigInt(10)]
+    );
+
+    // The constraint persists across reopen.
+    db.reopen();
+    let err = db
+        .try_update("parents", &pk(10), vec![Value::BigInt(20)])
+        .unwrap_err();
+    assert!(matches!(err, DbError::ForeignKeyViolation { .. }));
+    db.rollback_statement();
+}
