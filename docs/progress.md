@@ -1,20 +1,25 @@
 # GeekDB 进度记录
 
 > 本文分两部分。**第一部分**记录当前 v1 产品轮（`DEVELOPMENT_PLAN.md` 的 A/B/C/D 任务、
-> `spec/PRODUCT_REQUIREMENTS_V1.md` 的 R01–R16）到基线 `5e15d74` 的真实状态（M1–M3 均未验收）；
+> `spec/PRODUCT_REQUIREMENTS_V1.md` 的 R01–R16）到基线 main `56dc809` 的真实状态
+> （M1–M3 均未验收）；
 > **第二部分**原样保留
 > v0.1 教学原型的进度与验证记录，作为历史回归基线。v0.1 的“数据全驻内存、无 JOIN/索引/并发”
 > 等范围限制自 v1 轮起不再约束产品，但其代码、测试与验收记录继续运行、继续有效。
 
 ---
 
-## 第一部分：v1 产品轮进度（基线 `5e15d74`：存储 + SQL + 事务主体已合入，M1–M3 均未验收）
+## 第一部分：v1 产品轮进度（基线 main `56dc809`：存储 + SQL + 事务主体已合入，M1–M3 均未验收）
 
 ### 1.1 结论口径（先读这段）
 
 - 本次更新由 v1 轮的文档任务编写：**只改文档**（`README.md` + 本文件 +
-  `docs/v1-storage.md` 顶部时效说明），未动 `src/`、`tests/`、`spec/`，未操作 main、未推送。
-  基线 `5e15d74`（= 当前 `main`），改动前工作树与 HEAD 一致。
+  `docs/v1-storage.md`），未动 `src/`、`tests/`、`spec/`，未操作 main、未推送。
+  基线 main `56dc809`：上一版文档基线 `5e15d74` 加上 main 上的 `d7363bf`（新增
+  `tests/v1_public_api.rs`，33 例），已按任务要求用 `git merge --no-edit 56dc809…`
+  并入当前任务分支；改动前工作树与 HEAD 一致。已核
+  `git diff --name-only 5e15d74 56dc809 -- src/ Cargo.toml Cargo.lock spec/` 为空
+  → 相对上一版，本基线只多了测试与文档，**代码未变**。
 - 本轮为**文档返修**：按评审要求删除了两处无法复现的「已实现」表述——旧版第 1.3 节列出的
   `MAX_VALUE_LEN=65535`、`MAX_PAGE_CELLS=256`、`MAX_ROWS_PER_TABLE=1_000_000` 常量在 `src/` 与
   `spec/` 中均不存在（`grep` 0 命中），旧版把查询工作区写成固定 1 MiB 也不成立（实际取自
@@ -22,6 +27,22 @@
   更正见第 1.3 节「关于『资源上限』的可复现口径」、第 1.5 节 R01 行与第 1.8 节第 5 条，
   以及 `README.md` 第 0 节第 7 条、第 2 节 R01 行与第 4.1 / 4.3 节；`docs/v1-storage.md`
   第 5 节的 `Config::validate` 行号也更正为 `src/v1/mod.rs:62-76`。本轮同样**只改文档**。
+- **本轮（基线 main `56dc809`）返修一个事实错误**：旧版文档把 v1 对 v0.1 目录的拒绝写成
+  “不创建/不改动任何文件”（`README.md` 第 0 节第 6 条与第 4.4 节、本文 1.5/1.7 节、
+  `docs/v1-storage.md` 第 2 节、第 6 节错误对照表的 `LegacyFormat` 行与第 7 节 R16 行）。门面级实测不成立：
+  `geekdb::v1::Database::open` 在 `open_with_config` 里按 `create_dir_all` →
+  `ProcessLock::acquire` → `checkpoint::recover` 的顺序执行（`src/v1/mod.rs:95-97`），
+  取锁在格式判定之前，而 `ProcessLock::acquire` 用 `OpenOptions::create(true)` 打开
+  `geekdb.lock`（`src/v1/pager.rs:485-490`），因此报 `LegacyFormat` 后**目录里会留下一个
+  0 字节的 `geekdb.lock`**；确实不会创建 `data.gdb`（`detect_format` 在
+  `Pager::open_or_create_dir`（`src/v1/pager.rs:299-305`，第 301 行调用）里先于
+  `Pager::create`，判定本体 `src/v1/pager.rs:228-242`）、不会创建 `wal/`
+  （`src/v1/checkpoint.rs:176-177`：先 `open_or_create_dir`
+  再建 `wal/`；门面自身的 `WalV1::open` 在 `src/v1/mod.rs:102`，更后），也不会改动
+  `geekdb.wal` 的内容与 mtime。“不创建任何文件”仅对
+  **组件级** `detect_format` / `Pager::open_or_create_dir` 成立（本轮探针直接调用
+  `Pager::open_or_create_dir` 后目录只剩 `geekdb.wal`，无锁文件）。更正见本文 1.7 节与
+  `README.md` 第 4.4 节；该差异不改变 R16 的**未验证**状态。
 - **产品未完成，R01–R16 没有任何一项通过独立验收。** `spec/v1/acceptance-map.md` 与
   `spec/v1/independent-acceptance.md` 的状态列一律是「未验证」，本轮未改动、也不会由文档
   改成「通过」。本轮实测：验收矩阵里 **16 个入口不存在**（逐条 exit 101，见第 1.4 节）。
@@ -64,11 +85,12 @@
 | B3 | binder（名字/消歧/类型/分组/子查询/三值） | 已合入 | `b8f049d`、`9eb11cb`、`8be2057` | `v1_binder` → 46 passed |
 | B4 | lock + session（全局闩、事务状态机、提交编排、故障态） | 已合入 | `4b44b65`、`9eb11cb` | `v1_transactions` → 10 passed |
 | B5 | planner + executor + EXPLAIN + ExecStats | 已合入 | `9eb11cb`、`8be2057`、`f680859`、`7c3fe11` | `v1_executor` 10、`v1_grouping` 8、`v1_subquery` 9、`v1_planner` 3 passed |
-| C1 | 门面接线（`Database`/`Config`/恢复装配/阈值检查点） | **实现已合入，验收未做** | `4b44b65`（`src/v1/mod.rs`）、`9eb11cb`（接线） | 上面 5 个 SQL 目标全部只经公开 `geekdb::v1::*` 驱动；**`tests/v1_api.rs` 不存在** |
+| C1 | 门面接线（`Database`/`Config`/恢复装配/阈值检查点） | **实现已合入，验收未做** | `4b44b65`（`src/v1/mod.rs`）、`9eb11cb`（接线）；main `d7363bf` 补上门面级契约测试 | 上面 5 个 SQL 目标全部只经公开 `geekdb::v1::*` 驱动；`cargo test --test v1_public_api` → **33 passed**（本轮）；**`spec/v1/acceptance-map.md` 要求的 `tests/v1_api.rs` 仍不存在**（`cargo test --test v1_api` → exit 101） |
+| 公开 API 契约套件（非验收入口） | `tests/v1_public_api.rs`（33 例，只 `use geekdb::v1::*` 与 `geekdb::{DbError,Value,DataType}`） | 已合入 | main `d7363bf`（本任务分支已合入 main `56dc809`） | 固定公开类型签名/`Send` 与 `!Sync` 契约/错误分类矩阵/文件布局；开发侧证据，**不得引用为 R12/R16 验收通过** |
 | C2 / C3 | CLI v1 子命令、`geekdb migrate`、`examples/` | **未开始** | — | `src/main.rs` 无 v1 入口；`src/bin/`、`examples/` 目录不存在 |
 | D1 / D2 / D3 | 性能基线、发布验收、产品验收 | **未开始** | — | `v1_perf`/`v1_release`/`v1_diff_sql`/`v1_state_machine`/`v1_isolation_history` 均 exit 101；`docs/v1/perf-baseline.md` 不存在 |
 
-### 1.3 v1 模块入口速查（基线 `5e15d74`，全部已实现，无骨架；行数为 `wc -l`）
+### 1.3 v1 模块入口速查（基线 main `56dc809`；`src/` 与 `5e15d74` 逐字节一致。全部已实现，无骨架；行数为 `wc -l`）
 
 | 模块 | 行数 | 关键公开入口 |
 |---|---|---|
@@ -97,14 +119,14 @@
 不是常量；早期文档里写过的 `MAX_VALUE_LEN=65535`/`MAX_PAGE_CELLS=256`/`MAX_ROWS_PER_TABLE=1_000_000`
 与「固定 1 MiB 工作区」均**不成立**，已删除。
 
-### 1.4 本轮实际执行的验证记录（基线 `5e15d74`，Linux x86_64 kernel 6.14.0-37，rustc/cargo 1.100.1）
+### 1.4 本轮实际执行的验证记录（基线 main `56dc809`，Linux x86_64 kernel 6.14.0-37，rustc/cargo 1.100.1）
 
-全部命令**逐条独立执行**并记录退出码；起始工作区无 `target/`（全新构建），日志留在
-`/tmp`（非交付物）。
+全部命令**逐条独立执行**并记录退出码；本轮在上一轮留下的 `target/` 上做增量构建
+（不是全新构建），日志留在 `/tmp`（非交付物）。
 
 ```sh
-cargo test                                             # exit 0，494 passed / 0 failed
-cargo test --features failpoints                       # exit 0，515 passed / 0 failed
+cargo test                                             # exit 0，527 passed / 0 failed
+cargo test --features failpoints                       # exit 0，548 passed / 0 failed
 cargo check --all-targets                              # exit 0，0 告警（touch 后重编计数）
 cargo check --all-targets --features failpoints        # exit 0，0 告警
 cargo build --release                                  # exit 0，target/release/geekdb 907,016 字节
@@ -132,6 +154,7 @@ cargo test --test v1_executor                          # exit 0，10 passed
 cargo test --test v1_grouping                          # exit 0，8 passed
 cargo test --test v1_subquery                          # exit 0，9 passed
 cargo test --test v1_planner                           # exit 0，3 passed
+cargo test --test v1_public_api                        # exit 0，33 passed（main d7363bf 新增）
 
 # v0.1 历史回归（不得破坏）
 cargo test --test acceptance_sql                       # exit 0，11 passed
@@ -140,7 +163,7 @@ cargo test --test acceptance_recovery --features failpoints  # exit 0，11 passe
 cargo test --test public_api                           # exit 0，11 passed
 cargo test --test cli                                  # exit 0，21 passed
 
-# 验收矩阵缺口（本轮实际执行，不是跳过）
+# 验收矩阵缺口（本轮在合并 main `56dc809` 后逐条复跑，不是跳过）
 cargo test --test v1_recovery                          # exit 101 no test target named `v1_recovery`
 cargo test --release --test v1_storage_acceptance      # exit 101 no test target named `v1_storage_acceptance`
 cargo test --test v1_isolation                         # exit 101（同类：v1_concurrency v1_session v1_join
@@ -152,8 +175,13 @@ cargo run --example orders_inventory                   # exit 101 no example tar
 
 计数口径：
 
-- `494 = 314（17 个 v1 集成目标，含 `v1_buffer`/`v1_buffer_pool` 重复的同一套 9 例）
-  + 180（v0.1）`；v1 唯一用例 **305**。`515 = 324 + 191`。
+- `527 = 347（18 个 v1 集成目标，含 `v1_buffer`/`v1_buffer_pool` 重复的同一套 9 例）
+  + 180（v0.1）`；v1 唯一用例 **338**。`548 = 357 + 191`。与上一版的 494/515 差 33 例，
+  全部来自合并 main 带入的 `tests/v1_public_api.rs`（`cargo test --test v1_public_api`
+  → 33 passed）；它只 `use geekdb::v1::*` 与 `geekdb::{DbError, Value, DataType}`，
+  覆盖公开文件布局、`Config` 默认值/非法值、流式 `Rows`、`PreparedStatement`、事务状态机、
+  错误分类矩阵、重开/检查点、第二进程 `DatabaseBusy`、同进程第二次 `open`、8 会话并发、
+  Drop 释放内核资源、`ResourceLimit` 后内核仍可用、legacy 目录拒绝与 v0.1 目录交叉。
   （v0.1 侧 180 = `src/lib.rs` 16 个单元测试 + 8 个集成目标 164；`src/v1/` 无
   `#[cfg(test)]` 内联用例，已用 `cargo test --lib` 确认仍是 16 passed。）
 - v0.1 侧逐目标计数与 `docs/final-validation.md` 第 2.1 节**完全一致**
@@ -162,11 +190,13 @@ cargo run --example orders_inventory                   # exit 101 no example tar
   Doc-tests 0 例（库无 doc 示例）。
 - 中断/崩溃类用例（`v1_checkpoint`、`v1_storage_core` 第 7 组、`v1_wal` 注入组）必须带
   `--features failpoints` 才编译，恢复类结论一律以带该 feature 的命令为准。
-- v0.1 CLI 冒烟（本轮重跑 `target/release/geekdb`，空目录 `/tmp/v01doc`）：
-  `CREATE TABLE` / `INSERT` / `SELECT *` / `SELECT ... WHERE active = TRUE` 四条各 exit 0，
-  重启后数据仍可见，目录内只生成 `geekdb.wal`（722 字节），无 `data.gdb`/`wal/`/`geekdb.lock`。
-- 本轮文档任务**没有新增/修改任何测试，没有改 `src/`**；第 1.7 节的字节观测来自工作区外的
-  一次性探针（`/tmp/gdbprobe`，仅调用公开 API），**不入库**，可按该节步骤复现。
+- v0.1 CLI 冒烟（本轮重跑 `target/release/geekdb`，空目录 `/tmp/v01doc`）：四条语句
+  （CREATE / INSERT / SELECT * / SELECT ... WHERE active = TRUE）各 exit 0，目录内只生成
+  `geekdb.wal`（本轮实测仍为 722 字节），无 `data.gdb`/`wal/`/`geekdb.lock`（已逐条 `test -e` 确认）。
+- 本轮文档任务**没有新增/修改任何测试，没有改 `src/`**；第 1.7 节的字节观测来自基线
+  `5e15d74` 的工作区外一次性探针（`/tmp/gdbprobe`，仅调用公开 API），本基线 `src/` 未变因此
+  沿用；本轮另用工作区外探针（`/tmp/gdblegacy`、`/tmp/v1probe`，均不入库）**重新实测**了
+  `LegacyFormat` 失败路径的文件副作用（第 1.7 节）与 v0.1/v1 混目录行为。
 
 ### 1.5 关键用例（评审定位用；不是验收结论）
 
@@ -176,11 +206,11 @@ cargo run --example orders_inventory                   # exit 101 no example tar
 | R02 | `v1_btree::insert_recursively_splits_internal_pages_and_upserts_duplicates`、`full_leaf_accepts_a_middle_key_with_two_binary_splits`、`cursor_honours_bounds_and_crosses_right_siblings`、`v1_catalog::create_non_unique_index_populates_existing_rows_and_persists`、`v1_catalog::secondary_index_tracks_insert_update_and_delete`、`v1_planner::secondary_index_is_the_executed_path_and_reduces_real_io_and_rows` |
 | R03 | `v1_wal::`（记录/分段/追加同步）、`v1_checkpoint::checkpoint_then_recover_applies_post_checkpoint_tail`、`v1_storage_core::checkpoint_after_restart_anchors_the_last_committed_lsn`、`wal_writer_lsn_continues_after_restart` |
 | R04 | `v1_storage_core::crash_boundaries::crash_at_every_wal_and_checkpoint_boundary_recovers_the_composition`（6 边界 × `SEEDS=[7,101,2024]` 真实子进程 `SIGABRT`，断言里带 “trigger/expected” 文案）、`a_torn_wal_tail_is_cut_at_the_record_boundary_and_only_the_unacked_commit_is_lost`、`a_damaged_record_length_is_not_disguised_as_a_torn_tail`、`a_corrupted_magic_in_an_earlier_record_is_fatal_not_truncation`、`a_single_bit_flip_inside_a_page_is_detected_by_the_page_checksum` |
-| R05/R06 | `v1_transactions::eight_session_writers_are_serial`、`eight_session_readers_share_the_latch`、`writer_is_exclusive_and_wait_is_bounded`、`writer_waiting_has_priority_over_new_readers`、`dropping_a_write_session_releases_the_latch`、`session_allows_one_transaction_at_a_time`、`open_holds_single_process_lock`、`v1_executor::dropping_a_stream_releases_the_shared_latch_without_materializing_results` |
+| R05/R06 | `v1_transactions::eight_session_writers_are_serial`、`eight_session_readers_share_the_latch`、`writer_is_exclusive_and_wait_is_bounded`、`writer_waiting_has_priority_over_new_readers`、`dropping_a_write_session_releases_the_latch`、`session_allows_one_transaction_at_a_time`、`open_holds_single_process_lock`、`v1_executor::dropping_a_stream_releases_the_shared_latch_without_materializing_results`；main `d7363bf` 新增：`v1_public_api::read_only_transaction_rejects_writes_but_keeps_the_transaction`、`statement_failure_keeps_the_transaction_and_rolls_back_only_that_statement`、`active_reader_is_not_rejected_by_another_session_begin`、`lock_timeout_is_bounded_and_leaves_the_transaction_unstarted`、`second_process_open_reports_database_busy`、`second_session_in_this_process_is_rejected_as_busy`、`dropping_rows_or_session_releases_kernel_resources`、`eight_sessions_share_one_database_without_dirty_reads_or_lost_updates` |
 | R07 | `v1_constraints::not_null_rejects_insert_and_update_without_partial_changes`、`check_false_is_rejected_and_null_passes`、`multi_row_statement_rolls_back_all_rows_on_a_later_constraint_failure`、`multi_row_unique_duplicate_in_one_statement_rolls_back_atomically`、`foreign_key_rejects_parent_primary_key_update_with_referencing_child`、`v1_executor::foreign_keys_and_primary_key_moves_preserve_statement_atomicity` |
 | R08/R09/R10/R11 | `v1_executor::inner_left_and_three_table_joins_preserve_outer_null_semantics`、`v1_grouping`（5 聚合/HAVING/DISTINCT/多列 ORDER BY/LIMIT-OFFSET/AVG 类型）、`v1_subquery`（标量/IN/EXISTS/参数化）、`v1_binder::correlated_and_values_subqueries_are_rejected_without_changing_data`、`v1_planner::join_explain_exposes_safe_pushdown_without_changing_left_join_semantics` |
-| R12 | `v1_executor::crud_expressions_projection_and_prepared_reuse_use_the_real_database`、`v1_transactions::transaction_control_statements_run_through_execute`、`explicit_checkpoint_is_idempotent_and_exposed` |
-| R16 | `v1_pager::v01_directory_is_explicitly_rejected_without_creating_v1_files`、`v1_transactions::open_rejects_legacy_without_touching_source` |
+| R12 | `v1_executor::crud_expressions_projection_and_prepared_reuse_use_the_real_database`、`v1_transactions::transaction_control_statements_run_through_execute`、`explicit_checkpoint_is_idempotent_and_exposed`；main `d7363bf`：`v1_public_api::public_types_satisfy_the_frozen_threading_contract`、`a_stream_borrows_the_session_exclusively`、`open_session_and_execute_surface`、`prepared_statement_round_trip`、`prepared_statement_binds_schema_at_prepare_time`、`bind_type_mismatch_is_reported_per_execution`、`streaming_query_is_lazy_and_reports_final_stats`、`streaming_error_terminates_the_stream_without_breaking_the_session`、`execute_script_follows_the_batched_contract`、`error_classification_matrix_via_public_api`、`prepared_statement_can_be_reused_across_sessions_of_one_database`、`session_move_between_threads_proves_send` |
+| R16 | `v1_pager::v01_directory_is_explicitly_rejected_without_creating_v1_files`（组件级）、`v1_transactions::open_rejects_legacy_without_touching_source`、`v1_public_api::legacy_v01_directory_is_refused_without_modification`、`v1_public_api::open_creates_the_documented_v1_file_layout`（后两条为门面级，main `d7363bf`）；**拒绝路径的文件副作用分级见第 1.7 节** |
 
 ### 1.6 隔离与并发：真实语义与证据边界
 
@@ -212,20 +242,27 @@ cargo run --example orders_inventory                   # exit 101 no example tar
 共 10 例，闩本身只有 2 例覆盖等待/优先），并且：
 
 1. `begin_read()` 本身有开发用例（`tests/v1_transactions.rs:99/109/127/214/286/311`：
-   嵌套 BEGIN 报 `TransactionAlreadyActive`、读者共享闩、写者优先与有界等待），
-   但**只读事务里执行写语句 → `ReadOnlyTransaction`** 这条分支 **0 命中**
-   （`grep -rn "ReadOnlyTransaction" tests/v1_*.rs` → exit 1）→ 只读事务的写拒绝语义**未测**。
-2. `DatabaseFaulted` **无门面级 Io 注入用例**（`grep -rn "DatabaseFaulted" tests/v1_*.rs` →
-   exit 1；实现点 `src/v1/session.rs:114/136/375`、`mark_faulted` 调用点 `:363/447/460/486/500`）。
+   嵌套 BEGIN 报 `TransactionAlreadyActive`、读者共享闩、写者优先与有界等待）；
+   **只读事务里执行写语句 → `ReadOnlyTransaction`** 这条分支自 main `d7363bf` 起
+   **已有门面级用例**（`v1_public_api::read_only_transaction_rejects_writes_but_keeps_the_transaction`，
+   `tests/v1_public_api.rs:673-685`）：本轮 `grep -rn "ReadOnlyTransaction" tests/v1_*.rs`
+   → 4 命中（均在该文件）；旧版写的“该分支 0 命中 → 只读事务的写拒绝语义未测”
+   在本基线**不再成立**。
+2. `DatabaseFaulted` **仍无门面级 Io 注入用例**（本轮 `grep -rn "DatabaseFaulted" tests/v1_*.rs`
+   → 0 命中；实现点 `src/v1/session.rs:114/136/375`、`mark_faulted` 调用点 `:363/447/460/486/500`）。
 3. R05/R06/R14 的独立 QA 入口 `v1_isolation`/`v1_concurrency`/`v1_session`/
-   `v1_isolation_history` **不存在**（本轮逐条执行，exit 101）。
+   `v1_isolation_history` **不存在**（本轮逐条执行，exit 101）。`tests/v1_public_api.rs` 是
+   **开发侧**公开 API 契约套件：目标名不在 `spec/v1/acceptance-map.md` 的入口名单里，
+   也没有按 `spec/v1/independent-acceptance.md` 由 QA 岗独立重做预期，因此它**不能**被
+   当作这些入口的替身，也不改变任何编号的「未验证」状态。
 
 所以隔离级别当前口径是「**已实现、已自测、未独立验收**」，不得写成“Serializable 已验收”。
 
-### 1.7 存储格式：目录布局与本轮字节实测
+### 1.7 存储格式：目录布局、拒绝路径的真实副作用与字节实测
 
 格式定义以 `spec/v1/storage-format.md`、`spec/v1/wal-checkpoint.md` 为准，基线
-`5e15d74` 已按该定义落地。本轮用一次性探针（工作区外，**仅调用**
+`56dc809`（`src/` 与 `5e15d74` 完全一致，已用 `git diff --name-only` 核对）已按该
+定义落地。下方的页/记录级字节观测来自 `5e15d74` 那轮的一次性探针（工作区外，**仅调用**
 `geekdb::v1::Database` / `Session::execute` / `Database::checkpoint` 公开 API；进程 A 序列：
 `CREATE TABLE probe(id BIGINT PRIMARY KEY, tag TEXT NOT NULL, qty BIGINT CHECK (qty >= 0))`
 → 单条多行 `INSERT ... VALUES (1,'a',1),(2,'b',2),(3,'b',3)` → `CREATE INDEX probe_tag
@@ -236,7 +273,8 @@ ON probe(tag)` → `SELECT ... WHERE tag='b' ORDER BY id` → `EXPLAIN` → `db.
 ```
 目录 /tmp/gdb-v1-probe/db
   data.gdb            16,384 字节 = 4 页
-  geekdb.lock             0 字节（flock 持有，进程退出即释放）
+  geekdb.lock             0 字节（flock 持有，进程退出即释放；取锁在格式判定之前，
+                              因此 LegacyFormat 失败路径也会留下这个文件，见下）
   wal/wal-000001.log 32,960 字节，4 条记录
 
 page 0（meta）: page_type=1  flags=0  reserved=0  page_lsn=3  checksum=0x76be7d2f
@@ -265,9 +303,41 @@ end=Excluded(0x046201) columns=[0, 1]`；重复主键报
 `CHECK violation on probe: qty>=0`，且两者**都没产生新 WAL 记录也没改数据页**
 （报错后 `wal-000001.log` 仍 32,960 字节 / 4 条，`data.gdb` 仍 16,384 字节）。
 
-额外一个探针（`/tmp/gdbprobe2`）跳**三次进程重启 + 两次 `checkpoint()`**（建表与两行
+额外一个探针（`/tmp/gdbprobe2`）跨**三次进程重启 + 两次 `checkpoint()`**（建表与两行
 → checkpoint → 重启后读 2 行、再插一行、再 checkpoint → 再重启后读 3 行），全程无
 `WalCorrupted`、无丢行（最后一次重启后 `wal/wal-000001.log` 为 28,900 字节）。
+
+本基线（`56dc809`）另跑了两个体量探针（工作区外 `/tmp/gdblegacy`，仅公开 API）。
+第一个用默认 `Config`（`wal_segment_bytes = 16 MiB`），逐条插入：
+
+| 阶段 | `data.gdb` | `geekdb.lock` | `wal/` |
+|---|---|---|---|
+| `CREATE TABLE` + 1 行 `INSERT` | 12,288 B（3 页） | 0 B | `wal-000001.log` 16,480 B |
+| + 1,999 行逐条 `INSERT` + `CREATE INDEX` | 323,584 B（79 页） | 0 B | 9,022,180 B（**仍只有 1 个段**） |
+| `db.checkpoint()` 后 | 323,584 B（**不缩页**） | 0 B | 9,026,320 B（没轮转，因此无段可回收） |
+| 关闭（drop `Session`/`Database`）后 | 323,584 B | 0 B | 9,026,320 B |
+
+要点：每页 4,096 B 且 `data.gdb` 长度始终是 4,096 的整数倍；`geekdb.lock` 全程 0 字节
+（只靠 `flock`，不写内容）；单行自动提交的 WAL 量级约 4.1 KB/行（记录头 32 B + 每个脏页
+4,096 B 后像），2,000 行写的 WAL 比数据文件本身大得多。**默认配置下没超过 16 MiB 就不
+轮转**，而 `delete_segments_below` 永不删当前段（`src/v1/wal_v1.rs:622-641`），所以上表的
+“检查点后没删段”只是只有一个段，**不是**回收没接线的证据。
+
+第二个探针把 `wal_segment_bytes` 配成下限 4,096 B，验证段回收在**门面级**确实已接线
+（`src/v1/checkpoint.rs:339-342` 的第 4 阶段调用）：
+
+- 建表 + 40 次插入后有 41 个段（`wal-000001.log` 12,340 B，`wal-000002..41.log` 各 4,140 B）；
+  `db.checkpoint()` 后**只剩新当前段** `wal-000042.log`(4,140 B)，旧 41 段全部被 unlink。
+- 再插 40 行 + 再 `checkpoint()` → 只剩 `wal-000083.log`；关闭后重新 `Database::open`，
+  `SELECT id FROM t` 仍返回 **80 行**（回收后的目录可正常恢复）。
+- 回收判定只看“非当前段 + 段内记录 `lsn ≤ checkpoint_lsn`”，并保留含本次边界 Checkpoint
+  记录的段（`src/v1/wal_v1.rs:617-641`）；代码里**没有** `min_required_lsn`，也没有
+  “活动读者”参与回收判定（`grep -rn min_required_lsn src/v1` → 0 命中），即回收与读者无关，
+  安全性靠“当前段永不删 + 保留边界段 + 第 4 阶段可重入”。所以 R03 的缺口在**阈值未实测**，
+  不在回收接线。
+
+两个探针都**只是开发侧体量观测**：不能当作 R03「100 MiB 基线更新一行 → 新增 WAL
+< 1 MiB」、R01 峰值 RSS ≤ 128 MiB 或 R04 每边界 ≥20 种子的实测。
 
 复现方式：在工作区外新建 cargo 包，`[dependencies] geekdb = { path = "<本仓库>" }`，
 只用 `geekdb::v1::Database` / `Session::execute` / `Database::checkpoint` 公开 API 重复
@@ -279,15 +349,58 @@ end=Excluded(0x046201) columns=[0, 1]`；重复主键报
 `bad_magic_rejected` 守住，因此上述观测**可复现**；但这**不等于** R01/R02/R03/R04 的
 阈值已实测，也不是 `spec/v1/acceptance-map.md` 要求的独立验收入口。
 
+**拒绝 v0.1 目录时到底写了什么（本轮返修，基线 `56dc809` 复验）**：旧版文档（含本文与
+`README.md`、`docs/v1-storage.md`）把这条路径写成“不创建/不改动任何文件”或“不写任何 v1
+文件”，对**门面级不成立**：
+
+| 入口 | 返回 | 结果目录 | 不变项 |
+|---|---|---|---|
+| `geekdb::v1::Database::open`（门面） | `LegacyFormat` | `geekdb.lock`（**新建**，0 字节）+ `geekdb.wal` | `geekdb.wal` 内容/mtime 不变；**无** `data.gdb`、**无** `wal/` |
+| `Pager::open_or_create_dir`（组件，本轮探针实测） | `LegacyFormat` | 只有 `geekdb.wal` | 不创建任何文件 |
+| `detect_format`（组件，本轮探针实测） | `LegacyFormat` | 只有 `geekdb.wal` | 不创建任何文件 |
+| `Database::open_with_config` + 非法 `Config`（对照组） | `InvalidConfig` | **空目录** | 不建 `geekdb.lock`/`data.gdb`/`wal/`：`config.validate()?` 在 `src/v1/mod.rs:90`，先于 `create_dir_all`（`:95`） |
+
+代码依据：`src/v1/mod.rs:95-97` 依次执行 `create_dir_all` → `ProcessLock::acquire` →
+`checkpoint::recover`；`ProcessLock::acquire` 用
+`OpenOptions::new().read(true).write(true).create(true)` 打开 `geekdb.lock`
+（`src/v1/pager.rs:485-490`）；格式判定在 `Pager::open_or_create_dir`
+（`src/v1/pager.rs:228-242`，由 `Pager::open_or_create_dir`（`src/v1/pager.rs:299-305`）
+在第 301 行调用，而后者由 `src/v1/checkpoint.rs:176` 调用）里报错，`wal/` 要到
+`src/v1/checkpoint.rs:177` 才创建（门面自己的 `WalV1::open` 在 `src/v1/mod.rs:102`，更后）。
+本轮探针（工作区外 `/tmp/gdblegacy`，仅调用公开 API，不入库；目录内只有一个 8 字节、
+mtime 固定在 2020-01-01 的 `geekdb.wal`）分别走三种入口，实测：
+
+- 门面 `Database::open` → `legacy v0.1 format: …/geekdb.wal exists but …/data.gdb is
+  missing; v0.1 data is not read as v1`；事后目录 `geekdb.lock`(0) + `geekdb.wal`(8，
+  mtime 不变)，无 `data.gdb`、无 `wal/`。
+- `Pager::open_or_create_dir` 与 `detect_format` → 同一条 `LegacyFormat` 文本；事后目录
+  **只有** `geekdb.wal`，无 `geekdb.lock`、无 `data.gdb`、无 `wal/`。
+- 对照组（空目录）：`buffer_pool_bytes=4096` 与 `wal_segment_bytes=4095` 两次被拒
+  （`invalid config: buffer_pool_bytes must be >= 1 MiB and a multiple of 4096` /
+  `invalid config: wal_segment_bytes must be >= 4096`）后目录仍为空；随后合法
+  `Database::open` 成功并建出 `data.gdb`/`geekdb.lock`/`wal/`。
+已入库用例与这不矛盾：`v1_transactions::open_rejects_legacy_without_touching_source`
+（`tests/v1_transactions.rs:61-82`：断言 `geekdb.wal` 字节不变、无 `data.gdb`、无 `wal/`）与
+`v1_public_api::legacy_v01_directory_is_refused_without_modification`（`tests/v1_public_api.rs:1162-1172`：
+断言 `LegacyFormat`、无 `data.gdb`、`geekdb.wal` 仍在）**都不断言锁文件**（名字里的
+“without touching source / without modification”指的是源数据）。
+`v1_pager::v01_directory_is_explicitly_rejected_without_creating_v1_files`
+（`tests/v1_pager.rs:353-371`）走的是**组件级** `detect_format` +
+`Pager::open_or_create_dir`，断言的是「无 `data.gdb`、无 `wal/`、`geekdb.wal` 字节不变」；
+本轮探针实测该路径确实**连 `geekdb.lock` 也没建**（目录只剩 `geekdb.wal`）。冻结契约 `spec/v1/api.md:58` 本身就把 open 顺序写成「独占锁 → 格式判定」，
+`spec/v1/api.md:75` 对 `LegacyFormat` 写的“open 失败,不改动”指不改动已有 v0.1 数据，
+不是“不建锁文件”。此更正**不改变 R16 的未验证状态**。
+
 ### 1.8 已知缺陷与未闭合口径（本轮保留，不改代码）
 
 1. **v0.1 引擎不拒绝 v1 目录（跨版本隔离缺口，R16 相关）。**
    - 触发：对已存在 v1 库（含 `data.gdb`）的目录调用 legacy 入口
      （`target/debug/geekdb --data-dir <v1 目录>`，或 `geekdb::Database::open`）；
-     legacy 不持 `geekdb.lock`，因此可与 v1 进程同时打开同一目录。
-   - 实际（本轮实测）：legacy open 成功；`SELECT * FROM probe` 报 `unknown table: probe`
+     legacy 不持 `geekdb.lock`（本轮 grep：`src/engine.rs`/`src/wal.rs`/`src/storage.rs`/
+     `src/main.rs`/`src/lib.rs` 内 `geekdb.lock|flock|LOCK_FILE_NAME` 0 命中），因此可与 v1 进程同时打开同一目录。
+   - 实际（本轮在基线 `56dc809` 复跑）：legacy open 成功；`SELECT * FROM probe` 报 `unknown table: probe`
      （看不到 v1 表）；随后 `CREATE TABLE late` / `INSERT` 在同一目录另建
-     `geekdb.wal`（实测 390 字节）并正常提交；v1 之后重开该目录时因 `data.gdb` 存在而
+     `geekdb.wal`（本轮实测仍为 390 字节）并正常提交；v1 之后重开该目录时因 `data.gdb` 存在而
      **静默忽略** `geekdb.wal`，两套数据互不可见、互不报错。
    - 期望：`spec/v1/storage-format.md` 第 1 节 + R16「不得静默误读」→ 任一侧都应拒绝或
      明确告警；迁移只能通过显式 `geekdb migrate <v0_dir> <v1_dir>` 完成。
@@ -295,13 +408,16 @@ end=Excluded(0x046201) columns=[0, 1]`；重复主键报
      入口（grep 计数 0）。判定为**缺陷保留、未修**；临时约束是“一个数据目录只属于一个引擎
      版本”。
 2. **没有 v1 CLI / 迁移 / 备份恢复入口**（C2/C3 未开始），R16 的文档-工具闭环无法完成。
-3. **`Config::validate` 的门面级用例缺失**：非法配置只在组件层被测
+3. **`Config::validate` 的门面级用例自 main `d7363bf` 起已存在**：
+   `v1_public_api::config_validation_is_rejected_before_any_io`（`buffer_pool_bytes` 小于
+   1 MiB / 非 4096 倍数、`wal_segment_bytes` < 4096 → `DbError::InvalidConfig`，且被拒的
+   open 不留半建库）与 `defaults_match_the_frozen_config_table`；组件层旧证据仍在
    （`v1_buffer::capacity_must_be_at_least_256_pages` 断言 `BufferPool::new` 报
-   `InvalidConfig`；`v1_wal.rs:429` 断言段大小报 `InvalidConfig`）；
-   `Database::open_with_config` 在测试里**只用于合法配置**（`v1_transactions.rs:119/155/169/
-   205/276` 的 `lock_timeout`、`v1_executor.rs:324`、`v1_grouping.rs:417`），没有
-   “非法配置 → open 失败”的断言（`checkpoint::recover` 也会调 `validate`，
-   `src/v1/checkpoint.rs:170`）。
+   `InvalidConfig`；`v1_wal.rs:429` 断言段大小报 `InvalidConfig`）。
+   实现侧 `Database::open_with_config` 先 `config.validate()`（`src/v1/mod.rs:90`）、
+   再 `create_dir_all`（`src/v1/mod.rs:95`），**因此非法配置是“先判定后 IO”，不会建
+   `geekdb.lock`**（与上面 LegacyFormat 路径不同）；`checkpoint::recover` 也会调 `validate`
+   （`src/v1/checkpoint.rs:170`）。仍缺的是**独立** QA 入口（`v1_api`）。
 4. **B+Tree 无合并/再平衡**（`grep -n "merge" src/v1/btree.rs` → 0 命中）：大量删除后
    低占用页不会回收（仅整树 `free_tree` 与 freelist 重用），与 `spec/v1/btree.md` 的
    “非根页允许低占用”一致，但对 R02/R15 的页读取比例是长期风险，性能基线未测。
@@ -340,7 +456,8 @@ end=Excluded(0x046201) columns=[0, 1]`；重复主键报
    `tests/v1_storage_acceptance.rs`（R01 RSS ≤ 128 MiB、R02 页读取 < 5%、R03 新增 WAL < 1 MiB，
    release 模式）；给出命令 + 退出码 + 实测值之前，M1 记「未验收」。
 2. **M2 独立 QA**：`v1_session`/`v1_isolation`/`v1_concurrency`（R05/R06，需覆盖
-   `begin_read`/`ReadOnlyTransaction`/`DatabaseFaulted` 分支）、`v1_join`（R08）、
+   `DatabaseFaulted` 注入分支；`begin_read`/`ReadOnlyTransaction` 已由 main `d7363bf` 的
+   `v1_public_api` 补上门面级用例，但仍未独立验收）、`v1_join`（R08）、
    `v1_aggregate`（R09）、`v1_explain`（R11），以及按 `spec/v1/independent-acceptance.md`
    从产品规格重做预期的 R07/R10 独立用例（现有同名目标由实现岗交付，不能替代）。
 3. **M3 产品接入**：`tests/v1_api.rs` + `examples/orders_inventory.rs`（R12）；
@@ -362,7 +479,7 @@ end=Excluded(0x046201) columns=[0, 1]`；重复主键报
 
 > 以下正文自 v0.1 的 DOC/RELEASE 文档任务交付后未作改动。“文档基线 `c7b1b1a`”“尚未合入 main”
 > 等表述是当时的记录：`c7b1b1a` 现已被集成控制器并入 main（当前 main 为第一部分的
-> `5e15d74`），
+> `56dc809`），
 > v0.1 的 180 / 191 例回归在第 1.4 节的本基线复跑中仍然全部通过。
 
 - 文档基线：交付分支 `c7b1b1a`（**尚未合入 main**，其基线 main `59c089f` 已并入
