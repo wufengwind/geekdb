@@ -1,10 +1,14 @@
 use std::fs;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use geekdb::DbError;
-use geekdb::v1::buffer_pool::BufferPool;
-use geekdb::v1::pager::{Meta, Pager, PAGE_LEAF, PAGE_SIZE};
+use geekdb::v1::btree::{create_root, range, search};
+use geekdb::v1::buffer_pool::{BufferPool, SharedPool};
+use geekdb::v1::pager::{Meta, Pager, PAGE_INTERNAL, PAGE_LEAF, PAGE_SIZE};
+use geekdb::v1::stats::ExecStats;
 use geekdb::v1::undo::UndoLog;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
@@ -65,6 +69,158 @@ fn meta_in_pool(pool: &mut BufferPool) -> Meta {
     image.copy_from_slice(pool.read(0).unwrap());
     pool.unpin(0);
     Meta::decode(&image).unwrap()
+}
+
+fn test_leaf(cells: &[(u8, u8)], right_sibling: u32) -> [u8; PAGE_SIZE] {
+    let mut page = [0u8; PAGE_SIZE];
+    page[0] = PAGE_LEAF;
+    page[16..18].copy_from_slice(&(cells.len() as u16).to_le_bytes());
+    page[18..20].copy_from_slice(&((28 + cells.len() * 2) as u16).to_le_bytes());
+    page[22..26].copy_from_slice(&right_sibling.to_le_bytes());
+    let mut content = PAGE_SIZE;
+    for (index, &(key, value)) in cells.iter().enumerate() {
+        content -= 2 + 1 + 1 + 4 + 1;
+        page[28 + index * 2..30 + index * 2]
+            .copy_from_slice(&(content as u16).to_le_bytes());
+        page[content..content + 2].copy_from_slice(&1u16.to_le_bytes());
+        page[content + 2] = key;
+        page[content + 3] = 0;
+        page[content + 4..content + 8].copy_from_slice(&1u32.to_le_bytes());
+        page[content + 8] = value;
+    }
+    page[20..22].copy_from_slice(&(content as u16).to_le_bytes());
+    page
+}
+
+fn test_internal(cells: &[(u8, u32)], rightmost: u32) -> [u8; PAGE_SIZE] {
+    let mut page = [0u8; PAGE_SIZE];
+    page[0] = PAGE_INTERNAL;
+    page[16..18].copy_from_slice(&(cells.len() as u16).to_le_bytes());
+    page[20..24].copy_from_slice(&rightmost.to_le_bytes());
+    let mut content = PAGE_SIZE;
+    for (index, &(key, child)) in cells.iter().enumerate() {
+        content -= 2 + 1 + 4;
+        page[28 + index * 2..30 + index * 2]
+            .copy_from_slice(&(content as u16).to_le_bytes());
+        page[content..content + 2].copy_from_slice(&1u16.to_le_bytes());
+        page[content + 2] = key;
+        page[content + 3..content + 7].copy_from_slice(&child.to_le_bytes());
+    }
+    page
+}
+
+fn setup_two_level_tree(name: &str) -> (TempDir, SharedPool) {
+    let dir = TempDir::new(name);
+    let mut pager = Pager::create(&dir.data_file()).unwrap();
+    let mut meta = pager.read_meta().unwrap();
+    for _ in 0..4 {
+        pager.allocate_free_page(&mut meta).unwrap();
+    }
+    pager
+        .write_page(1, &test_internal(&[(3, 2), (6, 3)], 4))
+        .unwrap();
+    pager.write_page(2, &test_leaf(&[(1, 11), (2, 12)], 3)).unwrap();
+    pager
+        .write_page(3, &test_leaf(&[(3, 13), (4, 14), (5, 15)], 4))
+        .unwrap();
+    pager.write_page(4, &test_leaf(&[(6, 16), (7, 17)], 0)).unwrap();
+    pager.write_meta(&meta).unwrap();
+    pager.set_durable_pages(meta.total_pages);
+    pager.sync().unwrap();
+    let pool = BufferPool::new(pager, 256).unwrap();
+    (dir, Arc::new(Mutex::new(pool)))
+}
+
+fn collect_range(
+    pool: &SharedPool,
+    root: u32,
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+) -> (Vec<(Vec<u8>, Vec<u8>)>, ExecStats) {
+    let mut stats = ExecStats::default();
+    let mut cursor = range(pool, root, start, end, &mut stats).unwrap();
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next(&mut stats).unwrap() {
+        rows.push(row);
+    }
+    (rows, stats)
+}
+
+#[test]
+fn create_empty_root_and_search_use_logical_page_counts() {
+    let dir = TempDir::new("create-root");
+    let pager = Pager::create(&dir.data_file()).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    let mut undo = UndoLog::new();
+    undo.begin_statement(&pool);
+    let mut stats = ExecStats::default();
+    let root = create_root(&mut pool, 1, &mut undo, &mut stats).unwrap();
+    assert_eq!(root, 1);
+    assert_eq!(stats.pages_read, 1);
+    assert_eq!(search(&mut pool, root, b"absent", &mut stats).unwrap(), None);
+    assert_eq!(stats.pages_read, 2);
+
+    let mut empty_stats = ExecStats::default();
+    assert_eq!(search(&mut pool, 0, b"key", &mut empty_stats).unwrap(), None);
+    assert_eq!(empty_stats.pages_read, 0);
+}
+
+#[test]
+fn search_descends_internal_pages_with_pin_coupling() {
+    let (_dir, pool) = setup_two_level_tree("search");
+    for key in 1..=7u8 {
+        let mut guard = pool.lock().unwrap();
+        let mut stats = ExecStats::default();
+        assert_eq!(
+            search(&mut guard, 1, &[key], &mut stats).unwrap(),
+            Some(vec![key + 10])
+        );
+        assert_eq!(stats.pages_read, 2, "root plus one leaf for key {key}");
+    }
+    for key in [0u8, 8, 255] {
+        let mut guard = pool.lock().unwrap();
+        let mut stats = ExecStats::default();
+        assert_eq!(search(&mut guard, 1, &[key], &mut stats).unwrap(), None);
+        assert_eq!(stats.pages_read, 2);
+    }
+}
+
+#[test]
+fn cursor_honours_bounds_and_crosses_right_siblings() {
+    let (_dir, pool) = setup_two_level_tree("range");
+    let expected = |keys: &[u8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+        keys.iter().map(|&key| (vec![key], vec![key + 10])).collect()
+    };
+
+    let (rows, stats) = collect_range(
+        &pool,
+        1,
+        Bound::Included(vec![2]),
+        Bound::Excluded(vec![6]),
+    );
+    assert_eq!(rows, expected(&[2, 3, 4, 5]));
+    assert_eq!(stats.pages_read, 4, "root and all three visited leaves");
+
+    let (rows, _) = collect_range(
+        &pool,
+        1,
+        Bound::Excluded(vec![2]),
+        Bound::Included(vec![6]),
+    );
+    assert_eq!(rows, expected(&[3, 4, 5, 6]));
+
+    let (rows, full_stats) = collect_range(&pool, 1, Bound::Unbounded, Bound::Unbounded);
+    assert_eq!(rows, expected(&[1, 2, 3, 4, 5, 6, 7]));
+    assert_eq!(full_stats.pages_read, 4);
+
+    for (start, end) in [
+        (Bound::Included(vec![5]), Bound::Excluded(vec![5])),
+        (Bound::Included(vec![6]), Bound::Included(vec![4])),
+        (Bound::Excluded(vec![7]), Bound::Unbounded),
+    ] {
+        let (rows, _) = collect_range(&pool, 1, start, end);
+        assert!(rows.is_empty());
+    }
 }
 
 #[test]
