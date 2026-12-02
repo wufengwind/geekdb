@@ -582,3 +582,100 @@ EVIDENCE R01 rows=180000 user_payload=270000000 data.gdb=741937152 wal_segments=
    `ps -o etime=`（只为读该测试进程自身的墙钟耗时）。**未**为内存证据读取 `/proc`，
    R01 的 RSS 数字仍只来自测试打印的 `VmHWM`；`ps` 的结果未进入任何判定，11.4 的样本数
    与峰值全部取自 `EVIDENCE` 行。
+
+---
+
+## 12. 返修子任务 2（第 2 步）：字面命令 `cargo test --test v1_storage_acceptance --features failpoints` 的干净工作区实测（任务分支 `task/dd5db7555fb5`）
+
+> 执行岗位：存储常规开发工程师。交接执行编号 `cda20e5546a4`，恢复次数 0，监督轮次 2。
+> 起点提交 `793d292`（`build(v1): raise dev/test opt-level to 2 …`），工作树起点 `git status --short` 为空。
+> 本节**只跑命令并追加记录**：`src/`、`tests/`、`spec/` 及 `Cargo.toml` 一字未改，未操作 main、
+> 未推送、未读取凭据、未合并其他分支（无接口变更需求，故未执行 `git merge dde9fa5`）。
+> 第 11 节记录的是同一命令在 **`[unoptimized + debuginfo]`** 下 2641 s 的失败证据；本节记录
+> `793d292` 把 dev/test `opt-level` 提到 2 之后的复测结果（`[optimized + debuginfo]`）。
+> **本节不替代** `spec/v1/` 冻结表的两条规定入口，也不把冻结验收表标成通过。
+
+### 12.1 验证对象与环境
+
+| 项 | 值 |
+|---|---|
+| 分支 / HEAD | `task/dd5db7555fb5` / `793d292`（本节仅追加文档） |
+| 工具链 | `cargo 1.100.1 (3acc79c0c 2026-11-05)`、`rustc 1.100.1 (20ddd0171 2026-11-25)` |
+| 系统 / 并行度 | Linux x86_64，`nproc` = 28；与第 10、11 节同一台机器 |
+| 构建 profile | `Cargo.toml` 的 `[profile.dev]` / `[profile.test]`：`opt-level = 2`，`debug-assertions = true`，`overflow-checks = true`（`793d292` 起生效，本轮未改） |
+| 工作区状态 | 执行 `cargo clean`：输出 `Removed 0 files`（`target/` 本来就不存在），即等价于全新签出的空构建目录 |
+| 日志 | 原始 stdout/stderr 重定向到 `/tmp/qa-r5/*.log`；**未入库**，仓库工作树执行前后 `git status --short` 均为空 |
+
+### 12.2 第 1 次运行：`cargo clean` 后（含编译的总墙钟，本次唯一一次干净构建）
+
+```sh
+cargo clean                       # Removed 0 files（target/ 原本不存在）
+time cargo test --test v1_storage_acceptance --features failpoints
+```
+
+| 项 | 实测值（原文） |
+|---|---|
+| 编译阶段 | 14 行 `Compiling`（依赖 + `geekdb`），`Finished \`test\` profile [optimized + debuginfo] target(s) in 9.22s` |
+| 测试执行 | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 357.61s` |
+| 退出码 | **0** |
+| **含编译的总墙钟** | **367 s**（`date +%s` 差值 367 s；`/usr/bin/time -v` 报 `Elapsed (wall clock) time: 6:06.85` = 366.85 s） |
+| 是否 < 900 s | **是**（367 s，为上限的 40.8%，余量 533 s） |
+| 编译告警 | `\`geekdb\` (test "v1_storage_acceptance") generated 15 warnings`（与 11.5 同一批 warning，未新增、未因本轮修改产生） |
+| 进程峰值 RSS | `Maximum resident set size (kbytes): 740900`（`/usr/bin/time -v` 口径，非 R01 判定依据） |
+
+观察到的 >60 s 看门狗只有一条：`test r02_persistent_btree_indexes_and_reuse has been running for over 60 seconds`，
+其余 10 个用例先跑完；与 11.5 第 2 点的两个慢用例（R01、R02）一致，方向相同、耗时下降。
+
+### 12.3 第 2 次运行：同命令复跑（已构建，作为稳定性对照）
+
+| 项 | 实测值 |
+|---|---|
+| 命令 | `cargo test --test v1_storage_acceptance --features failpoints` |
+| 编译阶段 | `Finished \`test\` profile [optimized + debuginfo] target(s) in 0.05s` |
+| 测试执行 | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 359.30s` |
+| 退出码 / 总墙钟 | **0** / **359 s** |
+
+两次的用例执行时间 357.61 s 与 359.30 s（差 1.7 s，0.5%），用例集合与结果行完全一致。
+
+### 12.4 判定与是否需要 `opt-level = 3`
+
+| 返修要求 | 实测 | 结论 |
+|---|---|---|
+| exit 0 | 0（两次） | 满足 |
+| 11 passed / 0 failed / 0 ignored | `11 passed; 0 failed; 0 ignored`（两次原文一致） | 满足 |
+| 含编译总墙钟 < 900 s | 367 s（干净构建）；359 s（复跑） | 满足 |
+
+`opt-level` 保持 2，**未**提到 3：`< 900 s` 已在第 1 次即满足，派单规定“若仍 ≥900 s”才可提
+`opt-level` 重测，因此本轮不改 `Cargo.toml`。
+
+### 12.5 与第 11.5 节失败证据的对照
+
+| 口径 | 第 11.5 节（`8a113f8`，`[unoptimized + debuginfo]`） | 本节（`793d292`，`[optimized + debuginfo]`，opt-level 2） |
+|---|---|---|
+| 用例执行时间 | 2641.30 s | 357.61 s（干净构建）/ 359.30 s（复跑） |
+| 含编译总墙钟 | 2641 s（编译 0.93 s，已构建） | 367 s（编译 9.22 s，全新构建） |
+| 900 s 上限 | 2.9 倍，超时 | 40.8%，通过 |
+| 结果 | 11 passed / 0 failed / 0 ignored，exit 0 | 同上 |
+
+即 11.5 的超时根因（未优化构建过慢）在保持 `debug-assertions` 与 `overflow-checks` 的前提下
+已消除；**没有**删减用例、没有 `#[ignore]`、没有降低阈值或断言。
+
+### 12.6 未断言之事与残留限制
+
+1. **本节不是“R01–R16 产品验收通过”的声明**：`spec/v1/acceptance-map.md`、
+   `spec/v1/independent-acceptance.md` 的状态列由控制器 / 编排器填写，本节未改动任何冻结文件，
+   冻结表状态保持原样（R01–R04/R06 未在此被标记为通过）。
+2. 本次实测的字面命令**不是**冻结规定入口（`spec/v1/acceptance-map.md:14-16`、
+   `spec/v1/independent-acceptance.md:616-619`：R01/R02/R03 用 `--release`，R04 用
+   `--test v1_recovery --features failpoints`），它只是返修项证据，不替代那两条。
+3. 计时依赖机器状态：本节 367 s / 359 s 是**本机实测**，在更慢或更繁忙的机器上仍可能变化；
+   若复验机器显著更慢，需按实测重新评估 900 s 余量（本轮余量 533 s）。
+4. 失败证据：本节 2 次运行**全部 exit 0、0 failed、0 ignored**，因此没有失败日志需要留档；
+   若后续出现失败，按约定原样保留日志并如实记录，不弱化断言、不把失败写成通过。
+5. 复现（预期值均为本节实测）：
+
+   ```sh
+   git checkout task/dd5db7555fb5
+   cargo clean                                                      # Removed 0 files
+   time cargo test --test v1_storage_acceptance --features failpoints # exit 0，11 passed，367 s（含编译）
+   ```
