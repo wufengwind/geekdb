@@ -82,6 +82,9 @@ const R02_ROWS: u64 = 100_000;
 const R02_POINT_LOOKUPS: u64 = 1000;
 #[allow(dead_code)]
 const R02_SEED: u64 = 0x02020002;
+/// spec/v1/storage-format.md §3.6:超过该长度的编码行必须整行进 overflow 链。
+#[allow(dead_code)]
+const MAX_INLINE_ROW: usize = 2048;
 
 /// R03:PRODUCT_REQUIREMENTS_V1 §R03 + acceptance-map R03(≥100 MiB,单行更新
 /// 后新增 WAL < 1 MiB)。
@@ -2320,15 +2323,96 @@ fn r02_persistent_btree_indexes_and_reuse() {
         meta_after.freelist_count,
         meta_reuse.freelist_count
     );
-    assert!(
-        pages_after - pages_before + meta_reuse.freelist_count as u64
-            <= meta_after.freelist_count as u64 + (pages_after - pages_before),
-        "R02: file growth accounting is inconsistent with the freelist drain"
-    );
     let (freed2, _) = DiskFile::open(&dir.join("data.gdb"))
         .walk_freelist(&meta_reuse)
         .expect("freelist chain must stay walkable after reuse");
     assert_eq!(freed2.len() as u32, meta_reuse.freelist_count, "freelist chain after reuse");
+
+    // 记账不变量(替换此前化简后恒真的断言 —— 旧式子两边消去 (pages_after - pages_before)
+    // 只剩 `meta_reuse.freelist_count <= meta_after.freelist_count`,被上面的严格 < 完全覆盖,
+    // 没有任何证伪力)。
+    //
+    // 依据 spec/v1/storage-format.md §3.2:freelist 是 LIFO 栈,“分配弹出表头,释放压入表头”,
+    // 只有栈空时才在文件尾追加新页(§4 `allocate_page` 追加,§3.1 `total_pages` 记录已分配页数)。
+    // 本阶段只做 INSERT —— B+Tree 插入只会分裂/追加,绝不归还页 —— 所以从“删除后检查点”
+    // (total_pages T1 / freelist F1)到“复用后检查点”(T2 / F2)必须满足:
+    //     增长页数 G = T2 - T1        本阶段在文件尾追加的页数
+    //     消耗页数 C = F1 - F2        从栈上弹出、且真的从链上消失的页数
+    //     分配总数 A = G + C,且 C = min(A, F1)
+    // ⇒ 确定关系:**G > 0 ⟺ C == F1**(栈没抽干就不得增长文件;一旦增长,删除阶段发布的
+    //   空闲页必须已全部用尽)。另外 §3.4/§3.6:编码行 > MAX_INLINE_ROW 的行必须整行进
+    //   overflow 链,每行至少独占一个新页,故 A 还有一个由行数推出的下界。
+    let growth = meta_reuse.total_pages as i64 - meta_after.total_pages as i64;
+    let drained = meta_after.freelist_count as i64 - meta_reuse.freelist_count as i64;
+    let fs_growth = pages_after as i64 - pages_before as i64;
+    let vanished = freed.iter().filter(|p| !freed2.contains(p)).count() as i64;
+    let returned: Vec<u32> = freed2.iter().filter(|p| !freed.contains(*p)).copied().collect();
+    let allocations = growth + drained;
+    // 行 JSON 形如 `[<id>,<uniq>,<grp>,"<payload>"]`,骨架至少 9 字节(`[`、`]`、两个引号、
+    // 三个数字分隔逗号与最小 1 位数字),故 payload.len() + 9 > MAX_INLINE_ROW 的行必定溢出。
+    let overflow_rows = (200_001u64..=(200_000 + deleted))
+        .filter(|id| r02_payload(*id).len() + 9 > MAX_INLINE_ROW)
+        .count() as i64;
+    println!(
+        "EVIDENCE R02 accounting: total_pages {} -> {} (growth {growth}), file pages {pages_before} -> \
+         {pages_after} (fs growth {fs_growth}), freelist {} -> {} (drained {drained}), \
+         vanished-from-chain {vanished}, returned-to-chain {}, allocations {allocations} \
+         (>= {overflow_rows} mandatory overflow pages)",
+        meta_after.total_pages,
+        meta_reuse.total_pages,
+        meta_after.freelist_count,
+        meta_reuse.freelist_count,
+        returned.len()
+    );
+    // (a) 文件增长必须恰好等于 meta.total_pages 的推进:纯提交阶段既没有截断也没有
+    //     “写了页却不记账”的游离页。
+    assert_eq!(
+        fs_growth, growth,
+        "R02: data.gdb grew by {fs_growth} pages but meta.total_pages moved {} -> {} ({growth}); \
+         appended pages are not being published to meta",
+        meta_after.total_pages,
+        meta_reuse.total_pages
+    );
+    // (b) 插入阶段不归还页:复用后仍挂在链上的页必须都是删除阶段发布过的页。
+    assert!(
+        returned.is_empty(),
+        "R02: the insert-only reinsert phase pushed {} page(s) {returned:?} back onto the meta \
+         freelist ({} -> {}); insert must never free pages",
+        returned.len(),
+        meta_after.freelist_count,
+        meta_reuse.freelist_count
+    );
+    // (c) meta.freelist_count 的下降量必须等于链上真正消失的页数(计数不得凭空漂移)。
+    assert_eq!(
+        vanished, drained,
+        "R02: meta.freelist_count dropped by {drained} pages but {vanished} pages actually left the \
+         chain ({} -> {})",
+        meta_after.freelist_count,
+        meta_reuse.freelist_count
+    );
+    // (d) 本阶段新追加的页必须立即投用,不得以空闲态躺在 freelist 上。
+    assert!(
+        freed2.iter().all(|p| i64::from(*p) < meta_after.total_pages as i64),
+        "R02: the freelist still lists a page at or beyond the pre-reinsert EOF {} after reuse",
+        meta_after.total_pages
+    );
+    // (e) 核心确定关系:栈空才追加。只要 freelist 还剩空闲页,文件就一个页都不许长;
+    //     文件增长了,就说明删除阶段发布的 F1 个空闲页已被全部抽干。
+    assert!(
+        growth == 0 || drained == meta_after.freelist_count as i64,
+        "R02: file grew by {growth} page(s) while {} of {} freed pages were still on the freelist \
+         (drained {drained}) — the allocator appended at EOF instead of popping the LIFO stack, so \
+         the V1 identity A = growth + drain with drain = min(A, F1) is violated",
+        meta_after.freelist_count as i64 - drained,
+        meta_after.freelist_count
+    );
+    // (f) 分配数 A = G + C 必须覆盖必然产生的 overflow 页(每行独占新页,§3.4/§3.5)。
+    assert!(
+        allocations >= overflow_rows,
+        "R02: reinserting {deleted} rows allocated only {allocations} pages \
+         (growth {growth} + drained {drained}), but at least {overflow_rows} rows exceed \
+         MAX_INLINE_ROW and each needs its own overflow page"
+    );
 
     // --- 6b. 升序插入对照:同构表按主键升序连续装载(规格 required "另做一组升序
     // 插入作为对照"),再删除一个连续主键区间并复用 freed 页。
