@@ -2265,10 +2265,8 @@ fn splice(file: &[u8], id: PageId, page: &[u8]) -> Vec<u8> {
 
 /// 冻结契约 wal-checkpoint.md 第 5 节第 6 步要求恢复完成后
 /// `wal.next_lsn = 最大记录 lsn + 1`,此后"反复检查点"必须仍能发布锚点并回收旧段
-/// (R03)。当前 `WalV1::open` 把 next_lsn 固定为 1,`Recovered.next_lsn` 也没有
-/// 任何公开写入路径,于是重启后的显式检查点在 `run_checkpoint` 开头算得
-/// checkpoint_lsn = 0 后静默 no-op:既不写 Checkpoint 记录,也不发布 meta 锚点,
-/// 旧段永不回收。此测试保留为返修证据(见交付报告 findings)。
+/// (R03)。重启后的显式检查点必须真的追加 Checkpoint 记录、更新 meta 锚点并回收
+/// 被覆盖的旧段。
 #[test]
 fn checkpoint_after_restart_anchors_the_last_committed_lsn() {
     let dir = TempDir::new("ckpt-after-restart");
@@ -2286,19 +2284,30 @@ fn checkpoint_after_restart_anchors_the_last_committed_lsn() {
     assert_eq!(outcome.next_lsn, last_lsn + 1, "recovery must know the last commit");
     let segments_before = segment_seqs(dir.path());
     let mut core = Core::attach(dir.path(), segment, outcome);
-    let wal_bytes_before = core.wal.total_bytes();
 
     core.checkpoint()
         .expect("an explicit checkpoint on a restarted database must succeed");
 
+    // 检查点是否真 append 的证明应是日志里出现锚定到 last_lsn 的 Checkpoint
+    // 记录,而不是 WAL 字节数增长:第 4 阶段 D 会回收被覆盖的旧段,总字节数
+    // 在回收后通常会下降,不能据此反推是否发生了 append。
+    let checkpoint_written = WalV1::scan(dir.path())
+        .expect("the post-checkpoint wal must remain scannable")
+        .records
+        .iter()
+        .any(|record| {
+            matches!(
+                record,
+                Record::Checkpoint(checkpoint) if checkpoint.checkpoint_lsn == last_lsn
+            )
+        });
     assert!(
-        core.wal.total_bytes() > wal_bytes_before,
+        checkpoint_written,
         "trigger: recover() then run_checkpoint() on a directory holding {last_lsn} \
          committed records. expected (wal-checkpoint.md §5 step 6 + §4 phase B): \
          recovery seeds wal.next_lsn = max record lsn + 1 and the explicit checkpoint \
-         appends a Checkpoint record anchored at {last_lsn}; actual: wal stayed \
-         {wal_bytes_before} bytes, i.e. the checkpoint was a silent no-op because \
-         WalV1::open resets next_lsn to 1 and Recovered.next_lsn has no public setter"
+         appends a Checkpoint record anchored at {last_lsn}; actual: no Checkpoint \
+         record for lsn {last_lsn} in the surviving wal"
     );
     assert_eq!(
         core.durable_meta().last_checkpoint_lsn,
