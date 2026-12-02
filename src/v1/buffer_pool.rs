@@ -366,4 +366,22 @@ impl BufferPool {
     pub fn pager(&mut self) -> &mut Pager {
         &mut self.pager
     }
+
+    /// Internal undo support: capture the exact dirty/LSN state without
+    /// exposing frame ownership or changing the frozen public pool API.
+    pub(crate) fn undo_state(&self, id: PageId) -> Result<(bool, u64)> {
+        let idx = self.resident_index(id)?;
+        let frame = &self.frames[idx];
+        let lsn = u64::from_le_bytes(
+            frame.data[PAGE_LSN_OFFSET..PAGE_LSN_OFFSET + 8]
+                .try_into()
+                .unwrap(),
+        );
+        Ok((frame.dirty, lsn))
+    }
+
+    /// Internal undo support for `begin_statement(&BufferPool)`.
+    pub(crate) fn page_count(&self) -> u64 {
+        self.pager.page_count()
+    }
 }
