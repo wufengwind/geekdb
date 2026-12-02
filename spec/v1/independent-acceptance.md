@@ -384,7 +384,7 @@
 - 可证伪场景与独立预期:
   1. 标量非相关子查询:单行单列返回值;0 行返回 NULL;>1 行报 `InvalidOperation`;
      多列标量子查询报 `InvalidOperation`;子查询在语句开始时一次性物化(可在 SELECT/
-     WHERE/VALUES 表达式位置使用)。
+     WHERE 表达式位置使用;`VALUES` 行内子查询按场景 6 与 sql.md 第 3 节第 6 条拒绝)。
   2. IN/EXISTS:`IN (SELECT ...)` 单列;空集为 false;操作数为 NULL 且集合非空按三值
      逻辑得 NULL(空集仍 false);集合含 NULL 且无匹配得 NULL;`NOT IN` 取三值否定;
      `EXISTS` 行数 ≥1 为 true,否则 false;`NOT EXISTS` 取反。
@@ -556,9 +556,13 @@
      执行 `cargo build --release`,退出码 0;记录依赖缓存/网络状态;构建产物可运行。
   2. 全新使用:在空临时数据目录用 CLI 创建/写入/查询,再用样例 `cargo run --example
      orders_inventory` 真实执行;关闭后用新进程重开同一目录,数据与索引一致。
-  3. 格式版本:v1 数据文件 magic `GDB1`、format_version 2、WAL version 2;若将副本的
-     magic/version 篡改为未知值,v1 必须明确失败(按契约 `PageCorrupted`),不得静默
-     按 v2 解读或自动迁移。
+  3. 格式版本:v1 数据文件 magic `GDB1`、format_version 2、WAL version 2。对副本篡改
+     时按载体区分错误类别,不得混用:
+     - 将 `data.gdb` meta 页的 magic 或 format_version 篡改为未知值 → 打开报
+       `PageCorrupted`(storage-format.md 第 3.1 节);
+     - 将 WAL 记录头 version 字段(偏移 8,u16)篡改为未知值 → `WalCorrupted`
+       (wal-checkpoint.md 第 5 节步骤 3c)。
+     两类都必须明确失败,不得静默按 v2 解读或自动迁移。
   4. v0.1 拒绝:用遗留默认 CLI 创建仅含 `geekdb.wal` 的目录,记录文件哈希;v1 打开
      必须报 `LegacyFormat`,不创建 v1 数据文件、不修改源文件。`geekdb migrate <v0> <v1>`
      必须只读源目录,把 schema+数据迁移到新目录;迁移后逐表/逐行/索引一致;目标已存在
