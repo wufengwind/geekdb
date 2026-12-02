@@ -388,6 +388,12 @@ struct Split {
     right: PageId,
 }
 
+#[derive(Debug)]
+struct InsertOutcome {
+    split: Option<Split>,
+    retry_insert: bool,
+}
+
 fn encode_overflow(page: &mut [u8], next: PageId, data: &[u8]) {
     let prior_lsn = u64::from_le_bytes(page[4..12].try_into().unwrap());
     page.fill(0);
@@ -537,16 +543,20 @@ fn balanced_internal_split(weights: &[usize]) -> Result<usize> {
         .ok_or_else(|| DbError::Internal("no balanced internal split fits both pages".into()))
 }
 
-fn split_leaf(
+fn split_leaf_at(
     pool: &mut BufferPool,
     left_id: PageId,
     cells: &mut Vec<LeafCell>,
     old_right: PageId,
+    split: usize,
     undo: &mut UndoLog,
     stats: &mut ExecStats,
 ) -> Result<Split> {
-    let weights: Vec<usize> = cells.iter().map(|cell| cell.encoded_len() + 2).collect();
-    let split = balanced_leaf_split(&weights)?;
+    if split == 0 || split >= cells.len() {
+        return Err(DbError::Internal(
+            "leaf split must leave at least one cell on each side".into(),
+        ));
+    }
     let right_cells = cells.split_off(split);
     let separator = right_cells[0].key.clone();
     let right_id = undo.allocate(pool)?;
@@ -572,6 +582,45 @@ fn split_leaf(
     })
 }
 
+fn split_leaf(
+    pool: &mut BufferPool,
+    left_id: PageId,
+    cells: &mut Vec<LeafCell>,
+    old_right: PageId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<Split> {
+    let weights: Vec<usize> = cells.iter().map(|cell| cell.encoded_len() + 2).collect();
+    let split = balanced_leaf_split(&weights)?;
+    split_leaf_at(pool, left_id, cells, old_right, split, undo, stats)
+}
+
+fn apply_root_split(
+    pool: &mut BufferPool,
+    root: &mut PageId,
+    split: Split,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<()> {
+    let new_root = undo.allocate(pool)?;
+    stats.pages_read += 1;
+    let internal = InternalPage {
+        cells: vec![InternalCell {
+            key: split.separator,
+            child: *root,
+        }],
+        rightmost_child: split.right,
+    };
+    let initialized: Result<()> = (|| {
+        encode_internal(pool.write(new_root)?, &internal)?;
+        Ok(())
+    })();
+    pool.unpin(new_root);
+    initialized?;
+    *root = new_root;
+    Ok(())
+}
+
 pub fn insert(
     pool: &mut BufferPool,
     root: &mut PageId,
@@ -590,23 +639,20 @@ pub fn insert(
     if *root == 0 {
         *root = create_root(pool, owner, undo, stats)?;
     }
-    if let Some(split) = insert_recursive(pool, *root, key, value, owner, undo, stats)? {
-        let new_root = undo.allocate(pool)?;
-        stats.pages_read += 1;
-        let internal = InternalPage {
-            cells: vec![InternalCell {
-                key: split.separator,
-                child: *root,
-            }],
-            rightmost_child: split.right,
-        };
-        let initialized: Result<()> = (|| {
-            encode_internal(pool.write(new_root)?, &internal)?;
-            Ok(())
-        })();
-        pool.unpin(new_root);
-        initialized?;
-        *root = new_root;
+    let outcome = insert_recursive(pool, *root, key, value, owner, undo, stats)?;
+    if let Some(split) = outcome.split {
+        apply_root_split(pool, root, split, undo, stats)?;
+    }
+    if outcome.retry_insert {
+        let retry = insert_recursive(pool, *root, key, value, owner, undo, stats)?;
+        if retry.retry_insert {
+            return Err(DbError::Internal(
+                "prepared leaf still has no balanced binary split".into(),
+            ));
+        }
+        if let Some(split) = retry.split {
+            apply_root_split(pool, root, split, undo, stats)?;
+        }
     }
     Ok(())
 }
@@ -620,8 +666,55 @@ fn insert_into_leaf(
     owner: TxnId,
     undo: &mut UndoLog,
     stats: &mut ExecStats,
-) -> Result<Option<Split>> {
+) -> Result<InsertOutcome> {
     let position = leaf.cells.binary_search_by(|cell| cell.key.as_slice().cmp(key));
+    let stored_value_len = if value.len() <= MAX_INLINE_ROW {
+        value.len()
+    } else {
+        8
+    };
+    let new_weight = 2 + key.len() + 1 + 4 + stored_value_len + 2;
+    let mut prospective_weights: Vec<usize> = leaf
+        .cells
+        .iter()
+        .map(|cell| cell.encoded_len() + 2)
+        .collect();
+    match position {
+        Ok(index) => prospective_weights[index] = new_weight,
+        Err(index) => prospective_weights.insert(index, new_weight),
+    }
+    let requires_split =
+        BTREE_HEADER + prospective_weights.iter().sum::<usize>() > PAGE_SIZE;
+    let split_index = match position {
+        Ok(index) | Err(index) => index,
+    };
+
+    if requires_split && balanced_leaf_split(&prospective_weights).is_err() {
+        // No binary partition of the overflowing cell set fits. Split the old
+        // leaf immediately before the target key, then retry the insertion.
+        // The retry puts a new key at the end of the left leaf (or replaces the
+        // first key of the right leaf), so a second binary split can isolate
+        // the new cell. Both splits retain the frozen two-page split rule.
+        let result = (|| {
+            undo.capture(pool, id, owner)?;
+            split_leaf_at(
+                pool,
+                id,
+                &mut leaf.cells,
+                leaf.right_sibling,
+                split_index,
+                undo,
+                stats,
+            )
+            .map(|split| InsertOutcome {
+                split: Some(split),
+                retry_insert: true,
+            })
+        })();
+        pool.unpin(id);
+        return result;
+    }
+
     let result = (|| {
         undo.capture(pool, id, owner)?;
         let cell = make_leaf_cell(pool, key, value, undo, stats)?;
@@ -636,7 +729,10 @@ fn insert_into_leaf(
         }
         if leaf.encoded_len() <= PAGE_SIZE {
             encode_leaf(pool.write(id)?, &leaf)?;
-            Ok(None)
+            Ok(InsertOutcome {
+                split: None,
+                retry_insert: false,
+            })
         } else {
             split_leaf(
                 pool,
@@ -646,7 +742,10 @@ fn insert_into_leaf(
                 undo,
                 stats,
             )
-            .map(Some)
+            .map(|split| InsertOutcome {
+                split: Some(split),
+                retry_insert: false,
+            })
         }
     })();
     pool.unpin(id);
@@ -726,7 +825,7 @@ fn insert_recursive(
     owner: TxnId,
     undo: &mut UndoLog,
     stats: &mut ExecStats,
-) -> Result<Option<Split>> {
+) -> Result<InsertOutcome> {
     pool.fetch(id)?;
     stats.pages_read += 1;
     if pool.read(id)?[0] == PAGE_LEAF {
@@ -748,16 +847,23 @@ fn insert_recursive(
     };
     let child_index = internal.child_index(key);
     let child = internal.child_at(child_index);
-    let child_split = match insert_recursive(pool, child, key, value, owner, undo, stats) {
-        Ok(split) => split,
+    let child_outcome = match insert_recursive(pool, child, key, value, owner, undo, stats) {
+        Ok(outcome) => outcome,
         Err(error) => {
             pool.unpin(id);
             return Err(error);
         }
     };
+    let InsertOutcome {
+        split: child_split,
+        retry_insert,
+    } = child_outcome;
     let Some(split) = child_split else {
         pool.unpin(id);
-        return Ok(None);
+        return Ok(InsertOutcome {
+            split: None,
+            retry_insert,
+        });
     };
 
     let result = (|| {
@@ -765,9 +871,15 @@ fn insert_recursive(
         add_split_to_internal(&mut internal, child_index, child, split);
         if internal.encoded_len() <= PAGE_SIZE {
             encode_internal(pool.write(id)?, &internal)?;
-            Ok(None)
+            Ok(InsertOutcome {
+                split: None,
+                retry_insert,
+            })
         } else {
-            split_internal(pool, id, &internal, undo, stats).map(Some)
+            split_internal(pool, id, &internal, undo, stats).map(|split| InsertOutcome {
+                split: Some(split),
+                retry_insert,
+            })
         }
     })();
     pool.unpin(id);

@@ -429,6 +429,76 @@ fn insert_recursively_splits_internal_pages_and_upserts_duplicates() {
 }
 
 #[test]
+fn full_leaf_accepts_a_middle_key_with_two_binary_splits() {
+    let dir = TempDir::new("full-leaf-middle-key");
+    let pager = Pager::create(&dir.data_file()).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    let mut undo = UndoLog::new();
+    undo.begin_statement(&pool);
+    let mut stats = ExecStats::default();
+    let mut root = create_root(&mut pool, 1, &mut undo, &mut stats).unwrap();
+
+    // Each of the first two cells weighs 2034 bytes including its pointer, so
+    // the leaf is exactly full: 28 + 2 * 2034 = PAGE_SIZE.
+    insert(
+        &mut pool,
+        &mut root,
+        b"a",
+        &vec![b'a'; 2024],
+        1,
+        &mut undo,
+        &mut stats,
+    )
+    .unwrap();
+    insert(
+        &mut pool,
+        &mut root,
+        b"c",
+        &vec![b'c'; 2024],
+        1,
+        &mut undo,
+        &mut stats,
+    )
+    .unwrap();
+    assert_eq!(root, 1, "the first two cells exactly fill the root leaf");
+
+    // Neither binary partition of [a, b, c] fits: b weighs 2035 bytes. The
+    // insertion must still succeed without overflowing or changing the format.
+    insert(
+        &mut pool,
+        &mut root,
+        b"b",
+        &vec![b'b'; 2025],
+        1,
+        &mut undo,
+        &mut stats,
+    )
+    .unwrap();
+
+    validate_tree_invariants(&mut pool, root);
+    for (key, len) in [
+        (b"a".as_slice(), 2024),
+        (b"b".as_slice(), 2025),
+        (b"c".as_slice(), 2024),
+    ] {
+        assert_eq!(
+            search(&mut pool, root, key, &mut ExecStats::default()).unwrap(),
+            Some(vec![key[0]; len])
+        );
+    }
+    let pool = Arc::new(Mutex::new(pool));
+    let (rows, _) = collect_range(&pool, root, Bound::Unbounded, Bound::Unbounded);
+    assert_eq!(
+        rows,
+        vec![
+            (b"a".to_vec(), vec![b'a'; 2024]),
+            (b"b".to_vec(), vec![b'b'; 2025]),
+            (b"c".to_vec(), vec![b'c'; 2024]),
+        ]
+    );
+}
+
+#[test]
 fn overflow_threshold_roundtrip_and_upsert_recycles_old_chain() {
     let dir = TempDir::new("overflow-upsert");
     let pager = Pager::create(&dir.data_file()).unwrap();
