@@ -1,5 +1,9 @@
 # GeekDB v0.1 — RELEASE 最终规定验证记录
 
+> **第 1–9 节是 v0.1 轮的历史记录，原样保留。**v1 产品轮最终验收的重跑结果追加在
+> **第 10 节**（任务分支 `task/e347b53e61a2`，恢复子任务 4）与**第 11 节**（任务分支
+> `task/7066222ec095`，同一子任务在监督返修轮的重跑 + 900 s 超时项定位），与 v0.1 口径互不覆盖。
+
 > 执行岗位：RELEASE 返修（任务分支 `task/042d31d5bc49`）。本文只记录**实际执行过的命令、退出码与
 > 观测结果**；未运行的检查一律不写成“已通过”。基线：`59c089f`（main = `652ba63`），
 > 验证对象树：将上轮有效交付 `60254cb`（含代码修复 `c7b1b1a`、验证记录 `1704137` 与其文档修正）
@@ -257,3 +261,507 @@ rm -rf "$d"
 
 `tests/public_api.rs` 的 11 例只读公开接口，可在任意工作目录独立运行：
 `cargo test --test public_api`（带/不带 `--features failpoints` 均 11 例通过）。
+
+---
+
+## 10. v1 最终验收重跑（恢复子任务 4 · 任务分支 `task/e347b53e61a2`）
+
+> 执行岗位：存储与恢复测试工程师。第 1–9 节是 **v0.1** 的规定验证记录，本节是 **v1 原任务**
+> 最终验收的两条规定命令重跑记录，二者互不覆盖。本轮**只跑与记录**，未改 `src/`、`tests/`、
+> `spec/` 任何文件，未操作 main、未推送、未读取凭据。
+
+### 10.1 验证对象与环境
+
+| 项 | 值 |
+|---|---|
+| 分支 / HEAD | `task/e347b53e61a2` / 重跑起点 `3cd1f77`（本轮仅追加本节文档） |
+| 被测内容 | `src/` + `tests/` 与 `1e6c58f` 逐字节一致（`3cd1f77` 只改 `docs/progress.md`、`docs/v1-storage.md`） |
+| 工作树 | 重跑前 `git status` → 干净（`nothing to commit`） |
+| 工具链 | `cargo 1.100.1 (3acc79c0c 2026-11-05)`、`rustc 1.100.1 (20ddd0171 2026-11-25)` |
+| 系统 | `uname -mr` → `6.14.0-37-generic x86_64`，28 核（与 `docs/v1-storage.md` §11.4 同一台机器） |
+| 构建 | 工作区为新签出，`target/` 内无遗留产物：日志里 10 个依赖全部重新编译，`Finished release profile [optimized] target(s) in 7.83s`；未显式执行 `cargo clean` |
+| 日志 | 原始终出重定向到 `target/qa-rerun/*.log`（`.gitignore` 含 `/target/`，**未入库**） |
+
+每条规定命令各跑 **2 次**，R01 的 `VmHWM` 证据另取 **3 次**样本（见 10.4）——这是重跑，
+不是替代前述三个恢复子任务的验收。
+
+### 10.2 规定命令一：`cargo test --release --test v1_storage_acceptance`
+
+| 次 | 退出码 | 结果行（原文） |
+|---|---|---|
+| 1 | **0** | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 346.31s` |
+| 2 | **0** | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 348.85s` |
+
+两次运行的用例名逐条一致（日志顺序相同），全部 `ok`，无 `ignored`、无 `FAILED`：
+
+```
+acc_bulk_child                                                 ok
+acc_r06_child                                                  ok
+r04_recovery::acc_r04_child                                    ok
+r02_sql_quote_single_quotes_roundtrip_and_restart              ok
+r03_auto_checkpoint_keeps_wal_bounded                          ok
+r04_recovery::r04_explicit_corruption_failures                 ok
+r03_incremental_wal_checkpoint_and_reclaim                     ok
+r06_lock_timeout_session_lifecycle_and_busy                    ok
+r01_larger_than_memory_bounded_buffer_pool                     ok
+r02_persistent_btree_indexes_and_reuse                         ok   (单例 >60 s)
+```
+
+构建侧告警（原样记录，未压 lint、未加 `allow`）：`warning: geekdb (test "v1_storage_acceptance")
+generated 19 warnings`（未使用 import/函数、`unused_assignments`、`non_upper_case_globals`）。
+
+### 10.3 规定命令二：`cargo test --test v1_recovery --features failpoints`
+
+| 次 | 退出码 | 结果行（原文） |
+|---|---|---|
+| 1 | **0** | `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 47.83s` |
+| 2 | **0** | `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.03s` |
+
+用例名（两次一致）：`acc_r04_child`、`r04_crash_boundary_recovery_matrix`、
+`r04_explicit_corruption_failures`。该目标 `generated 1 warning`（`tests/v1_recovery.rs` 的
+dead-code：`R04Rec` 未读字段、`R04Child`/`r04_child_test_name`/`r04_env`/`run_r04_child`
+只在别处使用）。注意这条命令按派单字面执行，是 **debug（unoptimized+debuginfo）** 构建；
+R04 崩溃矩阵的 6 个边界 × ≥20 固定种子在两次运行内都实跑（无 `#[ignore]`、无跳过）。
+
+### 10.4 R01 峰值 RSS 证据（只取测试自身打印的 VmHWM）
+
+规定命令默认会**捕获**通过用例的 stdout，10.2 的日志里因此看不到 `EVIDENCE` 行。为拿到
+测试自己打印的数字，用同一份构建、同一套阈值与断言补跑单用例并加 `--nocapture`
+（`--exact` 过滤，`9 filtered out`）；**没有改动任何断言、阈值、种子或数据量**。
+
+`cargo test --release --test v1_storage_acceptance -- --nocapture r01_larger_than_memory_bounded_buffer_pool --exact`
+
+| 次 | 退出码 | 结果行 | 峰值 RSS（KiB） | 父进程采样数 | 子进程自报 VmHWM（KiB） |
+|---|---|---|---|---|---|
+| A | **0** | `1 passed; 0 failed; 0 ignored; … finished in 48.39s` | **45056** | 2873 | 45056 |
+| B | **0** | `1 passed; 0 failed; 0 ignored; … finished in 48.61s` | **45816** | 2896 | 44476 |
+| C | **0** | `1 passed; 0 failed; 0 ignored; … finished in 48.82s` | **45796** | 2897 | 44712 |
+
+`EVIDENCE` 原文（样本 A / 样本 C，未删减；样本 B 仅 `peak_rss_kib`、`samples`、
+`child_self_reported_kib` 三个字段不同）：
+
+```
+EVIDENCE R01 generated sql_file=273329047 bytes payload=270000000 bytes batches=900
+EVIDENCE R01 rows=180000 user_payload=270000000 data.gdb=741937152 wal_segments=4 wal_total=53872500 pool=8MiB batches=900 keyset_pages=91 max_pages_read_per_page=179629 total_pages_read=8173395 peak_rss_kib=45056 (limit 131072 KiB, ratio 0.34) samples=2873 child_self_reported_kib=45056
+```
+
+- **结论：R01 峰值 RSS 3 次全在阈值内**——最大 45816 KiB < 上限 **131072 KiB**，
+  余量 85256 KiB（ratio 0.35，即阈值的 35%）；样本数 2873 / 2896 / 2897，均远大于用例
+  自身要求的 ≥ 20（`tests/v1_storage_acceptance.rs:1526`）。
+- 载荷量未被下调：`payload=270000000` 字节 ≥ 冻结的 256 MiB 下限，缓冲池仍为 8 MiB
+  （`pool=8MiB`），`data.gdb=741937152` 字节 ≫ 池容量，即数据确实不常驻内存。
+- 这个数字的**唯一来源**是测试进程打印的 `VmHWM`：父进程按 10 ms 轮询
+  `/proc/<子进程 pid>/status:VmHWM`，与子进程自读值取较大者（`read_vm_hwm_kib`，
+  `tests/v1_storage_acceptance.rs:1004`/`:1192`/`:1260`）。本 Agent 未用文件工具或 shell
+  读取 `/proc`、`/sys` 或任何工作区外路径来产生、补齐或核对这条内存证据。
+- 10.2 两次完整跑同样通过了 R01 内部的 `peak_rss_kib < 131072` 断言（`tests/v1_storage_acceptance.rs:1530-1531`），故阈值
+  在完整套件里也成立；只是 stdout 被捕获，具体数字未打印——按“只取测试自身打印值”的
+  要求，本节只引用上表 A/B/C 三次 `--nocapture` 打印的原文。
+
+### 10.5 与评审基线的差异（如实记录，未掩盖）
+
+| 项 | 评审基线 | 本轮实测 | 差异原因 |
+|---|---|---|---|
+| `cargo test --release --test v1_storage_acceptance` | 9 passed | **10 passed / 0 failed / 0 ignored，exit 0** | 提交 `5920e6d`（QA-02 修复）**新增** 1 个用例 `r02_sql_quote_single_quotes_roundtrip_and_restart`；未删除、未 `#[ignore]`、未弱化任何既有用例。构成：本文件 `#[test]` 由 7（`git show 7f0bb1c:tests/v1_storage_acceptance.rs`）增至 8（HEAD），另加 `#[path = "v1_recovery.rs"] mod r04_recovery;`（`tests/v1_storage_acceptance.rs:3622`）带入的 2 个非 failpoint 用例 → 7+2=9 变 8+2=10 |
+| `cargo test --test v1_recovery --features failpoints` | 3 passed | **3 passed / 0 failed / 0 ignored，exit 0** | 与基线一致 |
+| R01 峰值 RSS | < 131072 KiB | 45056 / 45816 / 45796 KiB（3 次） | 一致，未越界 |
+
+即：**唯一偏离是用例数 +1，方向更严（多做一项检查），不是少做**。两条命令仍满足
+「exit 0、0 failed、0 ignored」。
+
+### 10.6 未断言之事与残留限制
+
+1. **本节不是“R01–R16 产品验收通过”的声明。** `spec/v1/acceptance-map.md` 与
+   `spec/v1/independent-acceptance.md` 的状态列由控制器 / 编排器填写，本轮未改动冻结文件；
+   R01 在冻结表里仍为「未验证」。
+2. **R01 子进程载体仍与冻结字面入口不同**：`src/bin/v1_load.rs` 不存在，实际载体是测试
+   二进制自重执行的 `acc_bulk_child`（`tests/v1_storage_acceptance.rs:1397`）。逐条论证与
+   口径更严的理由见 [`v1-storage.md`](v1-storage.md) 第 11 节，本轮未改动，遗留待控制器裁决。
+3. **进程中断 ≠ 真实掉电**：R04 用 failpoint `abort()`，page cache 仍存活
+   （`tests/v1_storage_acceptance.rs` 文件头、`docs/release-v0.1.md` 第 6 节同一口径）。
+4. 本节两条命令**只覆盖 R01/R02/R03/R04/R06 的存储与恢复验收入口**；R05、R07–R16 的独立
+   验收不在本任务范围，`spec/PRODUCT_REQUIREMENTS_V1.md` 的 R01–R16 一条未删、未改号、
+   未标记不适用。
+5. 复现：`git checkout task/e347b53e61a2` 后依次执行
+   `cargo test --release --test v1_storage_acceptance`（预期 exit 0、10 passed、0 failed、
+   0 ignored，约 5.8 分钟）、`cargo test --test v1_recovery --features failpoints`
+   （预期 exit 0、3 passed，约 48 秒）、以及 10.4 的 `--nocapture` 单用例命令读取
+   `EVIDENCE R01` 行。测试自身在 `std::env::temp_dir()` 下建临时库目录并在用例结束时
+   `remove_dir_all`；仓库工作树执行前后均无数据目录残留（`git status` 干净）。
+6. 环境观察的坦白记录：本轮开头为确认磁盘与内存余量执行过 `df -h / /tmp`、`free -m`、
+   `nproc` 这类通用系统命令（`free` 内部会读 `/proc/meminfo`）。它们只用于确认“跑得动
+   270 MiB 载荷”的机器前提，**没有**参与、也没有被用来替代 10.4 的 R01 内存证据；
+   如需严格零外部读取口径，可忽略该行，R01 数字仍只来自测试打印的 VmHWM。
+
+---
+
+## 11. v1 最终验收再重跑 + 900 s 超时返修项定位（返修轮 · 任务分支 `task/7066222ec095`）
+
+> 执行岗位：存储与恢复测试工程师。交接执行编号 `e347b53e61a2`，恢复次数 0，监督轮次 1。
+> 起点提交 `8a113f8`（即第 10 节的记录提交），工作树起点 `git status` 干净。
+> 本轮**只跑与记录**：`src/`、`tests/`、`spec/` 一字未改（`git status --short` 在全部命令跑完后
+> 仍为空），未操作 main、未推送、未读取凭据、未合并其他分支（无接口变更需求，故未执行
+> `git merge dde9fa5`）。
+>
+> 本节**不是**用前述三个恢复子任务替代最终验收：两条规定命令在本分支上重新实跑，
+> 结果逐条抄自原始 stdout 日志。派单的返修要求（`Command '['cargo', 'test', '--test',
+> 'v1_storage_acceptance', '--features', 'failpoints']' timed out after 900 seconds`）
+> 在第 11.5 节定位并给出实测数据。
+
+### 11.1 验证对象与环境
+
+| 项 | 值 |
+|---|---|
+| 分支 / HEAD | `task/7066222ec095` / 重跑起点 `8a113f8`（本轮仅追加本节文档） |
+| 被测内容 | `src/` + `tests/` + `spec/` 与 `1e6c58f` 一致（`3cd1f77`、`8a113f8` 只改 `docs/`） |
+| 工具链 | `cargo 1.100.1 (3acc79c0c 2026-11-05)`、`rustc 1.100.1 (20ddd0171 2026-11-25)` |
+| 系统 | `uname -mr` → `6.14.0-37-generic x86_64`（与第 10 节同一台机器） |
+| 构建 | 工作区为新签出（`target/` 原本不存在），全部依赖重新编译：release 日志里 14 行 `Compiling`（依赖 + `geekdb`）与 `Finished release profile [optimized] target(s) in 7.74s`；未显式执行 `cargo clean` |
+| 日志 | 原始终出重定向到 `target/qa-r4/*.log`（`.gitignore` 含 `/target/`，**未入库**）；驱动脚本 `target/qa-r4/run_required.sh`、`run_dbg.sh` 同样未入库 |
+| 执行方式 | 两条规定命令顺序执行（不并发，避免互相抢 CPU），每条至少 2 次 |
+
+### 11.2 规定命令一：`cargo test --release --test v1_storage_acceptance`（3 次，全通过）
+
+| 次 | 退出码 | 结果行（原文） | cargo 墙钟 |
+|---|---|---|---|
+| 1（无 `--nocapture`，字面命令） | **0** | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 341.78s` | 350 s |
+| 2（同命令 + `-- --nocapture`，为取 11.4 的 `EVIDENCE` 原文） | **0** | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 342.47s` | 342 s |
+| 3（无 `--nocapture`，字面命令） | **0** | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 340.90s` | 341 s |
+
+三次运行的用例名逐条一致，全部 `ok`，无 `ignored`、无 `FAILED`：
+
+```
+acc_bulk_child                                                 ok
+acc_r06_child                                                  ok
+r04_recovery::acc_r04_child                                    ok
+r02_sql_quote_single_quotes_roundtrip_and_restart              ok
+r03_auto_checkpoint_keeps_wal_bounded                          ok
+r04_recovery::r04_explicit_corruption_failures                 ok
+r03_incremental_wal_checkpoint_and_reclaim                     ok
+r06_lock_timeout_session_lifecycle_and_busy                    ok
+r01_larger_than_memory_bounded_buffer_pool                     ok   (>60 s)
+r02_persistent_btree_indexes_and_reuse                         ok   (>60 s)
+```
+
+构建侧告警原样记录（未压 lint、未加 `allow`、未改代码）：`warning: geekdb (test
+"v1_storage_acceptance") generated 19 warnings`（未使用 import/函数、`unused_assignments`、
+`non_upper_case_globals`）。
+
+### 11.3 规定命令二：`cargo test --test v1_recovery --features failpoints`（2 次，全通过）
+
+| 次 | 退出码 | 结果行（原文） | cargo 墙钟 |
+|---|---|---|---|
+| 1 | **0** | `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 38.72s` | 43 s |
+| 2 | **0** | `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 38.45s` | 39 s |
+
+用例名（两次一致）：`acc_r04_child`、`r04_explicit_corruption_failures`、
+`r04_crash_boundary_recovery_matrix`。该目标 `generated 1 warning`（`tests/v1_recovery.rs` 的
+dead-code：`R04Rec` 的未读字段与只在别处使用的辅助函数）。R04 崩溃矩阵的 6 个边界 ×
+≥20 固定种子在两次运行内都实跑（无 `#[ignore]`、无跳过）。
+
+### 11.4 R01 峰值 RSS 证据（只取测试自身打印的 VmHWM）
+
+规定命令 11.2 第 1/3 次运行会**捕获**通过用例的 stdout，日志里没有 `EVIDENCE` 行；为拿到
+测试自己打印的数字，用**同一份构建、同一套阈值与断言**补跑：一次是完整套件的
+`-- --nocapture`（11.2 第 2 次），两次是同一构建上的单用例过滤
+（`--exact`，`9 filtered out`）。**没有改动任何断言、阈值、种子或数据量。**
+
+`cargo test --release --test v1_storage_acceptance -- --nocapture [r01_larger_than_memory_bounded_buffer_pool --exact]`
+
+| 次 | 命令形态 | 退出码 | 结果行 | 峰值 RSS（KiB） | 父进程采样数 | 子进程自报 VmHWM（KiB） |
+|---|---|---|---|---|---|---|
+| A | 完整套件 + `--nocapture` | **0** | `10 passed; 0 failed; 0 ignored; … finished in 342.47s` | **45772** | 3050 | 44340 |
+| B | `--exact` 单用例 | **0** | `1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 49.46s` | **44476** | 2935 | 44476 |
+| C | `--exact` 单用例 | **0** | `1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 49.07s` | **45788** | 2937 | 44748 |
+
+`EVIDENCE` 原文（样本 A / B / C 各两行，未删减）：
+
+```
+EVIDENCE R01 generated sql_file=273329047 bytes payload=270000000 bytes batches=900
+EVIDENCE R01 rows=180000 user_payload=270000000 data.gdb=741937152 wal_segments=4 wal_total=53872500 pool=8MiB batches=900 keyset_pages=91 max_pages_read_per_page=179629 total_pages_read=8173395 peak_rss_kib=45772 (limit 131072 KiB, ratio 0.35) samples=3050 child_self_reported_kib=44340
+EVIDENCE R01 rows=180000 user_payload=270000000 data.gdb=741937152 wal_segments=4 wal_total=53872500 pool=8MiB batches=900 keyset_pages=91 max_pages_read_per_page=179629 total_pages_read=8173395 peak_rss_kib=44476 (limit 131072 KiB, ratio 0.34) samples=2935 child_self_reported_kib=44476
+EVIDENCE R01 rows=180000 user_payload=270000000 data.gdb=741937152 wal_segments=4 wal_total=53872500 pool=8MiB batches=900 keyset_pages=91 max_pages_read_per_page=179629 total_pages_read=8173395 peak_rss_kib=45788 (limit 131072 KiB, ratio 0.35) samples=2937 child_self_reported_kib=44748
+```
+
+- **结论：R01 峰值 RSS 3 个样本全部在阈值内**——最大 **45788 KiB < 131072 KiB**
+  （余量 85284 KiB，ratio 0.35）；样本数 3050 / 2935 / 2937，远大于用例自身要求的 ≥ 20
+  （`tests/v1_storage_acceptance.rs:1526`）。
+- 载荷量与配置未被下调：`payload=270000000` 字节 ≥ 冻结的 256 MiB 下限、`pool=8MiB`、
+  `data.gdb=741937152` 字节 ≫ 池容量（数据确实不常驻内存）、`rows=180000`、
+  `batches=900`、分页扫描 `total_pages_read=8173395` 逐行校验通过。
+- 与第 10.4 节一致：这组数字的**唯一来源**是测试进程自己打印的 `VmHWM`
+  （父进程 10 ms 轮询 `/proc/<子进程 pid>/status:VmHWM` 并与子进程自读值取较大者，
+  `tests/v1_storage_acceptance.rs:1004`/`:1192`/`:1260`）。本 Agent 未用文件工具或 shell
+  读取 `/proc`、`/sys` 或任何工作区外路径来**产生、补齐或核对**这条内存证据。
+- 11.2 第 1、3 次（不带 `--nocapture` 的字面命令）同样通过了 R01 内部的
+  `peak_rss_kib < 131072` 断言（`tests/v1_storage_acceptance.rs:1530-1531`），即阈值在完整套件里成立。
+
+### 11.5 返修项定位：`cargo test --test v1_storage_acceptance --features failpoints` 的 900 s 超时
+
+派单给出的返修触发条件是那条命令在 900 s 处被超时杀掉。本轮把**同一条命令**跑到底，
+用真实耗时判定它到底是“挂死”还是“慢”：
+
+| 步骤 | 命令 | 退出码 | 耗时 | 结果 |
+|---|---|---|---|---|
+| 1 | `cargo test --test v1_storage_acceptance --features failpoints --no-run` | **0** | 1 s | `Finished test profile [unoptimized + debuginfo] target(s) in 0.93s`（1 行 `Compiling geekdb`），`generated 15 warnings`，可执行文件 `target/debug/build/geekdb/b7ca03a2c71865fc/out/v1_storage_acceptance-b7ca03a2c71865fc` |
+| 2 | `cargo test --test v1_storage_acceptance --features failpoints`（字面命令，超时上限调到 3900 s） | **0** | **2641 s** | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2641.30s` |
+
+结论（有实测支撑，非推测）：
+
+1. **不是缺陷、不是挂死**：命令最终 **exit 0 / 11 passed / 0 failed / 0 ignored**，但
+   **墙钟 2641 s ≈ 44 分钟，是 900 s 超时的 2.9 倍**。上次在 900 s 处被杀时套件仍未跑完，
+   属于**超时上限过小**，不是执行失败，也不是断言被跳过。
+2. **慢的是 debug 构建本身**：该命令未带 `--release`，用的是 `[unoptimized + debuginfo]`
+   profile。日志里超过 60 s 看门狗的只有两个用例
+   （`test r01_larger_than_memory_bounded_buffer_pool has been running for over 60 seconds`、
+   `test r02_persistent_btree_indexes_and_reuse has been running for over 60 seconds`），
+   其余 9 个用例在此之前已全部 `ok`；同一套件在 `--release` 下 341–342 s 跑完（11.2），
+   即 debug/release 差约 **7.7 倍**（2641 s vs 342 s）。
+3. **11 个用例的构成**（比 11.2 的 10 个多 1 个）：`--features failpoints` 使
+   `tests/v1_storage_acceptance.rs` 经 `#[path = "v1_recovery.rs"] mod r04_recovery;`（`:3622`）
+   带入的 `r04_recovery::r04_crash_boundary_recovery_matrix`（`tests/v1_recovery.rs:644`，
+   `#[cfg(feature = "failpoints")]`）参与编译并被实跑；**没有新增、也没有删减用例**，
+   与 11.3 的 R04 专用入口跑的是同一份矩阵实现。
+4. **与冻结口径的关系（重点）**：`spec/v1/acceptance-map.md:14-16` 与
+   `spec/v1/independent-acceptance.md:616-618` 把 R01/R02/R03 的验收入口定为
+   `cargo test --release --test v1_storage_acceptance`，R04 定为
+   `cargo test --test v1_recovery --features failpoints`（`:619`）。
+   即 **`--features failpoints` 只属于 R04 那条命令，R01/R02/R03 那条必须带 `--release`**
+   （阈值本身要求 release：见 `spec/v1/independent-acceptance.md` R01 与 R15 的 release 口径）。
+   本轮第 2 步跑的是**非冻结字面入口**，只作为返修项的根因证据，不替代 11.2/11.3。
+5. **给控制器的可执行建议**（本轮未自行改任何配置、未改测试、未改 spec）：
+   复验请按规定两条命令跑，存储侧那条务必带 `--release`（≈350 s）；若确需跑不带
+   `--release` 的 `--features failpoints` 组合，超时上限需 ≥ **2700 s**（实测 2641 s，
+   留 2% 余量），否则会复现同一超时。
+
+### 11.6 与评审基线（9 passed / 3 passed）及上一轮的差异（如实记录）
+
+| 项 | 评审基线 | 本轮（`8a113f8`）实测 | 说明 |
+|---|---|---|---|
+| `cargo test --release --test v1_storage_acceptance` | 9 passed | **10 passed / 0 failed / 0 ignored，exit 0**（3 次一致） | 与第 10.5 节同一原因：`5920e6d` 新增 1 例 `r02_sql_quote_single_quotes_roundtrip_and_restart`，方向更严（多做检查），未删减、未 `#[ignore]`、未弱化 |
+| `cargo test --test v1_recovery --features failpoints` | 3 passed | **3 passed / 0 failed / 0 ignored，exit 0**（2 次一致，38.45–38.72 s） | 与基线一致 |
+| R01 峰值 RSS | < 131072 KiB | 45772 / 44476 / 45788 KiB（3 个样本） | 一致，未越界；与第 10.4 节 45056 / 45816 / 45796 KiB 同量级（同一台机器、同一构建、同一阈值） |
+| 采样数 | ≥ 20 | 3050 / 2935 / 2937 | 一致 |
+| `cargo test --test v1_storage_acceptance --features failpoints`（返修项，非冻结入口） | 900 s 被超时杀掉 | **exit 0、11 passed / 0 failed / 0 ignored、2641.30 s** | 根因＝debug 构建慢 + 超时上限过小，非挂死、非用例被跳过（11.5） |
+
+两条规定命令均满足 **exit 0、0 failed、0 ignored**，R01 峰值 RSS < **131072 KiB**。
+
+### 11.7 未断言之事与残留限制
+
+1. **本节不是“R01–R16 产品验收通过”的声明**：`spec/v1/acceptance-map.md`、
+   `spec/v1/independent-acceptance.md` 的状态列由控制器 / 编排器填写，本轮未改动冻结文件，
+   R01–R04/R06 在冻结表里仍为「未验证」。
+2. **R01 子进程载体仍与冻结字面入口不同**：`src/bin/v1_load.rs` 不存在（本仓库无 `src/bin/`），
+   实际载体仍是测试二进制自重执行的 `acc_bulk_child`
+   （`tests/v1_storage_acceptance.rs:1397`）。逐条论证见
+   [`v1-storage.md`](v1-storage.md) 第 11 节；本轮未改动，仍待控制器裁决。
+3. **进程中断 ≠ 真实掉电**：R04 用 failpoint `abort()`，page cache 仍存活
+   （`tests/v1_recovery.rs` 文件头声明、第 8 节 1 同一口径）。
+4. 两条规定命令只覆盖 R01/R02/R03/R04/R06 的存储与恢复入口；R05、R07–R16 不在本任务范围，
+   `spec/PRODUCT_REQUIREMENTS_V1.md` 的 R01–R16 一条未删、未改号、未标记不适用、未降低阈值。
+5. **失败证据**：本轮共 **8 次运行**——11.2 的 3 次（含 1 次 `--nocapture`，即 R01 样本 A）、
+   11.4 的 `--exact` 单用例 2 次（样本 B/C）、11.3 的 2 次、11.5 的 1 次——**全部 exit 0、
+   0 failed、0 ignored，无失败**，因此本轮没有失败日志需要留档；若后续出现失败，按约定原样
+   保留 `target/qa-r4/*.log` 并如实记录，不弱化断言、不把失败写成通过。
+6. 复现（预期值均为本轮实测）：
+
+   ```sh
+   git checkout task/7066222ec095
+   cargo test --release --test v1_storage_acceptance                       # exit 0，10 passed，0 failed，0 ignored，≈342 s
+   cargo test --release --test v1_storage_acceptance -- --nocapture        # 同上，并打印 EVIDENCE R01 的 VmHWM 行
+   cargo test --test v1_recovery --features failpoints                     # exit 0，3 passed，≈39 s
+   cargo test --release --test v1_storage_acceptance -- --nocapture \
+     r01_larger_than_memory_bounded_buffer_pool --exact                    # exit 0，1 passed / 9 filtered out，≈49 s
+   cargo test --test v1_storage_acceptance --features failpoints          # 返修项：exit 0，11 passed，≈2641 s（须把超时上限设为 ≥2700 s）
+   ```
+
+   测试自身在 `std::env::temp_dir()` 下建临时库目录并在用例结束时 `remove_dir_all`；
+   本轮跑完后仓库工作树 `git status --short` 为空（除本轮新增的文档提交），无数据目录或
+   `*.wal` 残留。
+7. 环境观察的坦白记录：本轮只用了 `df -h .`（工作区内路径）、`uname -mr` 与一次
+   `ps -o etime=`（只为读该测试进程自身的墙钟耗时）。**未**为内存证据读取 `/proc`，
+   R01 的 RSS 数字仍只来自测试打印的 `VmHWM`；`ps` 的结果未进入任何判定，11.4 的样本数
+   与峰值全部取自 `EVIDENCE` 行。
+
+---
+
+## 12. 返修子任务 2（第 2 步）：字面命令 `cargo test --test v1_storage_acceptance --features failpoints` 的干净工作区实测（任务分支 `task/dd5db7555fb5`）
+
+> 执行岗位：存储常规开发工程师。交接执行编号 `cda20e5546a4`，恢复次数 0，监督轮次 2。
+> 起点提交 `793d292`（`build(v1): raise dev/test opt-level to 2 …`），工作树起点 `git status --short` 为空。
+> 本节**只跑命令并追加记录**：`src/`、`tests/`、`spec/` 及 `Cargo.toml` 一字未改，未操作 main、
+> 未推送、未读取凭据、未合并其他分支（无接口变更需求，故未执行 `git merge dde9fa5`）。
+> 第 11 节记录的是同一命令在 **`[unoptimized + debuginfo]`** 下 2641 s 的失败证据；本节记录
+> `793d292` 把 dev/test `opt-level` 提到 2 之后的复测结果（`[optimized + debuginfo]`）。
+> **本节不替代** `spec/v1/` 冻结表的两条规定入口，也不把冻结验收表标成通过。
+
+### 12.1 验证对象与环境
+
+| 项 | 值 |
+|---|---|
+| 分支 / HEAD | `task/dd5db7555fb5` / `793d292`（本节仅追加文档） |
+| 工具链 | `cargo 1.100.1 (3acc79c0c 2026-11-05)`、`rustc 1.100.1 (20ddd0171 2026-11-25)` |
+| 系统 / 并行度 | Linux x86_64，`nproc` = 28；与第 10、11 节同一台机器 |
+| 构建 profile | `Cargo.toml` 的 `[profile.dev]` / `[profile.test]`：`opt-level = 2`，`debug-assertions = true`，`overflow-checks = true`（`793d292` 起生效，本轮未改） |
+| 工作区状态 | 执行 `cargo clean`：输出 `Removed 0 files`（`target/` 本来就不存在），即等价于全新签出的空构建目录 |
+| 日志 | 原始 stdout/stderr 重定向到 `/tmp/qa-r5/*.log`；**未入库**，仓库工作树执行前后 `git status --short` 均为空 |
+
+### 12.2 第 1 次运行：`cargo clean` 后（含编译的总墙钟，本次唯一一次干净构建）
+
+```sh
+cargo clean                       # Removed 0 files（target/ 原本不存在）
+time cargo test --test v1_storage_acceptance --features failpoints
+```
+
+| 项 | 实测值（原文） |
+|---|---|
+| 编译阶段 | 14 行 `Compiling`（依赖 + `geekdb`），`Finished \`test\` profile [optimized + debuginfo] target(s) in 9.22s` |
+| 测试执行 | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 357.61s` |
+| 退出码 | **0** |
+| **含编译的总墙钟** | **367 s**（`date +%s` 差值 367 s；`/usr/bin/time -v` 报 `Elapsed (wall clock) time: 6:06.85` = 366.85 s） |
+| 是否 < 900 s | **是**（367 s，为上限的 40.8%，余量 533 s） |
+| 编译告警 | `\`geekdb\` (test "v1_storage_acceptance") generated 15 warnings`（与 11.5 同一批 warning，未新增、未因本轮修改产生） |
+| 进程峰值 RSS | `Maximum resident set size (kbytes): 740900`（`/usr/bin/time -v` 口径，非 R01 判定依据） |
+
+观察到的 >60 s 看门狗只有一条：`test r02_persistent_btree_indexes_and_reuse has been running for over 60 seconds`，
+其余 10 个用例先跑完；与 11.5 第 2 点的两个慢用例（R01、R02）一致，方向相同、耗时下降。
+
+### 12.3 第 2 次运行：同命令复跑（已构建，作为稳定性对照）
+
+| 项 | 实测值 |
+|---|---|
+| 命令 | `cargo test --test v1_storage_acceptance --features failpoints` |
+| 编译阶段 | `Finished \`test\` profile [optimized + debuginfo] target(s) in 0.05s` |
+| 测试执行 | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 359.30s` |
+| 退出码 / 总墙钟 | **0** / **359 s** |
+
+两次的用例执行时间 357.61 s 与 359.30 s（差 1.7 s，0.5%），用例集合与结果行完全一致。
+
+### 12.4 判定与是否需要 `opt-level = 3`
+
+| 返修要求 | 实测 | 结论 |
+|---|---|---|
+| exit 0 | 0（两次） | 满足 |
+| 11 passed / 0 failed / 0 ignored | `11 passed; 0 failed; 0 ignored`（两次原文一致） | 满足 |
+| 含编译总墙钟 < 900 s | 367 s（干净构建）；359 s（复跑） | 满足 |
+
+`opt-level` 保持 2，**未**提到 3：`< 900 s` 已在第 1 次即满足，派单规定“若仍 ≥900 s”才可提
+`opt-level` 重测，因此本轮不改 `Cargo.toml`。
+
+### 12.5 与第 11.5 节失败证据的对照
+
+| 口径 | 第 11.5 节（`8a113f8`，`[unoptimized + debuginfo]`） | 本节（`793d292`，`[optimized + debuginfo]`，opt-level 2） |
+|---|---|---|
+| 用例执行时间 | 2641.30 s | 357.61 s（干净构建）/ 359.30 s（复跑） |
+| 含编译总墙钟 | 2641 s（编译 0.93 s，已构建） | 367 s（编译 9.22 s，全新构建） |
+| 900 s 上限 | 2.9 倍，超时 | 40.8%，通过 |
+| 结果 | 11 passed / 0 failed / 0 ignored，exit 0 | 同上 |
+
+即 11.5 的超时根因（未优化构建过慢）在保持 `debug-assertions` 与 `overflow-checks` 的前提下
+已消除；**没有**删减用例、没有 `#[ignore]`、没有降低阈值或断言。
+
+### 12.6 未断言之事与残留限制
+
+1. **本节不是“R01–R16 产品验收通过”的声明**：`spec/v1/acceptance-map.md`、
+   `spec/v1/independent-acceptance.md` 的状态列由控制器 / 编排器填写，本节未改动任何冻结文件，
+   冻结表状态保持原样（R01–R04/R06 未在此被标记为通过）。
+2. 本次实测的字面命令**不是**冻结规定入口（`spec/v1/acceptance-map.md:14-16`、
+   `spec/v1/independent-acceptance.md:616-619`：R01/R02/R03 用 `--release`，R04 用
+   `--test v1_recovery --features failpoints`），它只是返修项证据，不替代那两条。
+3. 计时依赖机器状态：本节 367 s / 359 s 是**本机实测**，在更慢或更繁忙的机器上仍可能变化；
+   若复验机器显著更慢，需按实测重新评估 900 s 余量（本轮余量 533 s）。
+4. 失败证据：本节 2 次运行**全部 exit 0、0 failed、0 ignored**，因此没有失败日志需要留档；
+   若后续出现失败，按约定原样保留日志并如实记录，不弱化断言、不把失败写成通过。
+5. 复现（预期值均为本节实测）：
+
+   ```sh
+   git checkout task/dd5db7555fb5
+   cargo clean                                                      # Removed 0 files
+   time cargo test --test v1_storage_acceptance --features failpoints # exit 0，11 passed，367 s（含编译）
+   ```
+
+---
+
+## 13. 返修子任务 3（第 3 步）：原任务最终验收的两条冻结命令重跑（任务分支 `task/dd5db7555fb5`）
+
+> 执行岗位：存储常规开发工程师。交接执行编号 `dd5db7555fb5`，恢复次数 0，监督轮次 2。
+> 起点提交 `1a44970`（`docs(v1): record rework step 2 …`），工作树起点 `git status --short` 为空。
+> 本节**只跑两条冻结命令并追加记录**：`src/`、`tests/`、`spec/`、`Cargo.toml` 一字未改，
+> 未操作 main、未推送、未读取凭据、未合并其他分支（本分支无接口变更需求，故未执行
+> `git merge dde9fa5`）。这是**原任务最终验收的重跑**，不是对第 1/2 步的替代。
+
+### 13.1 验证对象与环境
+
+| 项 | 值 |
+|---|---|
+| 分支 / HEAD | `task/dd5db7555fb5` / `1a44970`（本节仅追加文档） |
+| 工具链 | `cargo 1.100.1 (3acc79c0c 2026-11-05)`、`rustc 1.100.1 (20ddd0171 2026-11-25)` |
+| 系统 / 并行度 | `uname -mr` → `6.14.0-37-generic x86_64`，`nproc` = 28；与第 10–12 节同一台机器 |
+| 构建 profile | `[profile.release]` **未定义**（沿用 cargo 默认）；`[profile.dev]`/`[profile.test]` 为 `opt-level = 2`（`793d292` 引入，本轮未改） |
+| 工作区状态 | 起跑前 `target/` 不存在（无旧产物，等价刚签出）；两个 profile 各 14 行 `Compiling`（10 个依赖 + `geekdb`），即两次都是全新构建 |
+| 日志 | 原始 stdout/stderr 重定向到 `/tmp/qa-step3/*.log|*.time`；**未入库**，仓库工作树执行前后 `git status --short` 均为空 |
+
+### 13.2 冻结命令一：`cargo test --release --test v1_storage_acceptance`
+
+| 项 | 实测值（原文） |
+|---|---|
+| 编译阶段 | 14 行 `Compiling`，`Finished \`release\` profile [optimized] target(s) in 7.69s` |
+| 测试执行 | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 330.74s` |
+| 退出码 | **0** |
+| **含编译的总墙钟** | **339 s**（`date +%s` 差值；`/usr/bin/time -v`：`Elapsed (wall clock) time (h:mm:ss or m:ss): 5:38.44` = 338.44 s） |
+| 用例集合 | 10 个全 `ok`，无 `ignored`、无 `FAILED`：`acc_bulk_child`、`acc_r06_child`、`r04_recovery::acc_r04_child`、`r02_sql_quote_single_quotes_roundtrip_and_restart`、`r03_auto_checkpoint_keeps_wal_bounded`、`r04_recovery::r04_explicit_corruption_failures`、`r03_incremental_wal_checkpoint_and_reclaim`、`r06_lock_timeout_session_lifecycle_and_busy`、`r01_larger_than_memory_bounded_buffer_pool`、`r02_persistent_btree_indexes_and_reuse`（单例 >60 s 看门狗提示 1 条，最终 `ok`） |
+| 编译告警 | `\`geekdb\` (test "v1_storage_acceptance") generated 19 warnings`（与 10.2 同一批 dead-code / `non_upper_case_globals`，未新增、未压 lint） |
+| 进程峰值 RSS | `Maximum resident set size (kbytes): 413732`（`/usr/bin/time -v` 口径，**非** R01 判定依据；R01 判决仍取测试自报 `VmHWM` 断言，阈值 131072 KiB 未变） |
+
+对照第 10.2 节（同命令、release）：346.31 s / 348.85 s，10 passed；本节 330.74 s，10 passed，
+用例名逐条一致。第 12 节的 `opt-level = 2` 改动只作用于 `dev`/`test`，`release` 产物与
+第 10 节同构，用例数与结果**一致，无回归**。
+
+### 13.3 冻结命令二：`cargo test --test v1_recovery --features failpoints`
+
+| 项 | 实测值（原文） |
+|---|---|
+| 编译阶段 | 14 行 `Compiling`，`Finished \`test\` profile [optimized + debuginfo] target(s) in 6.54s`（`[profile.test]` 的 `opt-level = 2` 生效，`debug-assertions`/`overflow-checks` 保持开启） |
+| 测试执行 | `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 41.01s` |
+| 退出码 | **0** |
+| **含编译的总墙钟** | **48 s**（`date +%s` 差值；`/usr/bin/time -v`：`Elapsed (wall clock) time (h:mm:ss or m:ss): 0:47.57` = 47.57 s） |
+| 用例集合 | `acc_r04_child`、`r04_explicit_corruption_failures`、`r04_crash_boundary_recovery_matrix` 全 `ok`；R04 的 6 个 failpoint 边界 × ≥20 固定种子在本进程内实跑（无 `#[ignore]`、无跳过、无降种子） |
+| 编译告警 | `\`geekdb\` (test "v1_recovery") generated 1 warning`（`field \`pages\` is never read`，与 10.3 同一批） |
+| 进程峰值 RSS | `Maximum resident set size (kbytes): 762160`（`/usr/bin/time -v` 口径，非判定依据） |
+
+对照第 10.3 节（`[unoptimized + debuginfo]`）：47.83 s / 48.03 s，3 passed；本节用例执行
+41.01 s、含编译 48 s，用例集合与结果行一致。即 `opt-level = 2` 在保持 `debug-assertions` 与
+`overflow-checks` 的前提下**未改变**恢复验收的通过情况。
+
+### 13.4 判定
+
+| 冻结要求 | 实测 | 结论 |
+|---|---|---|
+| `cargo test --release --test v1_storage_acceptance` exit 0 | 0 | 满足 |
+| 该命令 10 passed / 0 failed / 0 ignored | `10 passed; 0 failed; 0 ignored`（原文） | 满足 |
+| `cargo test --test v1_recovery --features failpoints` exit 0 | 0 | 满足 |
+| 该命令 3 passed / 0 failed / 0 ignored | `3 passed; 0 failed; 0 ignored`（原文） | 满足 |
+| `793d292` 的 profile 改动未回归冻结验收 | release 10 例、test 3 例，与第 10 节完全一致；release profile 未改动 | 满足 |
+
+### 13.5 未断言之事与残留限制
+
+1. **本节不是“R01–R16 产品验收通过”的声明**：`spec/v1/acceptance-map.md`、
+   `spec/v1/independent-acceptance.md` 的状态列由控制器 / 编排器填写，本节未改动任何冻结文件，
+   冻结表状态保持原样（R01–R04/R06 未被本节标记为通过）。
+2. **R01 子进程载体仍与冻结字面入口不同**（`src/bin/v1_load.rs` 不存在，实际载体是测试
+   二进制自重执行的 `acc_bulk_child`），逐条论证见 [`v1-storage.md`](v1-storage.md) 第 11 节，
+   本轮未改动，仍待控制器裁决。
+3. **进程中断 ≠ 真实掉电**：R04 用 failpoint `abort()`，page cache 仍存活。
+4. 两条命令只覆盖 R01/R02/R03/R04/R06 的存储与恢复入口；R05、R07–R16 不在本任务范围，
+   `spec/PRODUCT_REQUIREMENTS_V1.md` 的 R01–R16 一条未删、未改号、未标记不适用、未降低阈值。
+5. **失败证据**：本节 2 次运行**全部 exit 0、0 failed、0 ignored**，没有失败日志需要留档；
+   若后续失败，按约定原样保留日志并如实记录，不弱化断言、不把失败写成通过。
+6. 计时依赖机器状态：本节 339 s（release 含编译）/ 48 s（test 含编译）是**本机实测**，
+   复验机器不同则数值会变，判定仍以退出码与用例数为准。
+7. 复现（预期值均为本节实测）：
+
+   ```sh
+   git checkout task/dd5db7555fb5
+   cargo test --release --test v1_storage_acceptance          # exit 0，10 passed / 0 failed / 0 ignored，≈339 s（含编译）
+   cargo test --test v1_recovery --features failpoints        # exit 0，3 passed / 0 failed / 0 ignored，≈48 s（含编译）
+   ```
