@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -45,20 +47,43 @@ pub struct ForeignKeyDef {
 }
 
 pub struct CatalogCache {
-    _private: (),
+    tables: BTreeMap<String, TableDef>,
+    index_owners: BTreeMap<String, String>,
 }
 
 impl CatalogCache {
+    /// Empty catalog. The on-disk read surface (`load`) and the DDL write
+    /// primitives below remain owned by task B1; this constructor plus
+    /// `insert_table` provide the schema-only read view that `binder::bind`
+    /// needs to resolve names/types (B3). It carries no row data, so binding
+    /// never depends on whether a table is populated.
+    pub fn new() -> CatalogCache {
+        CatalogCache { tables: BTreeMap::new(), index_owners: BTreeMap::new() }
+    }
+
+    /// Register a table (and the names of its indexes) in the read view.
+    pub fn insert_table(&mut self, def: TableDef) {
+        for index in &def.indexes {
+            self.index_owners.insert(index.name.clone(), def.name.clone());
+        }
+        self.tables.insert(def.name.clone(), def);
+    }
+
+    /// Index name -> owning table name (contract: index names are unique DB-wide).
+    pub fn index_owner(&self, index_name: &str) -> Option<&str> {
+        self.index_owners.get(index_name).map(|s| s.as_str())
+    }
+
     pub fn load(_pool: &SharedPool, _catalog_root: PageId) -> Result<CatalogCache> {
         todo!("B1: 扫描 catalog 树反序列化 TableDef;索引名全库唯一")
     }
 
-    pub fn get(&self, _name: &str) -> Option<&TableDef> {
-        todo!("B1")
+    pub fn get(&self, name: &str) -> Option<&TableDef> {
+        self.tables.get(name)
     }
 
     pub fn tables(&self) -> Vec<&TableDef> {
-        todo!("B1: 按表名升序")
+        self.tables.values().collect()
     }
 
     pub fn create_table(
