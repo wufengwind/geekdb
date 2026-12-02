@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::{DbError, Result};
+use crate::wal::failpoints;
 
 pub const PAGE_SIZE: usize = 4096;
 pub type PageId = u32;
@@ -340,6 +341,14 @@ impl Pager {
         resign_page(&mut page);
         self.file
             .seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))?;
+        if id != 0 && failpoints::is_active("v1_pager_mid_flush") {
+            // Simulate a torn page write during checkpoint/eviction. Page 0 is
+            // deliberately excluded: the recovery anchor must remain readable
+            // (wal-checkpoint.md step 1), while any torn non-meta page is
+            // redo-repaired from the WAL after the next open.
+            self.file.write_all(&page[..PAGE_SIZE / 2])?;
+            failpoints::crash("v1_pager_mid_flush");
+        }
         self.file.write_all(&page)?;
         let end_page = u64::from(id) + 1;
         if end_page > self.page_count {
