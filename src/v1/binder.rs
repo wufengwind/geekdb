@@ -495,7 +495,7 @@ impl<'a> Binder<'a> {
         let has_aggregate = projection.iter().any(contains_aggregate)
             || having.as_ref().is_some_and(contains_aggregate)
             || order_by.iter().any(|(expr, _)| contains_aggregate(expr));
-        if !group_by.is_empty() || has_aggregate {
+        if !group_by.is_empty() || has_aggregate || having.is_some() {
             for expr in &projection {
                 check_grouping(expr, &group_by, &scope)?;
             }
