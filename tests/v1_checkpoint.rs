@@ -343,6 +343,63 @@ fn checkpoint_then_recover_applies_post_checkpoint_tail() {
 }
 
 #[test]
+fn recover_rejects_out_of_range_freelist_count_mismatch() {
+    let dir = TempDir::new("recover-freelist-out-of-range");
+    let (mut pool, mut wal) = build_committed_db(dir.path(), ROW_COUNT);
+    run_checkpoint(&mut pool, &mut wal).unwrap();
+    drop(pool);
+    drop(wal);
+
+    let data_path = dir.path().join("data.gdb");
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let mut file = fs::OpenOptions::new().read(true).open(&data_path).unwrap();
+        let mut page0 = [0u8; PAGE_SIZE];
+        file.read_exact(&mut page0).unwrap();
+        let total_pages = u64::from_le_bytes(page0[56..64].try_into().unwrap());
+        assert!(total_pages >= 2, "suite requires page 1 to exist");
+        drop(file);
+
+        // page 1 becomes a free page whose next link points outside the file.
+        let mut page1 = [0u8; PAGE_SIZE];
+        page1[0] = 2; // PAGE_FREE
+        page1[16..20].copy_from_slice(&999u32.to_le_bytes());
+        let checksum = page_checksum(&page1);
+        page1[12..16].copy_from_slice(&checksum.to_le_bytes());
+
+        // page 0 claims a one-entry freelist but stamps the count as 5.
+        page0[32..36].copy_from_slice(&1u32.to_le_bytes()); // freelist_head
+        page0[36..40].copy_from_slice(&5u32.to_le_bytes()); // freelist_count
+        let checksum = page_checksum(&page0);
+        page0[12..16].copy_from_slice(&checksum.to_le_bytes());
+
+        let mut file = fs::OpenOptions::new().write(true).open(&data_path).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&page0).unwrap();
+        file.write_all(&page1).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    match recover(dir.path(), &test_config()) {
+        Err(DbError::PageCorrupted(_)) => {}
+        Err(other) => panic!("expected PageCorrupted, got {other:?}"),
+        Ok(_) => panic!("recover unexpectedly accepted a freelist_count mismatch"),
+    }
+
+    // The surviving count must not be silently written back over the stated
+    // corruption: recover has to fail rather than repair a lying count.
+    {
+        use std::io::Read;
+        let mut file = fs::File::open(&data_path).unwrap();
+        let mut page0 = [0u8; PAGE_SIZE];
+        file.read_exact(&mut page0).unwrap();
+        assert_eq!(u32::from_le_bytes(page0[32..36].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(page0[36..40].try_into().unwrap()), 5);
+    }
+}
+
+#[test]
 fn recover_truncates_uncommitted_allocation_tail() {
     let dir = TempDir::new("recover-truncate-tail");
     let (mut pool, mut wal) = build_committed_db(dir.path(), ROW_COUNT);

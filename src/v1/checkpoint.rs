@@ -132,7 +132,19 @@ fn validate_and_repair_freelist(pager: &mut Pager, meta: &mut Meta) -> Result<()
     if dropped_out_of_range {
         // Uncommitted allocation tails are legal residue: keep the valid
         // prefix, terminate it at the first out-of-range link, and adopt the
-        // corrected head/count in step 5.
+        // corrected head/count in step 5. Dropping an out-of-range entry is
+        // never a license to silently rewrite `freelist_count`; the durable
+        // count must already match the surviving prefix (storage-format.md
+        // 3.2 and wal-checkpoint.md step 4), otherwise the damage is reported
+        // as `PageCorrupted`.
+        if meta.freelist_count as u64 != valid.len() as u64 {
+            return Err(DbError::PageCorrupted(format!(
+                "freelist_count {} does not match the surviving chain length {} \
+                 after dropping out-of-range entries",
+                meta.freelist_count,
+                valid.len()
+            )));
+        }
         if let Some(&last) = valid.last() {
             let mut page = [0u8; PAGE_SIZE];
             pager.read_page(last, &mut page)?;
