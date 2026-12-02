@@ -1,8 +1,23 @@
-use crate::error::Result;
-use crate::v1::binder::{BoundStatement, OutputColumn};
-use crate::v1::planner::Plan;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
+use std::ops::Bound;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::error::{DbError, Result};
+use crate::v1::ast::{AggFunc, BinaryOp, JoinKind, UnaryOp};
+use crate::v1::binder::{BoundExpr, BoundKind, BoundQuery, BoundStatement, OutputColumn};
+use crate::v1::btree::{self, Cursor};
+use crate::v1::catalog_v1::{self, TableDef};
+use crate::v1::lock::SharedGuard;
+use crate::v1::pager::Meta;
+use crate::v1::planner::{self, IndexChoice, Plan};
+use crate::v1::session::Shared;
 use crate::v1::stats::ExecStats;
-use crate::Row;
+use crate::v1::undo::UndoLog;
+use crate::wal::TxnId;
+use crate::{Row, Value};
+use crate::value::DataType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutcomeKind {
@@ -32,37 +47,1503 @@ pub struct ExecOutcome {
     pub explain: Option<String>,
 }
 
+struct WriteContext {
+    owner: TxnId,
+    undo: UndoLog,
+}
+
+/// Resources needed by the frozen executor entry point. Sessions own transaction
+/// latches; the executor only receives the shared page/catalog kernel and, for a
+/// write, the current transaction's undo log.
 pub struct ExecContext {
-    _private: (),
+    shared: Arc<Shared>,
+    params: Vec<Value>,
+    write: Option<WriteContext>,
+}
+
+impl ExecContext {
+    #[allow(dead_code)]
+    pub(crate) fn read(shared: Arc<Shared>, params: Vec<Value>) -> ExecContext {
+        ExecContext { shared, params, write: None }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn write(
+        shared: Arc<Shared>,
+        params: Vec<Value>,
+        owner: TxnId,
+        undo: UndoLog,
+    ) -> ExecContext {
+        ExecContext {
+            shared,
+            params,
+            write: Some(WriteContext { owner, undo }),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take_undo(&mut self) -> Option<UndoLog> {
+        self.write.take().map(|write| write.undo)
+    }
 }
 
 pub fn execute(
-    _bound: &BoundStatement,
-    _plan: &Plan,
-    _ctx: &mut ExecContext,
+    bound: &BoundStatement,
+    plan: &Plan,
+    ctx: &mut ExecContext,
 ) -> Result<ExecOutcome> {
-    todo!("B5: 火山模型;写路径 约束→btree(undo)→索引维护;错误交 session 回滚")
+    match &bound.kind {
+        BoundKind::Query(query) => {
+            let columns = bound.output.clone();
+            let mut rows = stream_query(
+                query,
+                plan.clone(),
+                columns.clone(),
+                ctx.shared.clone(),
+                ctx.params.clone(),
+                None,
+            )?;
+            let mut output = Vec::new();
+            while let Some(row) = rows.next() {
+                output.push(row?);
+            }
+            let stats = rows.stats();
+            Ok(ExecOutcome {
+                kind: OutcomeKind::Select,
+                columns,
+                rows: output,
+                affected: 0,
+                stats,
+                explain: None,
+            })
+        }
+        BoundKind::Explain(_) => Ok(ExecOutcome {
+            kind: OutcomeKind::Explain,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected: 0,
+            stats: ExecStats::default(),
+            explain: Some(planner::explain(plan)),
+        }),
+        BoundKind::Insert { .. }
+        | BoundKind::Update { .. }
+        | BoundKind::Delete { .. }
+        | BoundKind::CreateTable(_)
+        | BoundKind::DropTable { .. }
+        | BoundKind::CreateIndex { .. }
+        | BoundKind::DropIndex { .. } => {
+            let write = ctx.write.as_mut().ok_or_else(|| {
+                DbError::InvalidOperation("a write statement requires an active write transaction".into())
+            })?;
+            execute_write(
+                bound,
+                ctx.shared.clone(),
+                &ctx.params,
+                write.owner,
+                &mut write.undo,
+            )
+        }
+        BoundKind::Begin
+        | BoundKind::BeginRead
+        | BoundKind::Commit
+        | BoundKind::Rollback
+        | BoundKind::Checkpoint => Err(DbError::InvalidOperation(
+            "transaction control statements must be executed by Session".into(),
+        )),
+    }
 }
 
 pub struct Rows<'s> {
-    _private: (),
-    _marker: std::marker::PhantomData<&'s mut ()>,
+    operator: Option<Operator>,
+    columns: Vec<OutputColumn>,
+    stats: Arc<Mutex<ExecStats>>,
+    guard: Option<SharedGuard>,
+    finished: bool,
+    _marker: PhantomData<&'s mut ()>,
+}
+
+impl Rows<'_> {
+    fn finish(&mut self) {
+        self.finished = true;
+        self.operator.take();
+        self.guard.take();
+    }
+
+    pub fn columns(&self) -> &[OutputColumn] {
+        &self.columns
+    }
+
+    pub fn stats(&self) -> ExecStats {
+        *lock_unpoisoned(&self.stats)
+    }
 }
 
 impl Iterator for Rows<'_> {
     type Item = Result<Row>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        todo!("B5: 逐行拉取,不预先物化")
+        if self.finished {
+            return None;
+        }
+        let result = self
+            .operator
+            .as_mut()
+            .expect("active Rows has an operator")
+            .next();
+        match result {
+            Ok(Some(row)) => {
+                lock_unpoisoned(&self.stats).rows_returned += 1;
+                Some(Ok(row.values))
+            }
+            Ok(None) => {
+                self.finish();
+                None
+            }
+            Err(error) => {
+                self.finish();
+                Some(Err(error))
+            }
+        }
     }
 }
 
-impl Rows<'_> {
-    pub fn columns(&self) -> &[OutputColumn] {
-        todo!("B5")
+impl Drop for Rows<'_> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+#[derive(Clone)]
+struct EvalRow {
+    /// Values emitted by the current relational operator.
+    values: Vec<Value>,
+    /// Original FROM/JOIN columns, retained for ORDER BY after projection.
+    source: Arc<Vec<Value>>,
+    group: Option<Arc<GroupResult>>,
+}
+
+impl EvalRow {
+    fn new(row: Vec<Value>) -> EvalRow {
+        EvalRow {
+            values: row.clone(),
+            source: Arc::new(row),
+            group: None,
+        }
     }
 
-    pub fn stats(&self) -> ExecStats {
-        todo!("B5: 耗尽或丢弃后为最终值")
+    fn nulls(value_width: usize, source_width: usize) -> EvalRow {
+        EvalRow {
+            values: vec![Value::Null; value_width],
+            source: Arc::new(vec![Value::Null; source_width]),
+            group: None,
+        }
     }
+
+    fn join(left: &EvalRow, right: &EvalRow) -> EvalRow {
+        let mut values = Vec::with_capacity(left.values.len() + right.values.len());
+        values.extend_from_slice(&left.values);
+        values.extend_from_slice(&right.values);
+        let mut source = Vec::with_capacity(left.source.len() + right.source.len());
+        source.extend_from_slice(&left.source);
+        source.extend_from_slice(&right.source);
+        EvalRow {
+            values,
+            source: Arc::new(source),
+            group: None,
+        }
+    }
+}
+
+struct GroupResult {
+    aggregates: Vec<(BoundExpr, Value)>,
+}
+
+type SharedStats = Arc<Mutex<ExecStats>>;
+
+struct QueryRuntime {
+    shared: Arc<Shared>,
+    params: Vec<Value>,
+    /// Flattened source offsets used by BoundExpr::Column(source, index).
+    offsets: Vec<usize>,
+    subqueries: Vec<Vec<Row>>,
+    stats: SharedStats,
+}
+
+impl QueryRuntime {
+    fn new(
+        shared: Arc<Shared>,
+        params: Vec<Value>,
+        query: &BoundQuery,
+        stats: SharedStats,
+    ) -> Result<QueryRuntime> {
+        let subqueries = materialize_subqueries(&query.subqueries, &shared, &params, &stats)?;
+        let offsets = source_offsets(query, &shared)?;
+        Ok(QueryRuntime {
+            shared,
+            params,
+            offsets,
+            subqueries,
+            stats,
+        })
+    }
+
+    fn for_write(
+        shared: Arc<Shared>,
+        params: Vec<Value>,
+        subqueries: &[BoundQuery],
+        stats: SharedStats,
+    ) -> Result<QueryRuntime> {
+        let subqueries = materialize_subqueries(subqueries, &shared, &params, &stats)?;
+        Ok(QueryRuntime {
+            shared,
+            params,
+            offsets: vec![0],
+            subqueries,
+            stats,
+        })
+    }
+
+    fn expression(
+        &self,
+        expr: &BoundExpr,
+        row: &EvalRow,
+    ) -> Result<Value> {
+        eval_expr(expr, row, self)
+    }
+}
+
+pub(crate) fn stream_query<'s>(
+    query: &BoundQuery,
+    plan: Plan,
+    columns: Vec<OutputColumn>,
+    shared: Arc<Shared>,
+    params: Vec<Value>,
+    guard: Option<SharedGuard>,
+) -> Result<Rows<'s>> {
+    let stats = Arc::new(Mutex::new(ExecStats::default()));
+    let runtime = Arc::new(QueryRuntime::new(
+        shared,
+        params,
+        query,
+        stats.clone(),
+    )?);
+    let operator = Operator::new(plan, runtime)?;
+    Ok(Rows {
+        operator: Some(operator),
+        columns,
+        stats,
+        guard,
+        finished: false,
+        _marker: PhantomData,
+    })
+}
+
+pub(crate) fn make_plan(
+    query: &BoundQuery,
+    shared: &Shared,
+    params: &[Value],
+) -> Result<Plan> {
+    let catalog = lock_unpoisoned(&shared.catalog);
+    planner::plan_query(query, &catalog, params)
+}
+
+fn materialize_subqueries(
+    queries: &[BoundQuery],
+    shared: &Arc<Shared>,
+    params: &[Value],
+    stats: &SharedStats,
+) -> Result<Vec<Vec<Row>>> {
+    let mut result = Vec::with_capacity(queries.len());
+    for query in queries {
+        let plan = make_plan(query, shared, params)?;
+        let runtime = Arc::new(QueryRuntime::new(
+            shared.clone(),
+            params.to_vec(),
+            query,
+            stats.clone(),
+        )?);
+        let mut operator = Operator::new(plan, runtime)?;
+        let mut rows = Vec::new();
+        while let Some(row) = operator.next()? {
+            rows.push(row.values);
+        }
+        result.push(rows);
+    }
+    Ok(result)
+}
+
+fn source_offsets(query: &BoundQuery, shared: &Shared) -> Result<Vec<usize>> {
+    let catalog = lock_unpoisoned(&shared.catalog);
+    let mut offsets = Vec::with_capacity(query.sources.len());
+    let mut width = 0usize;
+    for source in &query.sources {
+        offsets.push(width);
+        let table = catalog
+            .get(&source.table)
+            .ok_or_else(|| DbError::UnknownTable(source.table.clone()))?;
+        width = width
+            .checked_add(table.columns.len())
+            .ok_or_else(|| DbError::ResourceLimit("query source width overflow".into()))?;
+    }
+    Ok(offsets)
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Clone, Copy)]
+struct Width {
+    values: usize,
+    source: usize,
+}
+
+fn plan_width(plan: &Plan, shared: &Shared) -> Result<Width> {
+    match plan {
+        Plan::Scan { table, .. } | Plan::IndexScan { table, .. } => {
+            let width = lock_unpoisoned(&shared.catalog)
+                .get(table)
+                .ok_or_else(|| DbError::UnknownTable(table.clone()))?
+                .columns
+                .len();
+            Ok(Width { values: width, source: width })
+        }
+        Plan::Filter { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Aggregate { input, .. }
+        | Plan::Distinct { input }
+        | Plan::Limit { input, .. } => plan_width(input, shared),
+        Plan::Project { input, exprs } => Ok(Width {
+            values: exprs.len(),
+            source: plan_width(input, shared)?.source,
+        }),
+        Plan::Join { left, right, .. } => {
+            let left = plan_width(left, shared)?;
+            let right = plan_width(right, shared)?;
+            Ok(Width {
+                values: left.values + right.values,
+                source: left.source + right.source,
+            })
+        }
+    }
+}
+
+enum Operator {
+    Scan(ScanOperator),
+    IndexScan(IndexScanOperator),
+    Filter {
+        input: Box<Operator>,
+        predicate: BoundExpr,
+        runtime: Arc<QueryRuntime>,
+    },
+    Project {
+        input: Box<Operator>,
+        exprs: Vec<BoundExpr>,
+        runtime: Arc<QueryRuntime>,
+    },
+    Join(JoinOperator),
+    Sort(SortOperator),
+    Aggregate(AggregateOperator),
+    Distinct {
+        input: Box<Operator>,
+        seen: HashSet<Vec<Value>>,
+    },
+    Limit {
+        input: Box<Operator>,
+        limit: u64,
+        offset: u64,
+        skipped: u64,
+        returned: u64,
+    },
+}
+
+impl Operator {
+    fn new(plan: Plan, runtime: Arc<QueryRuntime>) -> Result<Operator> {
+        match plan {
+            Plan::Scan { table, .. } => {
+                ScanOperator::new(table, runtime).map(Operator::Scan)
+            }
+            Plan::IndexScan { table, index, range, .. } => {
+                IndexScanOperator::new(table, index, range, runtime).map(Operator::IndexScan)
+            }
+            Plan::Filter { input, predicate } => Ok(Operator::Filter {
+                input: Box::new(Operator::new(*input, runtime.clone())?),
+                predicate,
+                runtime,
+            }),
+            Plan::Project { input, exprs } => Ok(Operator::Project {
+                input: Box::new(Operator::new(*input, runtime.clone())?),
+                exprs,
+                runtime,
+            }),
+            Plan::Join { kind, left, right, on } => {
+                let right_width = plan_width(&right, &runtime.shared)?;
+                Ok(Operator::Join(JoinOperator {
+                    kind,
+                    left: Box::new(Operator::new(*left, runtime.clone())?),
+                    right_plan: *right,
+                    right: None,
+                    current_left: None,
+                    matched: false,
+                    on,
+                    right_width,
+                    runtime,
+                }))
+            }
+            Plan::Sort { input, keys } => Ok(Operator::Sort(SortOperator {
+                input: Some(Box::new(Operator::new(*input, runtime.clone())?)),
+                keys,
+                rows: None,
+                done: false,
+                runtime,
+            })),
+            Plan::Aggregate { input, group_by, aggs, having } => {
+                let input_width = plan_width(&input, &runtime.shared)?;
+                Ok(Operator::Aggregate(AggregateOperator {
+                    input: Some(Box::new(Operator::new(*input, runtime.clone())?)),
+                    group_by,
+                    aggs,
+                    having,
+                    input_width,
+                    rows: None,
+                    done: false,
+                    runtime,
+                }))
+            }
+            Plan::Distinct { input } => Ok(Operator::Distinct {
+                input: Box::new(Operator::new(*input, runtime)?),
+                seen: HashSet::new(),
+            }),
+            Plan::Limit { input, limit, offset } => Ok(Operator::Limit {
+                input: Box::new(Operator::new(*input, runtime)?),
+                limit,
+                offset,
+                skipped: 0,
+                returned: 0,
+            }),
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<EvalRow>> {
+        match self {
+            Operator::Scan(scan) => scan.next(),
+            Operator::IndexScan(scan) => scan.next(),
+            Operator::Filter { input, predicate, runtime } => {
+                while let Some(row) = input.next()? {
+                    if is_true(&runtime.expression(predicate, &row)?) {
+                        return Ok(Some(row));
+                    }
+                }
+                Ok(None)
+            }
+            Operator::Project { input, exprs, runtime } => {
+                let Some(mut row) = input.next()? else {
+                    return Ok(None);
+                };
+                let mut projected = Vec::with_capacity(exprs.len());
+                for expr in exprs {
+                    projected.push(runtime.expression(expr, &row)?);
+                }
+                row.values = projected;
+                Ok(Some(row))
+            }
+            Operator::Join(join) => join.next(),
+            Operator::Sort(sort) => sort.next(),
+            Operator::Aggregate(aggregate) => aggregate.next(),
+            Operator::Distinct { input, seen } => {
+                while let Some(row) = input.next()? {
+                    if seen.insert(row.values.clone()) {
+                        return Ok(Some(row));
+                    }
+                }
+                Ok(None)
+            }
+            Operator::Limit {
+                input,
+                limit,
+                offset,
+                skipped,
+                returned,
+            } => {
+                if *returned >= *limit {
+                    return Ok(None);
+                }
+                while *skipped < *offset {
+                    if input.next()?.is_none() {
+                        return Ok(None);
+                    }
+                    *skipped += 1;
+                }
+                let Some(row) = input.next()? else {
+                    return Ok(None);
+                };
+                *returned += 1;
+                Ok(Some(row))
+            }
+        }
+    }
+}
+
+struct ScanOperator {
+    def: TableDef,
+    cursor: Cursor,
+    runtime: Arc<QueryRuntime>,
+}
+
+impl ScanOperator {
+    fn new(table: String, runtime: Arc<QueryRuntime>) -> Result<ScanOperator> {
+        let def = lock_unpoisoned(&runtime.shared.catalog)
+            .get(&table)
+            .cloned()
+            .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+        let cursor = {
+            let mut stats = lock_unpoisoned(&runtime.stats);
+            btree::range(
+                &runtime.shared.pool,
+                def.row_root,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                &mut stats,
+            )?
+        };
+        Ok(ScanOperator { def, cursor, runtime })
+    }
+
+    fn next(&mut self) -> Result<Option<EvalRow>> {
+        let next = {
+            let mut stats = lock_unpoisoned(&self.runtime.stats);
+            self.cursor.next(&mut stats)?
+        };
+        let Some((_, value)) = next else {
+            return Ok(None);
+        };
+        lock_unpoisoned(&self.runtime.stats).rows_visited += 1;
+        let row = catalog_v1::decode_row(&self.def, &value)?;
+        Ok(Some(EvalRow::new(row)))
+    }
+}
+
+struct IndexScanOperator {
+    def: TableDef,
+    index: IndexChoice,
+    prefix: Vec<u8>,
+    cursor: Cursor,
+    runtime: Arc<QueryRuntime>,
+}
+
+impl IndexScanOperator {
+    fn new(
+        table: String,
+        index: IndexChoice,
+        range: planner::KeyRange,
+        runtime: Arc<QueryRuntime>,
+    ) -> Result<IndexScanOperator> {
+        let def = lock_unpoisoned(&runtime.shared.catalog)
+            .get(&table)
+            .cloned()
+            .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+        let root = match &index {
+            IndexChoice::PrimaryKey => def.row_root,
+            IndexChoice::Secondary(name) => def
+                .indexes
+                .iter()
+                .find(|candidate| candidate.name == *name)
+                .ok_or_else(|| DbError::UnknownIndex(name.clone()))?
+                .root,
+        };
+        let prefix = match (&index, &range.start) {
+            (IndexChoice::Secondary(name), Bound::Included(prefix) | Bound::Excluded(prefix))
+                if def.indexes.iter().any(|candidate| {
+                    candidate.name == *name && !candidate.unique
+                }) => prefix.clone(),
+            _ => Vec::new(),
+        };
+        let cursor = {
+            let mut stats = lock_unpoisoned(&runtime.stats);
+            btree::range(
+                &runtime.shared.pool,
+                root,
+                range.start,
+                range.end,
+                &mut stats,
+            )?
+        };
+        Ok(IndexScanOperator {
+            def,
+            index,
+            prefix,
+            cursor,
+            runtime,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<EvalRow>> {
+        loop {
+            let next = {
+                let mut stats = lock_unpoisoned(&self.runtime.stats);
+                self.cursor.next(&mut stats)?
+            };
+            let Some((index_key, value)) = next else {
+                return Ok(None);
+            };
+            lock_unpoisoned(&self.runtime.stats).rows_visited += 1;
+
+            let value = match &self.index {
+                IndexChoice::PrimaryKey => value,
+                IndexChoice::Secondary(name) => {
+                    let unique = self
+                        .def
+                        .indexes
+                        .iter()
+                        .find(|candidate| candidate.name == *name)
+                        .ok_or_else(|| DbError::UnknownIndex(name.clone()))?
+                        .unique;
+                    let row_key = if unique {
+                        value
+                    } else {
+                        if self.prefix.is_empty()
+                            || index_key.len() <= self.prefix.len()
+                            || !index_key.starts_with(&self.prefix)
+                        {
+                            return Err(DbError::PageCorrupted(format!(
+                                "index {name}: malformed non-unique key"
+                            )));
+                        }
+                        let suffix = &index_key[self.prefix.len()..];
+                        // TEXT escapes an embedded NUL as 00 FF. Consequently
+                        // encode('a') is a byte prefix of encode('a\\0b').
+                        // The latter also lies in the former's lexical range,
+                        // but FF cannot begin a row key and marks a non-match.
+                        if suffix.first() == Some(&0xFF) {
+                            continue;
+                        }
+                        suffix.to_vec()
+                    };
+                    if row_key.is_empty() {
+                        return Err(DbError::PageCorrupted(format!(
+                            "index {name}: entry has an empty row key"
+                        )));
+                    }
+                    let mut stats = lock_unpoisoned(&self.runtime.stats);
+                    let mut pool = self.runtime.shared.pool_guard();
+                    btree::search(&mut pool, self.def.row_root, &row_key, &mut stats)?
+                        .ok_or_else(|| {
+                            DbError::PageCorrupted(format!(
+                                "index {name}: dangling row reference"
+                            ))
+                        })?
+                }
+            };
+            let row = catalog_v1::decode_row(&self.def, &value)?;
+            return Ok(Some(EvalRow::new(row)));
+        }
+    }
+}
+
+struct JoinOperator {
+    kind: JoinKind,
+    left: Box<Operator>,
+    right_plan: Plan,
+    right: Option<Box<Operator>>,
+    current_left: Option<EvalRow>,
+    matched: bool,
+    on: BoundExpr,
+    right_width: Width,
+    runtime: Arc<QueryRuntime>,
+}
+
+impl JoinOperator {
+    fn next(&mut self) -> Result<Option<EvalRow>> {
+        loop {
+            if self.current_left.is_none() {
+                let Some(left) = self.left.next()? else {
+                    return Ok(None);
+                };
+                self.current_left = Some(left);
+                self.matched = false;
+                self.right = Some(Box::new(Operator::new(
+                    self.right_plan.clone(),
+                    self.runtime.clone(),
+                )?));
+            }
+
+            let right_result = self
+                .right
+                .as_mut()
+                .expect("a current left row has a right input")
+                .next()?;
+            if let Some(right) = right_result {
+                let left = self.current_left.as_ref().expect("left row present");
+                let joined = EvalRow::join(left, &right);
+                lock_unpoisoned(&self.runtime.stats).rows_visited += 1;
+                if is_true(&self.runtime.expression(&self.on, &joined)?) {
+                    self.matched = true;
+                    return Ok(Some(joined));
+                }
+                continue;
+            }
+
+            let left = self.current_left.take().expect("left row present");
+            self.right.take();
+            if self.kind == JoinKind::Left && !self.matched {
+                let null_right = EvalRow::nulls(self.right_width.values, self.right_width.source);
+                return Ok(Some(EvalRow::join(&left, &null_right)));
+            }
+        }
+    }
+}
+
+struct SortOperator {
+    input: Option<Box<Operator>>,
+    keys: Vec<(BoundExpr, bool)>,
+    rows: Option<std::vec::IntoIter<EvalRow>>,
+    done: bool,
+    runtime: Arc<QueryRuntime>,
+}
+
+impl SortOperator {
+    fn next(&mut self) -> Result<Option<EvalRow>> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.rows.is_none() {
+            let result = self.materialize();
+            match result {
+                Ok(rows) => self.rows = Some(rows),
+                Err(error) => {
+                    self.done = true;
+                    self.input.take();
+                    return Err(error);
+                }
+            }
+        }
+        let next = self.rows.as_mut().and_then(Iterator::next);
+        if next.is_none() {
+            self.done = true;
+        }
+        Ok(next)
+    }
+
+    fn materialize(&mut self) -> Result<std::vec::IntoIter<EvalRow>> {
+        let mut input = self.input.take().expect("sort input is materialized once");
+        let mut rows = Vec::new();
+        while let Some(row) = input.next()? {
+            let mut keys = Vec::with_capacity(self.keys.len());
+            for (expr, _) in &self.keys {
+                keys.push(self.runtime.expression(expr, &row)?);
+            }
+            rows.push((row, keys));
+        }
+        rows.sort_by(|(_, left), (_, right)| {
+            for ((_, descending), (left, right)) in self
+                .keys
+                .iter()
+                .zip(left.iter().zip(right.iter()))
+            {
+                let ordering = total_order(left, right);
+                let ordering = if *descending { ordering.reverse() } else { ordering };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            Ordering::Equal
+        });
+        Ok(rows
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>()
+            .into_iter())
+    }
+}
+
+struct AggregateOperator {
+    input: Option<Box<Operator>>,
+    group_by: Vec<BoundExpr>,
+    aggs: Vec<planner::AggSpec>,
+    having: Option<BoundExpr>,
+    input_width: Width,
+    rows: Option<std::vec::IntoIter<EvalRow>>,
+    done: bool,
+    runtime: Arc<QueryRuntime>,
+}
+
+struct GroupAccum {
+    row: EvalRow,
+    states: Vec<AggAccum>,
+}
+
+struct AggAccum {
+    spec: planner::AggSpec,
+    seen: HashSet<Value>,
+    count: u64,
+    sum: Option<i64>,
+    extreme: Option<Value>,
+}
+
+impl AggAccum {
+    fn new(spec: planner::AggSpec) -> AggAccum {
+        AggAccum {
+            spec,
+            seen: HashSet::new(),
+            count: 0,
+            sum: None,
+            extreme: None,
+        }
+    }
+
+    fn update(&mut self, row: &EvalRow, runtime: &QueryRuntime) -> Result<()> {
+        let value = match &self.spec.arg {
+            Some(arg) => Some(runtime.expression(arg, row)?),
+            None => None,
+        };
+        if self.spec.distinct {
+            if let Some(value) = &value {
+                if value.is_null() {
+                    return Ok(());
+                }
+                if !self.seen.insert(value.clone()) {
+                    return Ok(());
+                }
+            }
+        }
+        match self.spec.func {
+            AggFunc::Count => {
+                if value.as_ref().is_none_or(|value| !value.is_null()) {
+                    self.count = self.count.checked_add(1).ok_or_else(|| {
+                        DbError::NumericOverflow("COUNT overflow".into())
+                    })?;
+                }
+            }
+            AggFunc::Sum | AggFunc::Avg => {
+                let Some(value) = value else {
+                    return Err(DbError::InvalidOperation(
+                        "SUM/AVG requires an expression".into(),
+                    ));
+                };
+                if value.is_null() {
+                    return Ok(());
+                }
+                let Value::BigInt(value) = value else {
+                    return Err(DbError::TypeMismatch {
+                        expected: DataType::BigInt,
+                        found: value.data_type().expect("non-NULL has a type"),
+                    });
+                };
+                self.sum = Some(
+                    self.sum
+                        .unwrap_or(0)
+                        .checked_add(value)
+                        .ok_or_else(|| DbError::NumericOverflow("SUM overflow".into()))?,
+                );
+                self.count = self.count.checked_add(1).ok_or_else(|| {
+                    DbError::NumericOverflow("AVG count overflow".into())
+                })?;
+            }
+            AggFunc::Min | AggFunc::Max => {
+                let Some(value) = value else {
+                    return Err(DbError::InvalidOperation(
+                        "MIN/MAX requires an expression".into(),
+                    ));
+                };
+                if value.is_null() {
+                    return Ok(());
+                }
+                let replace = match (&self.extreme, self.spec.func) {
+                    (None, _) => true,
+                    (Some(current), AggFunc::Min) => total_order(&value, current).is_lt(),
+                    (Some(current), AggFunc::Max) => total_order(&value, current).is_gt(),
+                    _ => false,
+                };
+                if replace {
+                    self.extreme = Some(value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value> {
+        let value = match self.spec.func {
+            AggFunc::Count => Value::BigInt(i64::try_from(self.count).map_err(|_| {
+                DbError::NumericOverflow("COUNT result exceeds BIGINT".into())
+            })?),
+            AggFunc::Sum => self.sum.map_or(Value::Null, Value::BigInt),
+            AggFunc::Avg => {
+                if self.count == 0 {
+                    Value::Null
+                } else {
+                    let count = i64::try_from(self.count).map_err(|_| {
+                        DbError::NumericOverflow("AVG count exceeds BIGINT".into())
+                    })?;
+                    let sum = self.sum.unwrap_or(0);
+                    Value::BigInt(sum.checked_div(count).ok_or_else(|| {
+                        DbError::NumericOverflow("AVG overflow".into())
+                    })?)
+                }
+            }
+            AggFunc::Min | AggFunc::Max => self.extreme.unwrap_or(Value::Null),
+        };
+        Ok(value)
+    }
+}
+
+impl AggregateOperator {
+    fn next(&mut self) -> Result<Option<EvalRow>> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.rows.is_none() {
+            match self.materialize() {
+                Ok(rows) => self.rows = Some(rows),
+                Err(error) => {
+                    self.done = true;
+                    self.input.take();
+                    return Err(error);
+                }
+            }
+        }
+        let next = self.rows.as_mut().and_then(Iterator::next);
+        if next.is_none() {
+            self.done = true;
+        }
+        Ok(next)
+    }
+
+    fn materialize(&mut self) -> Result<std::vec::IntoIter<EvalRow>> {
+        let mut input = self
+            .input
+            .take()
+            .expect("aggregate input is materialized once");
+        let mut groups: Vec<GroupAccum> = Vec::new();
+        let mut positions: HashMap<Vec<Value>, usize> = HashMap::new();
+        while let Some(row) = input.next()? {
+            let mut key = Vec::with_capacity(self.group_by.len());
+            for expr in &self.group_by {
+                key.push(self.runtime.expression(expr, &row)?);
+            }
+            let position = match positions.get(&key) {
+                Some(position) => *position,
+                None => {
+                    let position = groups.len();
+                    positions.insert(key, position);
+                    groups.push(GroupAccum {
+                        row: row.clone(),
+                        states: self.aggs.iter().cloned().map(AggAccum::new).collect(),
+                    });
+                    position
+                }
+            };
+            for state in &mut groups[position].states {
+                state.update(&row, &self.runtime)?;
+            }
+        }
+        if groups.is_empty() && self.group_by.is_empty() {
+            groups.push(GroupAccum {
+                row: EvalRow::nulls(self.input_width.values, self.input_width.source),
+                states: self.aggs.iter().cloned().map(AggAccum::new).collect(),
+            });
+        }
+
+        let mut output = Vec::new();
+        for group in groups {
+            let mut values = Vec::with_capacity(group.states.len());
+            for state in group.states {
+                let spec = state.spec.clone();
+                let value = state.finish()?;
+                values.push((
+                    BoundExpr::Aggregate {
+                        func: spec.func,
+                        arg: spec.arg.map(Box::new),
+                        distinct: spec.distinct,
+                    },
+                    value,
+                ));
+            }
+            let mut row = group.row;
+            row.group = Some(Arc::new(GroupResult { aggregates: values }));
+            if let Some(having) = &self.having {
+                if !is_true(&self.runtime.expression(having, &row)?) {
+                    continue;
+                }
+            }
+            output.push(row);
+        }
+        Ok(output.into_iter())
+    }
+}
+
+pub(crate) fn execute_write(
+    bound: &BoundStatement,
+    shared: Arc<Shared>,
+    params: &[Value],
+    owner: TxnId,
+    undo: &mut UndoLog,
+) -> Result<ExecOutcome> {
+    let stats = Arc::new(Mutex::new(ExecStats::default()));
+    let (kind, affected) = match &bound.kind {
+        BoundKind::Insert { table, columns, rows } => {
+            let runtime = QueryRuntime::for_write(shared.clone(), params.to_vec(), &[], stats.clone())?;
+            let empty = EvalRow::new(Vec::new());
+            let mut catalog = lock_unpoisoned(&shared.catalog);
+            let mut affected = 0u64;
+            for values in rows {
+                let table_def = catalog
+                    .get(table)
+                    .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+                let mut row = vec![Value::Null; table_def.columns.len()];
+                for (position, expr) in values.iter().enumerate() {
+                    let column = *columns.get(position).ok_or_else(|| {
+                        DbError::Internal("INSERT column/value arity mismatch".into())
+                    })?;
+                    let slot = row.get_mut(column).ok_or_else(|| {
+                        DbError::UnknownColumn(format!("{table}.column#{column}"))
+                    })?;
+                    *slot = runtime.expression(expr, &empty)?;
+                }
+                let mut pool = shared.pool_guard();
+                catalog.insert_row(&mut pool, table, row, owner, undo)?;
+                affected += 1;
+            }
+            (OutcomeKind::Insert, affected)
+        }
+        BoundKind::Update { table, assignments, filter, subqueries } => {
+            let runtime = QueryRuntime::for_write(
+                shared.clone(),
+                params.to_vec(),
+                subqueries,
+                stats.clone(),
+            )?;
+            let mut catalog = lock_unpoisoned(&shared.catalog);
+            let def = catalog
+                .get(table)
+                .cloned()
+                .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+            let mut cursor = {
+                let mut statement_stats = lock_unpoisoned(&stats);
+                btree::range(
+                    &shared.pool,
+                    def.row_root,
+                    Bound::Unbounded,
+                    Bound::Unbounded,
+                    &mut statement_stats,
+                )?
+            };
+            let mut changes = Vec::new();
+            loop {
+                let next = {
+                    let mut statement_stats = lock_unpoisoned(&stats);
+                    cursor.next(&mut statement_stats)?
+                };
+                let Some((key, value)) = next else {
+                    break;
+                };
+                lock_unpoisoned(&stats).rows_visited += 1;
+                let old_row = catalog_v1::decode_row(&def, &value)?;
+                let eval_row = EvalRow::new(old_row.clone());
+                if let Some(predicate) = filter {
+                    if !is_true(&runtime.expression(predicate, &eval_row)?) {
+                        continue;
+                    }
+                }
+                let mut new_row = old_row;
+                for (column, expr) in assignments {
+                    let value = runtime.expression(expr, &eval_row)?;
+                    let slot = new_row.get_mut(*column).ok_or_else(|| {
+                        DbError::UnknownColumn(format!("{table}.column#{column}"))
+                    })?;
+                    *slot = value;
+                }
+                changes.push((key, new_row));
+            }
+            let affected = changes.len() as u64;
+            for (key, row) in changes {
+                let mut pool = shared.pool_guard();
+                catalog.update_row(&mut pool, table, &key, row, owner, undo)?;
+            }
+            (OutcomeKind::Update, affected)
+        }
+        BoundKind::Delete { table, filter, subqueries } => {
+            let runtime = QueryRuntime::for_write(
+                shared.clone(),
+                params.to_vec(),
+                subqueries,
+                stats.clone(),
+            )?;
+            let mut catalog = lock_unpoisoned(&shared.catalog);
+            let def = catalog
+                .get(table)
+                .cloned()
+                .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+            let mut cursor = {
+                let mut statement_stats = lock_unpoisoned(&stats);
+                btree::range(
+                    &shared.pool,
+                    def.row_root,
+                    Bound::Unbounded,
+                    Bound::Unbounded,
+                    &mut statement_stats,
+                )?
+            };
+            let mut keys = Vec::new();
+            loop {
+                let next = {
+                    let mut statement_stats = lock_unpoisoned(&stats);
+                    cursor.next(&mut statement_stats)?
+                };
+                let Some((key, value)) = next else {
+                    break;
+                };
+                lock_unpoisoned(&stats).rows_visited += 1;
+                let row = catalog_v1::decode_row(&def, &value)?;
+                if let Some(predicate) = filter {
+                    if !is_true(&runtime.expression(predicate, &EvalRow::new(row))?) {
+                        continue;
+                    }
+                }
+                keys.push(key);
+            }
+            let mut affected = 0u64;
+            for key in keys {
+                let mut pool = shared.pool_guard();
+                if catalog.delete_row(&mut pool, table, &key, owner, undo)? {
+                    affected += 1;
+                }
+            }
+            (OutcomeKind::Delete, affected)
+        }
+        BoundKind::CreateTable(def) => {
+            let mut catalog = lock_unpoisoned(&shared.catalog);
+            let mut pool = shared.pool_guard();
+            let mut meta = Meta::new();
+            catalog.create_table(&mut pool, &mut meta, def.clone(), owner, undo)?;
+            (OutcomeKind::CreateTable, 0)
+        }
+        BoundKind::DropTable { table } => {
+            let mut catalog = lock_unpoisoned(&shared.catalog);
+            let mut pool = shared.pool_guard();
+            let mut meta = Meta::new();
+            catalog.drop_table(&mut pool, &mut meta, table, owner, undo)?;
+            (OutcomeKind::DropTable, 0)
+        }
+        BoundKind::CreateIndex { name, table, column, unique } => {
+            let mut catalog = lock_unpoisoned(&shared.catalog);
+            let mut pool = shared.pool_guard();
+            let mut meta = Meta::new();
+            catalog.create_index(
+                &mut pool,
+                &mut meta,
+                name,
+                table,
+                *column,
+                *unique,
+                owner,
+                undo,
+            )?;
+            (OutcomeKind::CreateIndex, 0)
+        }
+        BoundKind::DropIndex { name } => {
+            let mut catalog = lock_unpoisoned(&shared.catalog);
+            let mut pool = shared.pool_guard();
+            let mut meta = Meta::new();
+            catalog.drop_index(&mut pool, &mut meta, name, owner, undo)?;
+            (OutcomeKind::DropIndex, 0)
+        }
+        _ => {
+            return Err(DbError::InvalidOperation(
+                "statement is not a write operation".into(),
+            ));
+        }
+    };
+    Ok(ExecOutcome {
+        kind,
+        columns: Vec::new(),
+        rows: Vec::new(),
+        affected,
+        stats: *lock_unpoisoned(&stats),
+        explain: None,
+    })
+}
+
+fn eval_expr(expr: &BoundExpr, row: &EvalRow, runtime: &QueryRuntime) -> Result<Value> {
+    match expr {
+        BoundExpr::Literal(value) => Ok(value.clone()),
+        BoundExpr::Param(index) => {
+            let position = index.checked_sub(1).ok_or_else(|| {
+                DbError::InvalidOperation("parameter positions are one-based".into())
+            })?;
+            runtime.params.get(position).cloned().ok_or(DbError::ParameterCount {
+                expected: *index,
+                found: runtime.params.len(),
+            })
+        }
+        BoundExpr::Column { source, index } => {
+            let offset = runtime.offsets.get(*source).ok_or_else(|| {
+                DbError::Internal(format!("unknown bound source {source}"))
+            })?;
+            row.source.get(offset + index).cloned().ok_or_else(|| {
+                DbError::Internal(format!(
+                    "row has no value for source {source}, column {index}"
+                ))
+            })
+        }
+        BoundExpr::Binary { op, left, right } => {
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                let left = logical_operand(eval_expr(left, row, runtime)?)?;
+                let right = logical_operand(eval_expr(right, row, runtime)?)?;
+                return match op {
+                    BinaryOp::And => match (left, right) {
+                        (Some(false), _) | (_, Some(false)) => Ok(Value::Boolean(false)),
+                        (Some(true), Some(true)) => Ok(Value::Boolean(true)),
+                        _ => Ok(Value::Null),
+                    },
+                    BinaryOp::Or => match (left, right) {
+                        (Some(true), _) | (_, Some(true)) => Ok(Value::Boolean(true)),
+                        (Some(false), Some(false)) => Ok(Value::Boolean(false)),
+                        _ => Ok(Value::Null),
+                    },
+                    _ => unreachable!(),
+                };
+            }
+            let left = eval_expr(left, row, runtime)?;
+            let right = eval_expr(right, row, runtime)?;
+            eval_binary(*op, left, right)
+        }
+        BoundExpr::Unary { op, operand } => {
+            let value = eval_expr(operand, row, runtime)?;
+            match op {
+                UnaryOp::Not => match logical_operand(value)? {
+                    Some(value) => Ok(Value::Boolean(!value)),
+                    None => Ok(Value::Null),
+                },
+                UnaryOp::Neg => match value {
+                    Value::Null => Ok(Value::Null),
+                    Value::BigInt(value) => value
+                        .checked_neg()
+                        .map(Value::BigInt)
+                        .ok_or_else(|| DbError::NumericOverflow("negation overflow".into())),
+                    other => Err(DbError::TypeMismatch {
+                        expected: DataType::BigInt,
+                        found: other.data_type().expect("non-NULL has a type"),
+                    }),
+                },
+            }
+        }
+        BoundExpr::IsNull { operand, negated } => {
+            let is_null = eval_expr(operand, row, runtime)?.is_null();
+            Ok(Value::Boolean(if *negated { !is_null } else { is_null }))
+        }
+        BoundExpr::InList { operand, list, negated } => {
+            let operand = eval_expr(operand, row, runtime)?;
+            if list.is_empty() {
+                return Ok(Value::Boolean(*negated));
+            }
+            if operand.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut saw_null = false;
+            for item in list {
+                let item = eval_expr(item, row, runtime)?;
+                if item.is_null() {
+                    saw_null = true;
+                } else if eval_binary(BinaryOp::Eq, operand.clone(), item)?
+                    == Value::Boolean(true)
+                {
+                    return Ok(Value::Boolean(!*negated));
+                }
+            }
+            if saw_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Boolean(*negated))
+            }
+        }
+        BoundExpr::InSubquery { operand, query, negated } => {
+            let rows = runtime.subqueries.get(*query).ok_or_else(|| {
+                DbError::Internal(format!("missing materialized subquery {query}"))
+            })?;
+            let operand = eval_expr(operand, row, runtime)?;
+            if rows.is_empty() {
+                return Ok(Value::Boolean(*negated));
+            }
+            if operand.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut saw_null = false;
+            for subrow in rows {
+                let value = subrow.first().cloned().ok_or_else(|| {
+                    DbError::InvalidOperation("IN subquery returned no columns".into())
+                })?;
+                if value.is_null() {
+                    saw_null = true;
+                } else if eval_binary(BinaryOp::Eq, operand.clone(), value)?
+                    == Value::Boolean(true)
+                {
+                    return Ok(Value::Boolean(!*negated));
+                }
+            }
+            if saw_null {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Boolean(*negated))
+            }
+        }
+        BoundExpr::Exists { query, negated } => {
+            let exists = !runtime
+                .subqueries
+                .get(*query)
+                .ok_or_else(|| {
+                    DbError::Internal(format!("missing materialized subquery {query}"))
+                })?
+                .is_empty();
+            Ok(Value::Boolean(if *negated { !exists } else { exists }))
+        }
+        BoundExpr::ScalarSubquery(query) => {
+            let rows = runtime.subqueries.get(*query).ok_or_else(|| {
+                DbError::Internal(format!("missing materialized subquery {query}"))
+            })?;
+            match rows.len() {
+                0 => Ok(Value::Null),
+                1 => rows[0].first().cloned().ok_or_else(|| {
+                    DbError::InvalidOperation("scalar subquery returned no columns".into())
+                }),
+                _ => Err(DbError::InvalidOperation(
+                    "scalar subquery returned more than one row".into(),
+                )),
+            }
+        }
+        BoundExpr::Aggregate { .. } => {
+            let group = row.group.as_ref().ok_or_else(|| {
+                DbError::InvalidOperation("aggregate expression outside aggregation".into())
+            })?;
+            group
+                .aggregates
+                .iter()
+                .find(|(candidate, _)| candidate == expr)
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| DbError::Internal("aggregate result was not planned".into()))
+        }
+    }
+}
+
+fn logical_operand(value: Value) -> Result<Option<bool>> {
+    match value {
+        Value::Boolean(value) => Ok(Some(value)),
+        Value::Null => Ok(None),
+        other => Err(DbError::TypeMismatch {
+            expected: DataType::Boolean,
+            found: other.data_type().expect("non-NULL has a type"),
+        }),
+    }
+}
+
+fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value> {
+    if matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+    ) {
+        if left.is_null() || right.is_null() {
+            return Ok(Value::Null);
+        }
+        let (left, right) = match (left, right) {
+            (Value::BigInt(left), Value::BigInt(right)) => (left, right),
+            (left, right) => {
+                let found = if !matches!(left, Value::BigInt(_)) {
+                    left.data_type().expect("non-NULL has a type")
+                } else {
+                    right.data_type().expect("non-NULL has a type")
+                };
+                return Err(DbError::TypeMismatch {
+                    expected: DataType::BigInt,
+                    found,
+                });
+            }
+        };
+        let value = match op {
+            BinaryOp::Add => left.checked_add(right),
+            BinaryOp::Sub => left.checked_sub(right),
+            BinaryOp::Mul => left.checked_mul(right),
+            BinaryOp::Div => {
+                if right == 0 {
+                    return Err(DbError::DivisionByZero);
+                }
+                left.checked_div(right)
+            }
+            BinaryOp::Mod => {
+                if right == 0 {
+                    return Err(DbError::DivisionByZero);
+                }
+                left.checked_rem(right)
+            }
+            _ => unreachable!(),
+        };
+        return value
+            .map(Value::BigInt)
+            .ok_or_else(|| DbError::NumericOverflow("arithmetic overflow".into()));
+    }
+
+    if left.is_null() || right.is_null() {
+        return Ok(Value::Null);
+    }
+    let expected = left.data_type().expect("non-NULL has a type");
+    let found = right.data_type().expect("non-NULL has a type");
+    if expected != found {
+        return Err(DbError::TypeMismatch { expected, found });
+    }
+    match op {
+        BinaryOp::Eq => Ok(Value::Boolean(left == right)),
+        BinaryOp::Ne => Ok(Value::Boolean(left != right)),
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            let ordering = match (&left, &right) {
+                (Value::BigInt(left), Value::BigInt(right)) => left.cmp(right),
+                (Value::Text(left), Value::Text(right)) => left.cmp(right),
+                (Value::Boolean(_), Value::Boolean(_)) => {
+                    return Err(DbError::InvalidOperation(
+                        "ordered comparison is not supported for BOOLEAN".into(),
+                    ));
+                }
+                _ => {
+                    return Err(DbError::Internal(
+                        "comparison operands have inconsistent types".into(),
+                    ));
+                }
+            };
+            Ok(Value::Boolean(match op {
+                BinaryOp::Lt => ordering.is_lt(),
+                BinaryOp::Le => ordering.is_le(),
+                BinaryOp::Gt => ordering.is_gt(),
+                BinaryOp::Ge => ordering.is_ge(),
+                _ => unreachable!(),
+            }))
+        }
+        BinaryOp::And | BinaryOp::Or => Err(DbError::Internal(
+            "logical operator passed to binary value evaluation".into(),
+        )),
+        BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod => unreachable!("arithmetic handled above"),
+    }
+}
+
+fn is_true(value: &Value) -> bool {
+    matches!(value, Value::Boolean(true))
+}
+
+/// Frozen v1 total order: NULL < FALSE < TRUE < BIGINT < TEXT.
+fn total_order(left: &Value, right: &Value) -> Ordering {
+    fn rank(value: &Value) -> u8 {
+        match value {
+            Value::Null => 0,
+            Value::Boolean(false) => 1,
+            Value::Boolean(true) => 2,
+            Value::BigInt(_) => 3,
+            Value::Text(_) => 4,
+        }
+    }
+    rank(left).cmp(&rank(right)).then_with(|| match (left, right) {
+        (Value::BigInt(left), Value::BigInt(right)) => left.cmp(right),
+        (Value::Text(left), Value::Text(right)) => left.cmp(right),
+        _ => Ordering::Equal,
+    })
 }

@@ -1231,8 +1231,27 @@ pub fn scan_range(
     end: Bound<Vec<u8>>,
     stats: &mut ExecStats,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut out = Vec::new();
+    visit_range(pool, root, start, end, stats, |_, _, key, value| {
+        out.push((key, value));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Visit a range one cell at a time without materialising the table. The leaf
+/// is decoded into a page-sized copy, so the callback may safely perform other
+/// B+Tree operations through the supplied pool (for example CREATE INDEX).
+pub(crate) fn visit_range(
+    pool: &mut BufferPool,
+    root: PageId,
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+    stats: &mut ExecStats,
+    mut visitor: impl FnMut(&mut BufferPool, &mut ExecStats, Vec<u8>, Vec<u8>) -> Result<()>,
+) -> Result<()> {
     if root == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let key = match &start {
         Bound::Included(key) | Bound::Excluded(key) => Some(key.as_slice()),
@@ -1249,7 +1268,6 @@ pub fn scan_range(
         Bound::Unbounded => 0,
     };
 
-    let mut out = Vec::new();
     loop {
         while index < leaf.cells.len() {
             let cell = &leaf.cells[index];
@@ -1260,14 +1278,15 @@ pub fn scan_range(
                 Bound::Unbounded => false,
             };
             if past_end {
-                return Ok(out);
+                return Ok(());
             }
+            let key = cell.key.clone();
             let value = read_cell_value(pool, cell, stats)?;
-            out.push((cell.key.clone(), value));
+            visitor(pool, stats, key, value)?;
         }
         let right = leaf.right_sibling;
         if right == 0 {
-            return Ok(out);
+            return Ok(());
         }
         pool.fetch(right)?;
         stats.pages_read += 1;
