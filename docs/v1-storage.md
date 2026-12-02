@@ -208,8 +208,8 @@ let _ = (recovered.pool, recovered.next_txn_id, recovered.next_lsn);
 
 | 约束 | 出处 | 当前证据 |
 |---|---|---|
-| 缓冲池容量下限 256 页（1 MiB） | `src/v1/buffer_pool.rs:9,74-80` | 已测：`capacity_must_be_at_least_256_pages`（`tests/v1_buffer.rs`） |
-| `Config` 层约束（`buffer_pool_bytes ≥ 1 MiB 且为 4096 倍数`、`wal_segment_bytes ≥ 4096`） | `src/v1/mod.rs:54-70`（`recover` 第 1 步调用，`src/v1/checkpoint.rs:170`） | **无定向用例断言 `Config::validate` 的拒绝分支 → 未验证**；仅 `WalV1::open(segment_bytes = 0)` 的 `InvalidConfig` 由 `tests/v1_wal.rs:429` 覆盖 |
+| 缓冲池容量下限 256 页（1 MiB） | `src/v1/buffer_pool.rs:10-11,74-79` | 已测：`capacity_must_be_at_least_256_pages`（`tests/v1_buffer.rs`） |
+| `Config` 层约束（`buffer_pool_bytes ≥ 1 MiB 且为 4096 倍数`、`wal_segment_bytes ≥ 4096`） | `src/v1/mod.rs:62-76`（`validate`；`Config`/`Default` 见 `:43-59`；`recover` 第 1 步调用，`src/v1/checkpoint.rs:170`） | **无定向用例断言 `Config::validate` 的拒绝分支 → 未验证**；仅 `WalV1::open(segment_bytes = 0)` 的 `InvalidConfig` 由 `tests/v1_wal.rs:429` 覆盖 |
 | 池容量是硬上限：无可用帧时报 `ResourceLimit`，不扩容、不换出未提交页 | `src/v1/buffer_pool.rs:176-181` | 已测：`capacity_is_a_hard_bound_and_exhaustion_reports_resource_limit` |
 | **no-steal**：未提交脏页既不写回数据文件也不可被驱逐 | `spec/v1/wal-checkpoint.md` 第 5 节 | 已测：`uncommitted_dirty_pages_are_never_written_or_evicted`、`uncommitted_pages_are_never_written_back_and_oversized_txns_are_bounded` |
 | 单个事务的脏页工作集必须 ≤ 池容量；**大批量写入必须分批提交**（契约第 6 条） | `spec/v1/README.md` 第 2 节 | 组件级已按此驱动（超限得到有界 `ResourceLimit` 并可回滚续写）；**R01 的 256 MiB 载荷 / 8 MiB 池 / 128 MiB 峰值 RSS 阈值未实测** |

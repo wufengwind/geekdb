@@ -50,8 +50,10 @@ Rust 单机嵌入式关系型数据库，由多 Agent 团队协作开发。`Carg
    `LegacyFormat` 且不写任何 v1 文件；**但反向不成立**——v0.1 引擎不识别 v1 目录，
    会在同一目录另建 `geekdb.wal` 各写各的（第 4.4 节，已记录为未闭合缺陷）。
 7. **内存是有界的**：缓冲池按页数封顶（默认 8 MiB，下限 1 MiB 且须为 4096 倍数），
-   未提交脏页 no-steal 钉住，排序/分组算子有 1 MiB 确定性工作区上限且不落盘
-   （超限报 `ResourceLimit`）。**上界行为已测，R01 的 256 MiB/128 MiB RSS 阈值未测。**
+   未提交脏页 no-steal 钉住；排序/分组/DISTINCT 等阻塞算子共享一条确定性工作区预算，
+   其上限**等于配置的 `buffer_pool_bytes`**（默认 8 MiB；`src/v1/executor.rs:355,386`，
+   代码里没有固定的 1 MiB 工作区常量）且**不落盘**（超限报 `ResourceLimit`）。
+   **上界行为已测，R01 的 256 MiB/128 MiB RSS 阈值未测。**
 
 ## 1. v1 内核：已实现且已跑过命令的范围
 
@@ -102,7 +104,7 @@ cargo 计数 314），v0.1 历史回归 180 例（带 feature 191 例）。
 
 | 编号 | 已实现且已跑过的部分 | 已有证据（目标/用例） | 验收状态 | 还缺什么 |
 |---|---|---|---|---|
-| R01 有界内存页式存储 + 缓冲池 | 4 KiB 页 + 定容池 + clock 淘汰 + no-steal；`ResourceLimit` 有界报错；查询算子 1 MiB 工作区不 spill | `v1_pager`、`v1_buffer_pool`、`v1_storage_core`（驱逐/超限/无脏写）、`v1_grouping::blocking_result_operators_have_a_bounded_recoverable_workspace` | **未验证** | `src/bin/v1_load.rs` + `tests/v1_storage_acceptance.rs`（均不存在）；256 MiB 载荷 / 8 MiB 池 / 独立进程峰值 RSS ≤ 128 MiB 的 release 实测 |
+| R01 有界内存页式存储 + 缓冲池 | 4 KiB 页 + 定容池 + clock 淘汰 + no-steal；`ResourceLimit` 有界报错；阻塞查询算子的确定性工作区预算 = 配置的 `buffer_pool_bytes`（默认 8 MiB）且不 spill | `v1_pager`、`v1_buffer_pool`、`v1_storage_core`（驱逐/超限/无脏写）、`v1_grouping::blocking_result_operators_have_a_bounded_recoverable_workspace` | **未验证** | `src/bin/v1_load.rs` + `tests/v1_storage_acceptance.rs`（均不存在）；256 MiB 载荷 / 8 MiB 池 / 独立进程峰值 RSS ≤ 128 MiB 的 release 实测 |
 | R02 持久化 B+Tree 主键与二级索引 | 主键树 + 二级/唯一索引、分裂、删除与页重用、范围扫描、重启一致、`CREATE INDEX` 回填 | `v1_btree` 13、`v1_catalog`（索引维护/回填/持久）、`v1_planner`（索引选择真实 IO） | **未验证** | 10 万行主键查找 `ExecStats.pages_read` < 全表扫描 5% 的实测；独立 `v1_storage_acceptance` |
 | R03 增量 WAL + 检查点 + 安全回收 | 页级 redo 记录（**只含脏页后像**，无全 Catalog 序列化）、分段、四阶段检查点、段回收可重入 | `v1_wal` 69–72、`v1_checkpoint` 9–14、`v1_storage_core`（多轮检查点/重启锚点） | **未验证** | 100 MiB 数据基线更新一行 → 新增 WAL < 1 MiB 的实测 |
 | R04 崩溃与损坏恢复 | 6 个注入点（`v1_wal_mid_write`、`v1_wal_after_sync`、`v1_pager_mid_flush`、`v1_checkpoint_after_flush/after_publish/before_delete`）× 3 固定 seed 的真实子进程 `SIGABRT`；页/WAL 损坏判定矩阵 | `v1_storage_core` 的 `crash_boundaries` 组（带 `failpoints`）、`v1_pager` 损坏用例、`v1_wal` 残尾/损坏用例 | **未验证** | `tests/v1_recovery.rs`（不存在）：每边界 ≥20 固定种子；且必须保留「非真实掉电」声明 |
@@ -174,7 +176,10 @@ cargo 计数 314），v0.1 历史回归 180 例（带 feature 191 例）。
 - Meta 页：magic `GDB1`(0x3142_4447)、`format_version = 2`、`page_size = 4096`、
   `catalog_root`、freelist 头/计数、`next_table_id`、`last_checkpoint_lsn`、`total_pages`。
 - 行 blob = `serde_json` 编码的 `Vec<Value>`；> `MAX_INLINE_ROW = 2048` 字节走 Overflow 链；
-  索引键 = 保序 keycode（`MAX_KEY_LEN = 1024`）。
+  索引键 = 保序 keycode（`MAX_KEY_LEN = 1024`）。这两项（加上行值的 `u32::MAX` 字节上限，
+  `src/v1/btree.rs:414-415`）是存储层**仅有**的尺寸限制；代码与规格里都没有值长度 65535、
+  页内 cell 数 256、每表行数 100 万这类硬上限常量（`grep -rn 'MAX_VALUE_LEN\|MAX_PAGE_CELLS\|MAX_ROWS_PER_TABLE' src/ spec/` → 0 命中），
+  页内 cell 数由 4 KiB 可用区自然决定。
 - WAL 记录（小端）：`record_len u32 / magic "GWAL" u32 / version u16=2 / record_type u8
   (1=Commit,2=Checkpoint) / reserved / txn_id u64 / lsn u64 / payload_len u32 / payload /
   checksum u32`；Commit payload = `page_count u32 + N × (page_id u32 + 4 KiB 整页后像)`，
@@ -247,6 +252,10 @@ geekdb.lock          0 字节（仅 flock，进程退出即释放）
 
 单事务未提交脏页工作集受池容量约束，**大批量写入必须分批提交**（超出报 `ResourceLimit`
 并回滚该事务，不是崩溃）。
+
+同一个 `buffer_pool_bytes` 也是阻塞查询算子（排序/分组/DISTINCT/物化子查询）的确定性
+工作区预算（`src/v1/executor.rs:355,386` 直接取 `config.buffer_pool_bytes`）：调小池容量会
+同时收紧排序/分组的上限，反过来大池会允许更大的不落盘中间集。
 
 ### 4.4 v0.1 兼容与已知缺陷（未闭合）
 

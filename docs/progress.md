@@ -15,6 +15,13 @@
 - 本次更新由 v1 轮的文档任务编写：**只改文档**（`README.md` + 本文件 +
   `docs/v1-storage.md` 顶部时效说明），未动 `src/`、`tests/`、`spec/`，未操作 main、未推送。
   基线 `5e15d74`（= 当前 `main`），改动前工作树与 HEAD 一致。
+- 本轮为**文档返修**：按评审要求删除了两处无法复现的「已实现」表述——旧版第 1.3 节列出的
+  `MAX_VALUE_LEN=65535`、`MAX_PAGE_CELLS=256`、`MAX_ROWS_PER_TABLE=1_000_000` 常量在 `src/` 与
+  `spec/` 中均不存在（`grep` 0 命中），旧版把查询工作区写成固定 1 MiB 也不成立（实际取自
+  `config.buffer_pool_bytes`，默认 8 MiB；1 MiB 只是 `tests/v1_grouping.rs` 自己设置的池大小）。
+  更正见第 1.3 节「关于『资源上限』的可复现口径」、第 1.5 节 R01 行与第 1.8 节第 5 条，
+  以及 `README.md` 第 0 节第 7 条、第 2 节 R01 行与第 4.1 / 4.3 节；`docs/v1-storage.md`
+  第 5 节的 `Config::validate` 行号也更正为 `src/v1/mod.rs:62-76`。本轮同样**只改文档**。
 - **产品未完成，R01–R16 没有任何一项通过独立验收。** `spec/v1/acceptance-map.md` 与
   `spec/v1/independent-acceptance.md` 的状态列一律是「未验证」，本轮未改动、也不会由文档
   改成「通过」。本轮实测：验收矩阵里 **16 个入口不存在**（逐条 exit 101，见第 1.4 节）。
@@ -69,7 +76,7 @@
 | pager | `src/v1/pager.rs` 529 | `PAGE_SIZE/META_MAGIC/FORMAT_VERSION/PAGE_*`、`page_checksum`、`Meta`、`detect_format`(`:228`)、`Pager::{open_or_create_dir,read_page,write_page,allocate_free_page,free_page,read_meta,write_meta,sync,truncate,page_count,durable_pages,set_durable_pages}`、`ProcessLock::acquire`(`:485`，`flock(LOCK_EX\|LOCK_NB)`) |
 | buffer_pool | `src/v1/buffer_pool.rs` 401 | `BufferPool::{new,fetch,fetch_new,read,write,mark_dirty,release_owner,unpin,restore,drop_frame,dirty_of,flush_committed,stats,reset_stats,pager,capacity_pages}`、`SharedPool = Arc<Mutex<BufferPool>>` |
 | keycode | `src/v1/keycode.rs` 116 | `encode_key`、`decode_key`、`MAX_KEY_LEN` |
-| btree | `src/v1/btree.rs` 1400 | `create_root`、`search`、`insert`、`delete`、`free_tree`、`scan_range`、`range` + `Cursor::next(&mut ExecStats)`；常量 `MAX_KEY_LEN=1024`、`MAX_INLINE_ROW=2048`、`MAX_VALUE_LEN=65535`、`MAX_PAGE_CELLS=256`、`MAX_ROWS_PER_TABLE=1_000_000` |
+| btree | `src/v1/btree.rs` 1400 | `create_root`(`:256`)、`search`(`:369`)、`insert`(`:624`)、`delete`(`:1125`)、`free_tree`(`:1207`)、`scan_range`(`:1227`)、`range`(`:1300`) + `Cursor::next(&mut ExecStats)`(`:1353`)；本模块**不定义**键/值上限，只引入并校验：`MAX_KEY_LEN = 1024`（定义 `src/v1/keycode.rs:4`，`btree.rs:5` 引入：`insert` 超限报 `ResourceLimit`(`:633`)、读叶 cell 遇超长键报 `PageCorrupted`(`:137`，`corrupted()` `:82`)、`delete` 对超长键直接返回未命中(`:1133`)）、`MAX_INLINE_ROW = 2048`（定义 `src/v1/pager.rs:19`，`btree.rs:7` 引入，`:498/:671` 决定内联或 Overflow 链）；文件私有常量只有 `BTREE_HEADER=28`(`:13`)、`OVERFLOW_HEADER=24`(`:14`)、`OVERFLOW_CAPACITY=PAGE_SIZE-OVERFLOW_HEADER`(`:15`)；行值唯一的上限是 `u32::MAX` 字节（`u32::try_from(value.len())`，`:414-415`） |
 | undo | `src/v1/undo.rs` 292 | `UndoLog::{new,begin_statement,capture,allocate,rollback_statement,rollback_txn,commit_clear}`（另有 `pub(crate) free`） |
 | wal_v1 | `src/v1/wal_v1.rs` 645 | `WalV1::{open,next_lsn,append_commit,append_checkpoint,scan,delete_segments_below,total_bytes,current_segment}`、`encode_record/decode_record` |
 | checkpoint | `src/v1/checkpoint.rs` 343 | `recover(data_dir, config) -> Recovered{pool,next_txn_id,next_lsn}`(`:169`)、`run_checkpoint(pool, wal)`(`:298`) |
@@ -78,7 +85,17 @@
 | session | `src/v1/session.rs` 646 | `Session::{begin,begin_read,commit,rollback,execute,execute_script,query,prepare,in_transaction,is_faulted}`、`PreparedStatement::{param_count,columns,bind,execute,query}`；`Shared` 持 `_lock: ProcessLock`(`:33/53`)，`impl Drop for Session`(`:552`) |
 | parser / binder / ast | `src/v1/{parser,binder,ast}.rs` 953/1264/134 | v1 全语法（DDL/DML/DQL/JOIN/聚合/子查询/EXPLAIN/事务控制/`?`）→ `Statement` → `BoundStatement`+`OutputColumn` |
 | error | `src/error.rs` 109 | `DbError` 共 **33 个变体**（v0.1 基线 `963a09b^` 为 15 个，逐名比对新增 18 个：`DatabaseBusy`、`LockTimeout`、`LegacyFormat`、`PageCorrupted`、`InvalidConfig`、`ResourceLimit`、`UniqueViolation`、`CheckViolation`、`ForeignKeyViolation`、`NumericOverflow`、`DivisionByZero`、`AmbiguousColumn`、`GroupByViolation`、`Unsupported`、`ParameterCount`、`IndexAlreadyExists`、`UnknownIndex`、`ReadOnlyTransaction`）、`Result<T>`、`Display`、`From<io::Error>` |
-| executor / planner / stats | `src/v1/{executor,planner,stats}.rs` 2158/977/13 | `plan(bound, catalog)`(`planner.rs:44`)、`explain(&plan)`(`:705`)、`ExecOutcome{rows,affected,stats,explain}`、`OutcomeKind`、`Rows`(`executor.rs:157`：`Iterator` + `columns` + `stats`，`impl Drop` `:211`)、`ExecStats{pages_read,rows_visited,rows_returned}`(`stats.rs:3`)、`MAX_QUERY_WORKSPACE_BYTES = 1 MiB`（`executor.rs:258`，`pub(crate)`，阻塞算子**不落盘**，超限 `ResourceLimit`） |
+| executor / planner / stats | `src/v1/{executor,planner,stats}.rs` 2158/977/13 | `plan(bound, catalog)`(`planner.rs:44`)、`explain(&plan)`(`:705`)、`ExecOutcome{rows,affected,stats,explain}`、`OutcomeKind`、`Rows`(`executor.rs:157`：`Iterator` + `columns` + `stats`，`impl Drop` `:211`)、`ExecStats{pages_read,rows_visited,rows_returned}`(`stats.rs:2`)、阻塞算子与物化子查询共享一条确定性工作区预算 `QueryWorkspace`（`executor.rs:270`，`new(limit)` `:276`，构造点 `:355` 与 `:386`）：`limit` **直接取 `shared.config.buffer_pool_bytes`**（默认 8 MiB，`src/v1/mod.rs:37`），超限报 `ResourceLimit`（`charge` `:283`，判定 `:290`），**不落盘**（`:266-269` 注释 “deliberately does not spill”） |
+
+**关于「资源上限」的可复现口径（本轮返修补充）**：基线 `5e15d74` 的代码与规格里**没有**
+值长度、页内 cell 数、每表行数这类硬上限常量，也没有独立的工作区上限常量——
+`grep -rn 'MAX_VALUE_LEN\|MAX_PAGE_CELLS\|MAX_ROWS_PER_TABLE\|MAX_QUERY_WORKSPACE_BYTES' src/ spec/`
+→ **0 命中（exit 1）**。实际生效且可在源码定位的限制只有：`MAX_KEY_LEN = 1024`
+（`src/v1/keycode.rs:4`）、`MAX_INLINE_ROW = 2048`（`src/v1/pager.rs:19`，超过则写 Overflow 链）、
+行值 `u32::MAX` 字节（`src/v1/btree.rs:414-415`）、以及查询工作区预算 = 配置的
+`buffer_pool_bytes`（`src/v1/executor.rs:355,386`）。页内 cell 数由 4 KiB 页可用区自然决定，
+不是常量；早期文档里写过的 `MAX_VALUE_LEN=65535`/`MAX_PAGE_CELLS=256`/`MAX_ROWS_PER_TABLE=1_000_000`
+与「固定 1 MiB 工作区」均**不成立**，已删除。
 
 ### 1.4 本轮实际执行的验证记录（基线 `5e15d74`，Linux x86_64 kernel 6.14.0-37，rustc/cargo 1.100.1）
 
@@ -155,7 +172,7 @@ cargo run --example orders_inventory                   # exit 101 no example tar
 
 | 需求 | 用例（目标::函数名） |
 |---|---|
-| R01 | `v1_buffer_pool::`（定容/clock/`ResourceLimit`）、`v1_storage_core::`（钉住帧不写盘）、`v1_grouping::blocking_result_operators_have_a_bounded_recoverable_workspace`（1 MiB 预算，错误文本含 `query workspace` 与 `1048576`） |
+| R01 | `v1_buffer_pool::`（定容/clock/`ResourceLimit`）、`v1_storage_core::`（钉住帧不写盘）、`v1_grouping::blocking_result_operators_have_a_bounded_recoverable_workspace`（该用例自己把 `buffer_pool_bytes` 配成 1 MiB（`tests/v1_grouping.rs:420`），工作区预算取自该配置，错误文本含 `query workspace` 与 `1048576`） |
 | R02 | `v1_btree::insert_recursively_splits_internal_pages_and_upserts_duplicates`、`full_leaf_accepts_a_middle_key_with_two_binary_splits`、`cursor_honours_bounds_and_crosses_right_siblings`、`v1_catalog::create_non_unique_index_populates_existing_rows_and_persists`、`v1_catalog::secondary_index_tracks_insert_update_and_delete`、`v1_planner::secondary_index_is_the_executed_path_and_reduces_real_io_and_rows` |
 | R03 | `v1_wal::`（记录/分段/追加同步）、`v1_checkpoint::checkpoint_then_recover_applies_post_checkpoint_tail`、`v1_storage_core::checkpoint_after_restart_anchors_the_last_committed_lsn`、`wal_writer_lsn_continues_after_restart` |
 | R04 | `v1_storage_core::crash_boundaries::crash_at_every_wal_and_checkpoint_boundary_recovers_the_composition`（6 边界 × `SEEDS=[7,101,2024]` 真实子进程 `SIGABRT`，断言里带 “trigger/expected” 文案）、`a_torn_wal_tail_is_cut_at_the_record_boundary_and_only_the_unacked_commit_is_lost`、`a_damaged_record_length_is_not_disguised_as_a_torn_tail`、`a_corrupted_magic_in_an_earlier_record_is_fatal_not_truncation`、`a_single_bit_flip_inside_a_page_is_detected_by_the_page_checksum` |
@@ -289,7 +306,9 @@ end=Excluded(0x046201) columns=[0, 1]`；重复主键报
    低占用页不会回收（仅整树 `free_tree` 与 freelist 重用），与 `spec/v1/btree.md` 的
    “非根页允许低占用”一致，但对 R02/R15 的页读取比例是长期风险，性能基线未测。
 5. **阻塞算子不落盘**（`executor.rs:266` 注释明示 “deliberately does not spill”）：
-   超过 1 MiB 工作区的排序/分组报 `ResourceLimit`，不是可恢复的大查询能力。
+   排序/分组/DISTINCT 共享的确定性工作区预算 = 配置的 `buffer_pool_bytes`（默认 8 MiB，
+   `executor.rs:355,386`），超过即报 `ResourceLimit`，不是可恢复的大查询能力；调小池容量会
+   同时收紧该预算（代码里没有独立的 1 MiB 工作区常量）。
 6. **相关子查询与 `VALUES (SELECT ...)` 报 `Unsupported`**（由
    `v1_binder::correlated_and_values_subqueries_are_rejected_without_changing_data` 固定）；
    `OutputColumn` 契约只有 `{label, data_type: Option<DataType>}`（`spec/v1/sql.md:78`，
