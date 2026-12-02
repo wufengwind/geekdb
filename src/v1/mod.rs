@@ -16,9 +16,17 @@ pub mod undo;
 pub mod wal_v1;
 
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::error::{DbError, Result};
+
+use crate::v1::buffer_pool::{BufferPool, SharedPool};
+use crate::v1::catalog_v1::CatalogCache;
+use crate::v1::lock::DbLatch;
+use crate::v1::pager::{ProcessLock, LOCK_FILE_NAME};
+use crate::v1::session::Shared;
+use crate::v1::wal_v1::WalV1;
 
 pub use binder::{BoundStatement, OutputColumn};
 pub use executor::{ExecOutcome, OutcomeKind, Rows};
@@ -69,7 +77,7 @@ impl Config {
 }
 
 pub struct Database {
-    _private: (),
+    shared: Arc<Shared>,
 }
 
 impl Database {
@@ -77,19 +85,59 @@ impl Database {
         Database::open_with_config(data_dir, Config::default())
     }
 
-    pub fn open_with_config(_data_dir: impl AsRef<Path>, _config: Config) -> Result<Database> {
-        todo!("C1: config.validate → ProcessLock → 格式判定(LegacyFormat) → recover → Shared")
+    pub fn open_with_config(data_dir: impl AsRef<Path>, config: Config) -> Result<Database> {
+        let data_dir = data_dir.as_ref();
+        config.validate()?;
+
+        // Frozen open order (storage-format.md §1, api.md §1): create the
+        // directory, take the single-process flock, then run format detection
+        // + recovery inside `checkpoint::recover`.
+        std::fs::create_dir_all(data_dir)?;
+        let lock = ProcessLock::acquire(&data_dir.join(LOCK_FILE_NAME))?;
+        let recovered = checkpoint::recover(data_dir, &config)?;
+
+        let pool: SharedPool = Arc::new(Mutex::new(recovered.pool));
+        let catalog_root = lock_guard(&pool)?.pager().read_meta()?.catalog_root;
+        let catalog = CatalogCache::load(&pool, catalog_root)?;
+        let wal = WalV1::open(data_dir, config.wal_segment_bytes)?;
+
+        let shared = Arc::new(Shared::new(
+            DbLatch::new(),
+            pool,
+            wal,
+            catalog,
+            recovered.next_txn_id,
+            config,
+            lock,
+        ));
+        Ok(Database { shared })
     }
 
     pub fn session(&self) -> Result<Session> {
-        todo!("C1")
+        Ok(Session::new(self.shared.clone()))
     }
 
     pub fn checkpoint(&self) -> Result<()> {
-        todo!("C1: 排他闩内 run_checkpoint")
+        match self.shared.run_checkpoint() {
+            Ok(()) => Ok(()),
+            // A lock timeout merely means the explicit checkpoint could not
+            // start; it does not corrupt the kernel (error classification
+            // table: LockTimeout 状态影响 = 无).
+            Err(err @ DbError::LockTimeout) => Err(err),
+            Err(err) => {
+                self.shared.mark_faulted();
+                Err(err)
+            }
+        }
     }
 
     pub fn config(&self) -> &Config {
-        todo!("C1")
+        &self.shared.config
     }
+}
+
+fn lock_guard(pool: &SharedPool) -> Result<MutexGuard<'_, BufferPool>> {
+    Ok(pool
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()))
 }
