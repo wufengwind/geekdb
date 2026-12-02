@@ -1,0 +1,275 @@
+# GeekDB v1 存储层：设计与使用说明
+
+- 适用基线：main `53760ed`（2026-12-02，含 `123fb06` 的 WAL 取号修复）。
+- 契约依据（冻结，字节级定义以契约为准，本文只作导读，不复制全部字段）：
+  `spec/v1/storage-format.md`、`spec/v1/btree.md`、`spec/v1/wal-checkpoint.md`、
+  `spec/v1/transactions.md`；产品要求 `spec/PRODUCT_REQUIREMENTS_V1.md` R01–R16；
+  验收名单 `spec/v1/acceptance-map.md`、`spec/v1/independent-acceptance.md`。
+- 本文口径：**只描述已合入 `src/v1/` 的模块与已实际执行的验证记录**（第 8 节）。
+  未实测的阈值一律写「未验证」，不当作通过。
+
+## 0. 先读三句结论
+
+1. **v1 存储层还不是产品能力。** 产品入口 `geekdb::v1::Database::{open, open_with_config,
+   session, checkpoint, config}` 仍是 `todo!("C1")`（`src/v1/mod.rs:81/85/89/93`，调用即
+   panic）；`lock`（`src/v1/lock.rs`，5 处 `todo!("B4")`）、`session`（15 处）、
+   `catalog_v1`（6 处）、`planner`（2 处）、`executor`（4 处）都是骨架。**应用目前无法
+   通过公开 API 打开一个 v1 数据库**，也没有表、索引、约束、SQL 执行与并发会话。
+2. **M1 存储基础尚未验收。** `spec/v1/acceptance-map.md` 的 M1 门禁要求
+   `v1_pager / v1_buffer_pool / v1_keycode / v1_btree / v1_wal / v1_checkpoint /
+   v1_recovery(failpoints) / v1_storage_acceptance` 全部通过；基线上
+   `tests/v1_recovery.rs`、`tests/v1_storage_acceptance.rs`、`src/bin/v1_load.rs`
+   **均不存在**，因此 R01、R02、R03、R04 的状态仍是「未验证」（第 7 节）。
+   已交付的是**组件级 + 组件组合级**证据（`tests/v1_*.rs`、`tests/v1_storage_core.rs`）。
+3. **完整产品（R01–R16）未验收，M2/M3/M4 未开始。** 本文任何一句“已实现”都不等于
+   “已验收”，也不构成发布口径。v0.1 原型仍是唯一可从 CLI 实际使用的版本
+   （见 `README.md` 与 `docs/progress.md` 第二部分）。
+
+## 1. 已合入 / 未合入清单
+
+### 1.1 已合入且生产路径无 `todo!()`（M1 相关）
+
+| 模块 | 文件 | 合入提交 | 公开入口（节选） | 定向测试与本轮实测用例数 |
+|---|---|---|---|---|
+| pager | `src/v1/pager.rs` | `c7c3453`、`a159f1f`（`v1_pager_mid_flush` 注入，故意不作用于 page 0） | `PAGE_SIZE/META_MAGIC/FORMAT_VERSION`、`page_checksum`、`Meta::{new,decode,encode}`、`detect_format`、`Pager::{create,open,open_or_create_dir,read_page,write_page,allocate_page,allocate_free_page,free_page,read_meta,write_meta,truncate,sync,page_count,durable_pages,set_durable_pages}`、`ProcessLock::acquire` | `cargo test --test v1_pager` → 8 passed |
+| buffer_pool | `src/v1/buffer_pool.rs` | `04c9a38`、`749baa8`、`a955732` | `BufferPool::{new,capacity_pages,fetch,fetch_new,read,write,mark_dirty,release_owner,unpin,restore,drop_frame,dirty_of,flush_committed,stats,reset_stats,pager}`、`SharedPool`、`PoolStats` | `cargo test --test v1_buffer_pool` → 9 passed；`cargo test --test v1_buffer` → 9 passed（**同一套用例的两个目标名**：`tests/v1_buffer_pool.rs` 以 `include!("v1_buffer.rs")` 复用，勿重复计数） |
+| keycode | `src/v1/keycode.rs` | `c147166` | `MAX_KEY_LEN`、`encode_key`、`decode_key` | `cargo test --test v1_keycode` → 9 passed |
+| undo（两级前像 + 分配回滚） | `src/v1/undo.rs` | `749baa8`、`c7eee65` | `UndoLog::{new,begin_statement,capture,allocate,rollback_statement,rollback_txn,commit_clear}`（`free` 为 `pub(crate)`） | 无独立目标；由 `tests/v1_btree.rs` 的 `btree_statement_and_transaction_rollbacks_restore_whole_tree`、`undo_statement_*` 2 例与 `tests/v1_storage_core.rs` 覆盖 |
+| btree | `src/v1/btree.rs` | `114d82b`、`2824409`、`f3bb8fa`、`31dad79` | `create_root`、`search`、`insert`、`delete`、`free_tree`、`range`、`Cursor::next` | `cargo test --test v1_btree` → 13 passed |
+| wal_v1 | `src/v1/wal_v1.rs` | `9c37dc3`、`a51ffc9`、`85a38c5`、`d42aa0c`、`f03c31b`、`123fb06` | `WAL_MAGIC/WAL_VERSION/WAL_HEADER_LEN/MIN_RECORD_LEN`、`CommitRecord`、`CheckpointRecord`、`encode_record/decode_record`、`WalV1::{open,next_lsn,append_commit,append_checkpoint,scan,delete_segments_below,total_bytes}` | `cargo test --test v1_wal` → 69 passed；带 `--features failpoints` → 72 passed |
+| checkpoint（四阶段 + recover 编排） | `src/v1/checkpoint.rs` | `a159f1f`、`c19164a`、`a955732` | `Recovered{pool,next_txn_id,next_lsn}`、`recover(data_dir, config)`、`run_checkpoint(pool, wal)` | `cargo test --test v1_checkpoint` → 9 passed；带 feature → 14 passed |
+| M1 组件组合 QA | `tests/v1_storage_core.rs` + `docs/v1-storage-core-qa.md` | `10031d4`（QA）、`123fb06`（返修） | — | `cargo test --test v1_storage_core --features failpoints` → 22 passed / 0 failed；不带 feature → 20 passed |
+
+注：`tests/v1_storage_core.rs` 文件头的注释仍写着「2 个 RED 用例」，那是其交付基线
+`10031d4` 的事实；`123fb06` 修复实现后这两个用例在本基线已转绿（第 9 节）。历史数字保留在
+`docs/v1-storage-core-qa.md`，未被改写。
+
+### 1.2 已合入但不属于 M1 的 v1 模块
+
+| 模块 | 提交 | 实测 | 说明 |
+|---|---|---|---|
+| `src/v1/parser.rs`（B2） | `d766edb` | `cargo test --test v1_parser` → 55 passed | 语法与 `?` 参数占位可用，但无 binder 之后的执行链路 |
+| `src/v1/binder.rs`（B3） | `b8f049d` | `cargo test --test v1_binder` → 46 passed | 依赖 `catalog_v1` 的骨架类型；M2 验收（R07/R10）尚未执行 |
+| `src/v1/ast.rs`、`src/v1/stats.rs` | `963a09b`（架构轮） | 随全量编译 | 纯数据结构，无 `todo!()` |
+
+### 1.3 尚未合入（骨架，`src/v1` 内 `todo!()` 共 36 处）
+
+| 文件 | `todo!()` 数 | 阻塞的验收项 |
+|---|---|---|
+| `src/v1/session.rs` | 15 | R05/R06/R12/R14（B4） |
+| `src/v1/catalog_v1.rs` | 6 | R07 表结构/约束/`CREATE INDEX`（B1） |
+| `src/v1/lock.rs`（`DbLatch`） | 5 | R05/R06 并发闩（B4）。`ProcessLock` 已在 pager 中实现并有互斥用例 |
+| `src/v1/mod.rs`（`Database`/`Config` 门面） | 4 | R12/R16（C1） |
+| `src/v1/executor.rs` | 4 | R08/R09/R11（B5） |
+| `src/v1/planner.rs` | 2 | R11（B5） |
+
+此外 `src/bin/v1_load.rs`（A1 派单里的 R01 负载驱动子进程）**未交付**，
+`examples/` 目录不存在，`tests/v1_recovery.rs`、`tests/v1_storage_acceptance.rs`
+等 M1/M2 验收入口也都不存在。
+
+## 2. 落盘布局与格式
+
+目录布局（`spec/v1/storage-format.md` 第 1 节；实现见 `src/v1/pager.rs:21-23` 常量与
+`src/v1/wal_v1.rs:234-235` 的 `segment_path`）：
+
+```
+<data_dir>/
+  geekdb.lock       进程独占锁（flock LOCK_EX|LOCK_NB，src/v1/pager.rs:480-485）
+  data.gdb          页式数据文件：4 KiB 定长页，page 0 为 meta
+  wal/
+    wal-000001.log  WAL 段，6 位十进制序号，从 1 开始，超过 wal_segment_bytes 轮转
+```
+
+- 页常量：`PAGE_SIZE = 4096`、`PageId = u32`、页类型 1=Meta 2=Free 3=Internal 4=Leaf
+  5=Overflow、`META_MAGIC = 0x3142_4447`（`GDB1`）、`FORMAT_VERSION = 2`
+  （`src/v1/pager.rs:8-23`）。WAL 侧 `WAL_VERSION = 2`、头 32 字节、最短记录 36 字节。
+- 每页 16 字节公共头：`page_type / flags / reserved / page_lsn / checksum`；
+  `read_page` 校验 checksum，不符报 `PageCorrupted`，`write_page` 重算 checksum
+  （用例：`write_recomputes_checksum_and_read_validates_it`）。
+- v0.1 目录**显式拒绝**：`detect_format`（`src/v1/pager.rs:228`）在只有 `geekdb.wal`
+  而无 `data.gdb` 时报 `DbError::LegacyFormat` 且不创建/不改动任何文件
+  （用例：`v01_directory_is_explicitly_rejected_without_creating_v1_files`）。
+  **migrate 工具尚未交付**（C2），因此 v0.1 数据目前没有可用的迁移路径。
+- 页内布局、溢出链、freelist 语义等字节级细节只在契约里定义，本文不重复。
+
+## 3. 恢复与检查点语义（已实现部分）
+
+- `checkpoint::recover(data_dir, config)`（`src/v1/checkpoint.rs:169`）按
+  `spec/v1/wal-checkpoint.md` 第 5 节编排：`Pager::open_or_create_dir`（含 v0.1 拒绝）→
+  读 meta → `WalV1::scan`（a–f 判定，仅最后一段允许物理残尾，截尾回到完整记录边界）→
+  按 `lsn > last_checkpoint_lsn` 做纯页级 redo → 采纳检查点/含 page 0 的提交后像 →
+  返回 `Recovered { pool, next_txn_id, next_lsn }`。损坏（页 checksum、记录头、
+  长度字段、非末段截断）一律显式失败，不静默猜测、不改动文件。
+- `checkpoint::run_checkpoint(pool, wal)`（`src/v1/checkpoint.rs:298`）实现四阶段：
+  A `flush_committed`（脏页刷盘）→ B `append_checkpoint`（发布锚点记录）→
+  C 写 page 0 并 sync（随后 `refresh_resident` 刷新池内 page 0 帧，避免旧锚点被后续
+  提交带回）→ D `delete_segments_below`（安全回收被覆盖段）。日志非空时
+  `checkpoint_lsn = next_lsn - 1`；无提交可锚时是 no-op（合法的 `lsn ≥ 1` 约束）。
+- 故障注入点（`--features failpoints`，默认构建下 `GEEKDB_FAILPOINT` 无效）：
+  `v1_wal_mid_write`、`v1_wal_after_sync`、`v1_pager_mid_flush`、
+  `v1_checkpoint_after_flush`、`v1_checkpoint_after_publish`、`v1_checkpoint_before_delete`。
+  这 6 个边界已由 `tests/v1_storage_core.rs` 以**独立子进程真实 SIGABRT**
+  （6 注入点 × 3 固定 seed）驱动并通过；**每边界 ≥20 种子的完整矩阵属于
+  `tests/v1_recovery.rs`，尚未交付 → R04 未验证**。
+
+## 4. 当前唯一被验证过的用法：组件级装配
+
+> 以下片段镜像 `tests/v1_storage_core.rs` 的 `Core` harness（真实可执行版本就是该测试，
+> 复现命令见第 8 节）。它是**内部装配路径，不是产品 API**：`src/v1` 目前是 crate 公开模块，
+> 但这些签名不在 `spec/v1/api.md` 的稳定 API 承诺范围内，C1 门面落地后可能收敛。
+
+```rust
+use geekdb::v1::btree;
+use geekdb::v1::buffer_pool::BufferPool;
+use geekdb::v1::checkpoint::{recover, run_checkpoint};
+use geekdb::v1::pager::Pager;
+use geekdb::v1::undo::UndoLog;
+use geekdb::v1::wal_v1::{CommitRecord, WalV1};
+use geekdb::v1::Config;
+use std::sync::{Arc, Mutex};
+
+// 1) 新建：pager → 定容缓冲池 → WAL 写者
+let pager = Pager::create(&dir.join("data.gdb"))?;
+let pool = Arc::new(Mutex::new(BufferPool::new(pager, 256)?)); // ≥ 256 页 = 1 MiB
+let mut wal = WalV1::open(dir, 16 * 1024 * 1024)?;
+
+// 2) 事务内改动只发生在池里（no-steal），所有页改动都要经 UndoLog 记前像
+let txn: u64 = 1;
+let mut undo = UndoLog::new();
+undo.begin_statement(&pool.lock().unwrap());
+let mut root: u32 = 0;
+let mut stats = Default::default();
+btree::insert(&mut *pool.lock().unwrap(), &mut root, &key, &value, txn, &mut undo, &mut stats)?;
+
+// 3) 提交顺序是契约冻结的（wal-checkpoint.md 第 2 节）：
+//    编码脏页整页后像（写 page_lsn=lsn、重算 checksum）→ append_commit
+//    （write_all → flush → sync_all）→ release_owner → set_durable_pages
+let lsn = wal.next_lsn();
+let ids = pool.lock().unwrap().dirty_of(txn);
+let pages = /* 逐页 fetch+read 出整像，置 page_lsn，重算 checksum */;
+wal.append_commit(&CommitRecord { txn_id: txn, lsn, pages })?;
+// 之后 release_owner(id, lsn) 与 pager().set_durable_pages(page_count())
+// （逐行代码见 tests/v1_storage_core.rs 的 Core::commit_result）
+
+// 4) 检查点（显式；阈值触发由未来的 session/C1 负责）
+run_checkpoint(&mut *pool.lock().unwrap(), &mut wal)?;
+
+// 5) 重启：recover 编排 WAL 重放，再重新接上 WAL 写者
+let recovered = recover(dir, &Config::default())?;
+let mut wal = WalV1::open(dir, 16 * 1024 * 1024)?; // next_lsn 已从磁盘记录播种
+let _ = (recovered.pool, recovered.next_txn_id, recovered.next_lsn);
+```
+
+尚未提供、也**不得对外宣称**的部分：多会话（`Session` 全部 `todo!`）、
+`DbLatch` 读写闩、catalog/DDL/约束（表、索引、`CREATE/DROP`）、`prepare/bind/execute`、
+流式 `Rows`、`EXPLAIN`、CLI v1 子命令、`examples/orders_inventory.rs`。
+
+## 5. 使用约束（写代码前必须知道）
+
+| 约束 | 出处 | 当前证据 |
+|---|---|---|
+| 缓冲池容量下限 256 页（1 MiB） | `src/v1/buffer_pool.rs:9,74-80` | 已测：`capacity_must_be_at_least_256_pages`（`tests/v1_buffer.rs`） |
+| `Config` 层约束（`buffer_pool_bytes ≥ 1 MiB 且为 4096 倍数`、`wal_segment_bytes ≥ 4096`） | `src/v1/mod.rs:54-70`（`recover` 第 1 步调用，`src/v1/checkpoint.rs:170`） | **无定向用例断言 `Config::validate` 的拒绝分支 → 未验证**；仅 `WalV1::open(segment_bytes = 0)` 的 `InvalidConfig` 由 `tests/v1_wal.rs:429` 覆盖 |
+| 池容量是硬上限：无可用帧时报 `ResourceLimit`，不扩容、不换出未提交页 | `src/v1/buffer_pool.rs:176-181` | 已测：`capacity_is_a_hard_bound_and_exhaustion_reports_resource_limit` |
+| **no-steal**：未提交脏页既不写回数据文件也不可被驱逐 | `spec/v1/wal-checkpoint.md` 第 5 节 | 已测：`uncommitted_dirty_pages_are_never_written_or_evicted`、`uncommitted_pages_are_never_written_back_and_oversized_txns_are_bounded` |
+| 单个事务的脏页工作集必须 ≤ 池容量；**大批量写入必须分批提交**（契约第 6 条） | `spec/v1/README.md` 第 2 节 | 组件级已按此驱动（超限得到有界 `ResourceLimit` 并可回滚续写）；**R01 的 256 MiB 载荷 / 8 MiB 池 / 128 MiB 峰值 RSS 阈值未实测** |
+| 提交协议顺序不可变（后像编码 → WAL sync → 释放 owner → durable 高水位） | `spec/v1/wal-checkpoint.md` 第 2 节 | 由 `tests/v1_storage_core.rs` harness 驱动；**产品自身的提交编排要等 B4/C1 落地后由门面级测试复验** |
+| 每次提交只序列化脏页，禁止整份 Catalog 序列化（R03） | `spec/v1/README.md` 第 2 节第 2 条 | 实现即为脏页后像；**100 MiB 基线更新一行 WAL < 1 MiB 的阈值未实测** |
+| 单进程独占：第二进程 `ProcessLock::acquire` 失败报 `DatabaseBusy` | `src/v1/pager.rs:480-485` | 已测：`process_lock_is_exclusive_and_released_on_drop`（组件级）；**产品级 `Database::open` 接线未实现 → R06 第二进程拒绝未验证** |
+| 隔离级别将声明为 serializable（串行写者），不实现 MVCC | `spec/v1/transactions.md` | 未实现（`DbLatch`/`Session` 为骨架）→ R05 未验证 |
+| 进程中断验证 ≠ 真实掉电验证 | `DEVELOPMENT_PLAN.md` 验收节 | 所有中断用例都是 `std::process::abort()`，仍需在文档中如实声明 |
+
+## 6. 错误语义（已合入部分）
+
+| 情形 | 结果 | 用例 |
+|---|---|---|
+| 数据页 checksum / 页类型 / meta 版本不符 | `PageCorrupted`（带 page_id），不返回数据、不改文件 | `write_recomputes_checksum_and_read_validates_it`、`meta_validation_rejects_bad_format_fields`、`an_overwritten_data_page_fails_loudly_instead_of_serving_garbage`、`a_single_bit_flip_inside_a_page_is_detected_by_the_page_checksum` |
+| WAL 残尾（仅最后一段） | 截到完整记录边界并 sync，只丢未确认那一条 | `a_torn_wal_tail_is_cut_at_the_record_boundary_and_only_the_unacked_commit_is_lost` |
+| 记录长度/magic/校验和损坏、非末段截断 | `WalCorrupted`，不得伪装成截尾、不改文件 | `a_damaged_record_length_is_not_disguised_as_a_torn_tail`、`a_corrupted_magic_in_an_earlier_record_is_fatal_not_truncation` |
+| 记录框架完好但页后像内部损坏 | 按 `PageCorrupted` 判定 | `a_damaged_page_image_in_a_valid_commit_record_is_page_corruption` |
+| freelist 含越界项 → 丢弃；`freelist_count` 与链长不符 | `PageCorrupted`（`c19164a`） | `recover_rejects_out_of_range_freelist_count_mismatch` |
+| 打开 v0.1 目录 | `LegacyFormat`，不创建 v1 文件 | `v01_directory_is_explicitly_rejected_without_creating_v1_files` |
+| 池无可用帧 | `ResourceLimit`（有界错误，不是崩溃、不扩容） | `capacity_is_a_hard_bound_and_exhaustion_reports_resource_limit`、`uncommitted_pages_are_never_written_back_and_oversized_txns_are_bounded` |
+| 编码键超过 `MAX_KEY_LEN = 1024`（`src/v1/btree.rs:634`）、行值超过 `u32::MAX`（`src/v1/btree.rs:415`） | `ResourceLimit` | **未验证**：现有用例只用 ≤ 1024 字节的键（`tests/v1_keycode.rs:149-155` 只断言上限常量本身与 sane 输入不越界），没有触发超限分支的断言 |
+| 第二进程抢锁 | `DatabaseBusy` | `process_lock_is_exclusive_and_released_on_drop` |
+
+## 7. R01–R16 对照（基线 `53760ed` 的真实状态）
+
+状态词按 `spec/v1/independent-acceptance.md` 第 1.7 节：**只有真实命令 + 退出码 + 阈值实测**
+才能写「通过」，否则写「未验证」。**下表没有任何一项是通过的验收。**
+
+| 编号 | 状态 | 已有组件级证据 | 还缺什么 |
+|---|---|---|---|
+| R01 有界内存页式存储 | 未验证 | 池定容/pin/clock 淘汰/no-steal（`v1_buffer*` 9 例、`v1_storage_core` 驱逐与超限用例） | `src/bin/v1_load.rs` + `tests/v1_storage_acceptance.rs`；256 MiB 载荷、8 MiB 池、峰值 RSS ≤ 128 MiB 的 release 实测 |
+| R02 持久化 B+Tree 主键与二级索引 | 未验证 | 主键树查找/插入分裂/删除重用/范围/换根/重启一致（`v1_btree` 13 例 + 组合级） | `catalog_v1`（B1）与索引 DDL；10 万行主键查找 `pages_read` < 全表扫描 5% 的实测 |
+| R03 增量 WAL + 检查点 + 安全回收 | 未验证 | 记录编码/分段/追加同步/扫描 a–f/段回收/四阶段/多轮检查点（`v1_wal` 69–72、`v1_checkpoint` 9–14、组合级 3 例） | `tests/v1_storage_acceptance.rs`：100 MiB 基线更新一行 WAL < 1 MiB 的实测 |
+| R04 崩溃与损坏恢复 | 未验证 | 6 注入点 × 3 seed 真实子进程 abort + 损坏/截尾判定矩阵（`v1_storage_core`） | `tests/v1_recovery.rs`：每边界 ≥20 固定种子；并保留「非真实掉电」声明 |
+| R05 并发会话与隔离 | 未验证 | 无（`Session`/`DbLatch` 骨架） | B4 + `v1_isolation`/`v1_concurrency` |
+| R06 冲突与资源生命周期 | 未验证 | `ProcessLock` 组件级互斥 | B4 + 门面接线 |
+| R07 表结构与约束 | 未验证 | 无（`catalog_v1` 骨架） | B1 + `v1_catalog`/`v1_constraints` |
+| R08–R11 查询/分组/子查询/EXPLAIN | 未验证 | parser（55）、binder（46）已合入 | B5 + 各独立目标 |
+| R12 嵌入式 API 与样例 | 未验证 | 无（门面 `todo!("C1")`） | C1/C2/C3 |
+| R13 独立 SQL 差分 | 未验证 | 无 | B6（≥1000 固定种子 vs python sqlite3） |
+| R14 状态机与并发历史 | 未验证 | 无 | B7（≥10000 步） |
+| R15 性能与资源基线 | 未验证 | 无 | D1（release ≥3 轮实测） |
+| R16 发布与文档 | 未验证 | v0.1 拒绝路径已实现并测；本文与 `docs/progress.md` 提供限制说明 | C2 migrate、CLI、备份流程实测、空目录全新构建 |
+
+## 8. 验证记录（本文实际执行的命令）
+
+在 `53760ed` 上、Linux x86_64（kernel 6.14.0-37-generic）、rustc/cargo 1.100.1、
+增量 debug 构建（未 `cargo clean`）逐条执行；退出码为 cargo 进程本身的退出码：
+
+| 命令 | 结果 | 退出码 |
+|---|---|---|
+| `cargo test --test v1_pager` | 8 passed / 0 failed | 0 |
+| `cargo test --test v1_buffer_pool` | 9 passed / 0 failed | 0 |
+| `cargo test --test v1_buffer` | 9 passed / 0 failed（与上一行同一套用例） | 0 |
+| `cargo test --test v1_keycode` | 9 passed / 0 failed | 0 |
+| `cargo test --test v1_btree` | 13 passed / 0 failed | 0 |
+| `cargo test --test v1_wal` | 69 passed / 0 failed | 0 |
+| `cargo test --test v1_wal --features failpoints` | 72 passed / 0 failed | 0 |
+| `cargo test --test v1_checkpoint` | 9 passed / 0 failed | 0 |
+| `cargo test --test v1_checkpoint --features failpoints` | 14 passed / 0 failed | 0 |
+| `cargo test --test v1_storage_core --features failpoints` | 22 passed / 0 failed | 0 |
+| `cargo test --test v1_storage_core` | 20 passed / 0 failed | 0 |
+| `cargo test --test v1_parser` | 55 passed / 0 failed | 0 |
+| `cargo test --test v1_binder` | 46 passed / 0 failed | 0 |
+| `cargo test`（全量，含 v0.1 历史回归） | 427 passed / 0 failed，其中 v0.1 目标合计 180 例（与 v0.1 记录一致，无退化） | 0 |
+| `cargo test --features failpoints` | 448 passed / 0 failed，其中 v0.1 目标合计 191 例 | 0 |
+| `cargo check --all-targets` / `--features failpoints` | clean，0 告警 | 0 / 0 |
+| `grep -rn "todo!\|unimplemented!" src/v1 \| wc -l` | 36（全部集中在第 1.3 节的 6 个文件） | 0（`wc -l` 退出码；匹配行已由第 1.3 节逐文件列出） |
+| `cargo test --test v1_recovery` | error: no test target named `v1_recovery` | **101** |
+| `cargo test --release --test v1_storage_acceptance` | error: no test target named `v1_storage_acceptance` | **101** |
+
+表中最后两行是本轮**实际执行并失败**的命令（不是跳过）：两个 M1 独立验收入口在基线上
+不存在 → 退出码 101，因此 R01/R03/R04 的验收仍为「未验证」（R04 的完整矩阵入口
+`tests/v1_recovery.rs` 同理）。
+其余未执行的命令：R01/R02/R03 的 RSS / 字节阈值测量、任何 R05–R16 入口、以及
+`cargo build --release`（本轮未跑，不作为证据）。本文没有引用任何未在此表出现的实测数字。
+
+## 9. F-1（重启后 WAL 取号倒退）的落地状态
+
+`docs/v1-storage-core-qa.md` 第 3 节记录的 F-1：`WalV1::open` 曾把 `next_lsn` 固定为 1，
+导致重启后写者取号倒退、显式检查点静默 no-op。
+
+- 修复：`123fb06` 新增只读的 `next_lsn_from_disk`（`src/v1/wal_v1.rs:315`），
+  在 `WalV1::open`（`src/v1/wal_v1.rs:441`）里按「已有记录最大 lsn + 1」播种，
+  且**不修改任何文件**；判定顺序与 `scan` 的 a–f 一致（仅最后一段允许物理残尾）。
+- 验证（本基线实跑）：原 RED 的 `wal_writer_lsn_continues_after_restart` 与
+  `checkpoint_after_restart_anchors_the_last_committed_lsn` 均通过；
+  `cargo test --test v1_storage_core --features failpoints` → 22 passed / 0 failed，
+  不带 feature → 20 passed；`cargo test --test v1_wal --features failpoints` → 72 passed。
+- 说明：`recover` 的返回值 `Recovered.next_lsn` 仍是恢复结果，写者句柄由
+  `WalV1::open` 自行从磁盘播种（QA 建议的另一种签名变更未采纳，属于实现岗位的内部选择，
+  不构成契约改动）。
+
+## 10. 剩余缺口（按依赖顺序）
+
+1. A7/M1 独立存储验收：`tests/v1_storage_acceptance.rs`（R01/R02/R03 存储级、release、
+   RSS 阈值）+ `src/bin/v1_load.rs` + `tests/v1_recovery.rs`（R04，每边界 ≥20 种子）。
+   **在此之前 M1 不能标记通过。**
+2. B1 `catalog_v1`（表/索引/约束的持久化与 DDL）→ R07、并补齐 R02 的二级索引部分。
+3. B4 `lock` + `session`（事务状态机、提交编排、故障态）→ R05/R06，并把第 4 节的
+   「测试侧提交协议」换成产品自身实现后复验。
+4. B5 `planner` + `executor` → R08/R09/R10/R11；C1 门面 → R12；C2/C3 → CLI、migrate、样例。
+5. B6/B7/D1/D2/D3 独立差分、状态机、性能与发布验收 → M4 才能谈产品验收。

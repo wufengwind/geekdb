@@ -16,6 +16,24 @@
   `append_commit` → `release_owner` → `set_durable_pages`），因为会话/门面（B4/C1）
   尚未实现。**本文件通过只说明 M1 组件基础，不等于 R01–R16 产品验收。**
 
+## 0. 时效说明（由后续文档任务追加，未改动本文任何原始记录）
+
+- 本文第 1、2、3 节的数字属于 QA 交付基线 `10031d4`（当时 **20 passed / 2 failed**，
+  F-1 证据保留），**作为历史记录原样保留**。
+- 集成控制器随后合入了 F-1 的实现修复 `123fb06`（`WalV1::open` 从磁盘已有记录播种
+  `next_lsn`，`src/v1/wal_v1.rs:315`/`:441`，只读不改动文件）。文档任务在当前 main
+  `53760ed` 上重跑本文件第 5 节的三条命令，结果为：
+  - `cargo test --test v1_storage_core --features failpoints` → **22 passed / 0 failed**（exit 0）
+  - `cargo test --test v1_storage_core` → **20 passed / 0 failed**（exit 0）
+  - 两个原 RED 用例 `wal_writer_lsn_continues_after_restart`、
+    `checkpoint_after_restart_anchors_the_last_committed_lsn` 单独过滤运行均通过（exit 0）
+- 因此：**在当前基线上没有已知 RED 用例**；`tests/v1_storage_core.rs` 文件头注释里的
+  “2 个 RED 用例”已过期（测试文件不属文档任务范围，本轮未改动）。
+- 该转绿**只说明 F-1 根因已修、组件组合级证据变绿**，不改变本文“通过只说明 M1 组件基础，
+  不等于 R01–R16 产品验收”的结论：R01/R02/R03 的资源阈值与 R04 的“每边界 ≥ 20 固定种子”
+  完整矩阵仍**未验证**（入口 `tests/v1_storage_acceptance.rs`、`tests/v1_recovery.rs`、
+  `src/bin/v1_load.rs` 均不存在）。M1 状态与缺口清单见 [`v1-storage.md`](v1-storage.md)。
+
 ## 1. 结论
 
 - 带 failpoints 特性：**20 passed / 2 failed**；不带：**18 passed / 2 failed**。
