@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use geekdb::DbError;
-use geekdb::v1::btree::{create_root, range, search};
+use geekdb::v1::btree::{create_root, insert, range, search};
 use geekdb::v1::buffer_pool::{BufferPool, SharedPool};
-use geekdb::v1::pager::{Meta, Pager, PAGE_INTERNAL, PAGE_LEAF, PAGE_SIZE};
+use geekdb::v1::pager::{
+    Meta, Pager, MAX_INLINE_ROW, PAGE_INTERNAL, PAGE_LEAF, PAGE_SIZE,
+};
 use geekdb::v1::stats::ExecStats;
 use geekdb::v1::undo::UndoLog;
 
@@ -221,6 +223,158 @@ fn cursor_honours_bounds_and_crosses_right_siblings() {
         let (rows, _) = collect_range(&pool, 1, start, end);
         assert!(rows.is_empty());
     }
+}
+
+fn long_key(index: u64, len: usize) -> Vec<u8> {
+    let mut key = index.to_be_bytes().to_vec();
+    key.resize(len, (index % 251) as u8);
+    key
+}
+
+fn expected_value(index: u64) -> Vec<u8> {
+    if index % 9 == 0 {
+        format!("updated-{index:04}").into_bytes()
+    } else {
+        format!("value-{index:04}").into_bytes()
+    }
+}
+
+fn tree_height(pool: &mut BufferPool, root: u32) -> usize {
+    let mut current = root;
+    let mut height = 0;
+    loop {
+        pool.fetch(current).unwrap();
+        height += 1;
+        if pool.read(current).unwrap()[0] == PAGE_LEAF {
+            pool.unpin(current);
+            return height;
+        }
+        let page = pool.read(current).unwrap();
+        let count = u16::from_le_bytes(page[16..18].try_into().unwrap());
+        let child = if count == 0 {
+            u32::from_le_bytes(page[20..24].try_into().unwrap())
+        } else {
+            let offset = u16::from_le_bytes(page[28..30].try_into().unwrap()) as usize;
+            let key_len = u16::from_le_bytes(page[offset..offset + 2].try_into().unwrap()) as usize;
+            u32::from_le_bytes(page[offset + 2 + key_len..offset + 6 + key_len].try_into().unwrap())
+        };
+        pool.fetch(child).unwrap();
+        pool.unpin(current);
+        current = child;
+    }
+}
+
+fn leaf_value_kind(pool: &mut BufferPool, leaf: u32, key: &[u8]) -> u8 {
+    pool.fetch(leaf).unwrap();
+    let page = pool.read(leaf).unwrap();
+    assert_eq!(page[0], PAGE_LEAF);
+    let count = u16::from_le_bytes(page[16..18].try_into().unwrap()) as usize;
+    let mut found = None;
+    for index in 0..count {
+        let offset = u16::from_le_bytes(page[28 + index * 2..30 + index * 2].try_into().unwrap()) as usize;
+        let key_len = u16::from_le_bytes(page[offset..offset + 2].try_into().unwrap()) as usize;
+        if &page[offset + 2..offset + 2 + key_len] == key {
+            found = Some(page[offset + 2 + key_len]);
+            break;
+        }
+    }
+    pool.unpin(leaf);
+    found.unwrap()
+}
+
+#[test]
+fn insert_recursively_splits_internal_pages_and_upserts_duplicates() {
+    let dir = TempDir::new("multi-level-insert");
+    let pager = Pager::create(&dir.data_file()).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    let mut undo = UndoLog::new();
+    undo.begin_statement(&pool);
+    let mut stats = ExecStats::default();
+    let mut root = create_root(&mut pool, 1, &mut undo, &mut stats).unwrap();
+    let original_root = root;
+
+    const ROWS: u64 = 180;
+    for index in 0..ROWS {
+        insert(
+            &mut pool,
+            &mut root,
+            &long_key(index, 700),
+            &format!("value-{index:04}").into_bytes(),
+            1,
+            &mut undo,
+            &mut stats,
+        )
+        .unwrap();
+    }
+    assert_ne!(root, original_root, "leaf split must replace the root");
+    assert!(tree_height(&mut pool, root) >= 3, "internal pages must split recursively");
+
+    for index in (0..ROWS).step_by(9) {
+        insert(
+            &mut pool,
+            &mut root,
+            &long_key(index, 700),
+            &format!("updated-{index:04}").into_bytes(),
+            1,
+            &mut undo,
+            &mut stats,
+        )
+        .unwrap();
+    }
+    for index in 0..ROWS {
+        assert_eq!(
+            search(&mut pool, root, &long_key(index, 700), &mut ExecStats::default()).unwrap(),
+            Some(expected_value(index)),
+            "wrong value after split/upsert for key {index}"
+        );
+    }
+
+    let pool = Arc::new(Mutex::new(pool));
+    let (rows, _) = collect_range(&pool, root, Bound::Unbounded, Bound::Unbounded);
+    assert_eq!(rows.len(), ROWS as usize, "upsert must not add duplicate cells");
+    for (index, (key, value)) in rows.into_iter().enumerate() {
+        assert_eq!(key, long_key(index as u64, 700));
+        assert_eq!(value, expected_value(index as u64));
+    }
+}
+
+#[test]
+fn overflow_threshold_roundtrip_and_upsert_recycles_old_chain() {
+    let dir = TempDir::new("overflow-upsert");
+    let pager = Pager::create(&dir.data_file()).unwrap();
+    let mut pool = BufferPool::new(pager, 256).unwrap();
+    let mut undo = UndoLog::new();
+    undo.begin_statement(&pool);
+    let mut stats = ExecStats::default();
+    let mut root = create_root(&mut pool, 1, &mut undo, &mut stats).unwrap();
+    let inline = vec![b'a'; MAX_INLINE_ROW];
+    let just_overflow = vec![b'b'; MAX_INLINE_ROW + 1];
+    let large = (0..9000).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+
+    for (key, value) in [(b"inline".as_slice(), &inline), (b"large".as_slice(), &large), (b"next".as_slice(), &just_overflow)] {
+        insert(&mut pool, &mut root, key, value, 1, &mut undo, &mut stats).unwrap();
+    }
+    assert_eq!(root, 1, "descriptor cells keep this test on one leaf");
+    assert_eq!(leaf_value_kind(&mut pool, root, b"inline"), 0);
+    assert_eq!(leaf_value_kind(&mut pool, root, b"large"), 1);
+    assert_eq!(leaf_value_kind(&mut pool, root, b"next"), 1);
+    assert_eq!(search(&mut pool, root, b"large", &mut ExecStats::default()).unwrap(), Some(large.clone()));
+    assert_eq!(search(&mut pool, root, b"inline", &mut ExecStats::default()).unwrap(), Some(inline.clone()));
+    assert_eq!(search(&mut pool, root, b"next", &mut ExecStats::default()).unwrap(), Some(just_overflow.clone()));
+    let page_count = pool.pager().page_count();
+    assert_eq!(meta_in_pool(&mut pool).freelist_count, 0);
+
+    insert(&mut pool, &mut root, b"large", b"small", 1, &mut undo, &mut stats).unwrap();
+    assert_eq!(leaf_value_kind(&mut pool, root, b"large"), 0);
+    assert_eq!(meta_in_pool(&mut pool).freelist_count, 3);
+    assert_eq!(search(&mut pool, root, b"large", &mut ExecStats::default()).unwrap(), Some(b"small".to_vec()));
+
+    let replacement = vec![0x5A; 5000];
+    insert(&mut pool, &mut root, b"large", &replacement, 1, &mut undo, &mut stats).unwrap();
+    assert_eq!(leaf_value_kind(&mut pool, root, b"large"), 1);
+    assert_eq!(meta_in_pool(&mut pool).freelist_count, 1);
+    assert_eq!(pool.pager().page_count(), page_count, "freelist pages must be reused before file growth");
+    assert_eq!(search(&mut pool, root, b"large", &mut ExecStats::default()).unwrap(), Some(replacement));
 }
 
 #[test]

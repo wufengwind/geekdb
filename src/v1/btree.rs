@@ -194,12 +194,12 @@ fn decode_internal(id: PageId, page: &[u8]) -> Result<InternalPage> {
     })
 }
 
-fn finish_page(page: &mut [u8; PAGE_SIZE]) {
+fn finish_page(page: &mut [u8]) {
     let checksum = page_checksum(page);
     write_u32(page, 12, checksum);
 }
 
-fn encode_leaf(page: &mut [u8; PAGE_SIZE], leaf: &LeafPage) -> Result<()> {
+fn encode_leaf(page: &mut [u8], leaf: &LeafPage) -> Result<()> {
     if leaf.encoded_len() > PAGE_SIZE || leaf.cells.len() > usize::from(u16::MAX) {
         return Err(DbError::Internal("leaf cell set does not fit one page".into()));
     }
@@ -227,7 +227,7 @@ fn encode_leaf(page: &mut [u8; PAGE_SIZE], leaf: &LeafPage) -> Result<()> {
     Ok(())
 }
 
-fn encode_internal(page: &mut [u8; PAGE_SIZE], internal: &InternalPage) -> Result<()> {
+fn encode_internal(page: &mut [u8], internal: &InternalPage) -> Result<()> {
     if internal.encoded_len() > PAGE_SIZE || internal.cells.len() > usize::from(u16::MAX) {
         return Err(DbError::Internal(
             "internal cell set does not fit one page".into(),
@@ -382,16 +382,396 @@ pub fn search(
     }
 }
 
-pub fn insert(
-    _pool: &mut BufferPool,
-    _root: &mut PageId,
-    _key: &[u8],
-    _value: &[u8],
-    _owner: TxnId,
-    _undo: &mut UndoLog,
-    _stats: &mut ExecStats,
+#[derive(Debug)]
+struct Split {
+    separator: Vec<u8>,
+    right: PageId,
+}
+
+fn encode_overflow(page: &mut [u8], next: PageId, data: &[u8]) {
+    let prior_lsn = u64::from_le_bytes(page[4..12].try_into().unwrap());
+    page.fill(0);
+    page[0] = PAGE_OVERFLOW;
+    page[4..12].copy_from_slice(&prior_lsn.to_le_bytes());
+    write_u32(page, 16, next);
+    write_u16(page, 20, data.len() as u16);
+    page[OVERFLOW_HEADER..OVERFLOW_HEADER + data.len()].copy_from_slice(data);
+    finish_page(page);
+}
+
+fn write_overflow(
+    pool: &mut BufferPool,
+    value: &[u8],
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<Vec<u8>> {
+    let total_len = u32::try_from(value.len())
+        .map_err(|_| DbError::ResourceLimit("row value exceeds u32::MAX bytes".into()))?;
+    let first = undo.allocate(pool)?;
+    stats.pages_read += 1;
+    let mut current = first;
+    let mut offset = 0usize;
+    loop {
+        let end = (offset + OVERFLOW_CAPACITY).min(value.len());
+        let next = if end < value.len() {
+            let id = undo.allocate(pool)?;
+            stats.pages_read += 1;
+            id
+        } else {
+            0
+        };
+        let written: Result<()> = (|| {
+            let page = pool.write(current)?;
+            encode_overflow(page, next, &value[offset..end]);
+            Ok(())
+        })();
+        pool.unpin(current);
+        written?;
+        if next == 0 {
+            break;
+        }
+        current = next;
+        offset = end;
+    }
+
+    let mut descriptor = Vec::with_capacity(8);
+    descriptor.extend_from_slice(&first.to_le_bytes());
+    descriptor.extend_from_slice(&total_len.to_le_bytes());
+    Ok(descriptor)
+}
+
+
+fn free_overflow(
+    pool: &mut BufferPool,
+    descriptor: &[u8],
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
 ) -> Result<()> {
-    todo!("A4: 重复键原位替换;满页按字节均分分裂;换根由调用方持久化")
+    let mut current = read_u32(descriptor, 0);
+    let mut remaining = usize::try_from(read_u32(descriptor, 4)).unwrap();
+    while current != 0 {
+        pool.fetch(current)?;
+        stats.pages_read += 1;
+        let (next, data_len) = {
+            let page = pool.read(current)?;
+            if page[0] != PAGE_OVERFLOW {
+                pool.unpin(current);
+                return Err(corrupted(current, "expected an overflow page"));
+            }
+            (read_u32(page, 16), usize::from(read_u16(page, 20)))
+        };
+        if data_len > OVERFLOW_CAPACITY || data_len > remaining {
+            pool.unpin(current);
+            return Err(corrupted(current, "invalid overflow chain length"));
+        }
+        let freed = undo.free(pool, current, owner);
+        pool.unpin(current);
+        freed?;
+        remaining -= data_len;
+        current = next;
+        if remaining == 0 && current != 0 {
+            return Err(corrupted(current, "overflow chain exceeds total_len"));
+        }
+    }
+    if remaining != 0 {
+        return Err(DbError::PageCorrupted(
+            "overflow chain ends before total_len".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn make_leaf_cell(
+    pool: &mut BufferPool,
+    key: &[u8],
+    value: &[u8],
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<LeafCell> {
+    if value.len() <= MAX_INLINE_ROW {
+        Ok(LeafCell {
+            key: key.to_vec(),
+            kind: 0,
+            value: value.to_vec(),
+        })
+    } else {
+        Ok(LeafCell {
+            key: key.to_vec(),
+            kind: 1,
+            value: write_overflow(pool, value, undo, stats)?,
+        })
+    }
+}
+
+fn balanced_leaf_split(weights: &[usize]) -> Result<usize> {
+    let mut best = None;
+    for split in 1..weights.len() {
+        let left: usize = weights[..split].iter().sum();
+        let right: usize = weights[split..].iter().sum();
+        if BTREE_HEADER + left <= PAGE_SIZE && BTREE_HEADER + right <= PAGE_SIZE {
+            let candidate = (left.abs_diff(right), split);
+            if best.map_or(true, |current| candidate < current) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best.map(|(_, split)| split)
+        .ok_or_else(|| DbError::Internal("no balanced leaf split fits both pages".into()))
+}
+
+fn balanced_internal_split(weights: &[usize]) -> Result<usize> {
+    let mut best = None;
+    // The promoted cell is not stored in either resulting internal page.
+    for promoted in 1..weights.len().saturating_sub(1) {
+        let left: usize = weights[..promoted].iter().sum();
+        let right: usize = weights[promoted + 1..].iter().sum();
+        if BTREE_HEADER + left <= PAGE_SIZE && BTREE_HEADER + right <= PAGE_SIZE {
+            let candidate = (left.abs_diff(right), promoted);
+            if best.map_or(true, |current| candidate < current) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best.map(|(_, promoted)| promoted)
+        .ok_or_else(|| DbError::Internal("no balanced internal split fits both pages".into()))
+}
+
+fn split_leaf(
+    pool: &mut BufferPool,
+    left_id: PageId,
+    cells: &mut Vec<LeafCell>,
+    old_right: PageId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<Split> {
+    let weights: Vec<usize> = cells.iter().map(|cell| cell.encoded_len() + 2).collect();
+    let split = balanced_leaf_split(&weights)?;
+    let right_cells = cells.split_off(split);
+    let separator = right_cells[0].key.clone();
+    let right_id = undo.allocate(pool)?;
+    stats.pages_read += 1;
+    let left = LeafPage {
+        right_sibling: right_id,
+        cells: std::mem::take(cells),
+    };
+    let right = LeafPage {
+        right_sibling: old_right,
+        cells: right_cells,
+    };
+    let written: Result<()> = (|| {
+        encode_leaf(pool.write(left_id)?, &left)?;
+        encode_leaf(pool.write(right_id)?, &right)?;
+        Ok(())
+    })();
+    pool.unpin(right_id);
+    written?;
+    Ok(Split {
+        separator,
+        right: right_id,
+    })
+}
+
+pub fn insert(
+    pool: &mut BufferPool,
+    root: &mut PageId,
+    key: &[u8],
+    value: &[u8],
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<()> {
+    if key.len() > MAX_KEY_LEN {
+        return Err(DbError::ResourceLimit(format!(
+            "encoded key is {} bytes; maximum is {MAX_KEY_LEN}",
+            key.len()
+        )));
+    }
+    if *root == 0 {
+        *root = create_root(pool, owner, undo, stats)?;
+    }
+    if let Some(split) = insert_recursive(pool, *root, key, value, owner, undo, stats)? {
+        let new_root = undo.allocate(pool)?;
+        stats.pages_read += 1;
+        let internal = InternalPage {
+            cells: vec![InternalCell {
+                key: split.separator,
+                child: *root,
+            }],
+            rightmost_child: split.right,
+        };
+        let initialized: Result<()> = (|| {
+            encode_internal(pool.write(new_root)?, &internal)?;
+            Ok(())
+        })();
+        pool.unpin(new_root);
+        initialized?;
+        *root = new_root;
+    }
+    Ok(())
+}
+
+fn insert_into_leaf(
+    pool: &mut BufferPool,
+    id: PageId,
+    mut leaf: LeafPage,
+    key: &[u8],
+    value: &[u8],
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<Option<Split>> {
+    let position = leaf.cells.binary_search_by(|cell| cell.key.as_slice().cmp(key));
+    let result = (|| {
+        undo.capture(pool, id, owner)?;
+        let cell = make_leaf_cell(pool, key, value, undo, stats)?;
+        match position {
+            Ok(index) => {
+                let old = std::mem::replace(&mut leaf.cells[index], cell);
+                if old.kind == 1 {
+                    free_overflow(pool, &old.value, owner, undo, stats)?;
+                }
+            }
+            Err(index) => leaf.cells.insert(index, cell),
+        }
+        if leaf.encoded_len() <= PAGE_SIZE {
+            encode_leaf(pool.write(id)?, &leaf)?;
+            Ok(None)
+        } else {
+            split_leaf(
+                pool,
+                id,
+                &mut leaf.cells,
+                leaf.right_sibling,
+                undo,
+                stats,
+            )
+            .map(Some)
+        }
+    })();
+    pool.unpin(id);
+    result
+}
+
+fn add_split_to_internal(
+    internal: &mut InternalPage,
+    child_index: usize,
+    left: PageId,
+    split: Split,
+) {
+    if child_index == internal.cells.len() {
+        internal.cells.push(InternalCell {
+            key: split.separator,
+            child: left,
+        });
+        internal.rightmost_child = split.right;
+    } else {
+        let old_upper_key = internal.cells[child_index].key.clone();
+        internal.cells[child_index] = InternalCell {
+            key: split.separator,
+            child: left,
+        };
+        internal.cells.insert(
+            child_index + 1,
+            InternalCell {
+                key: old_upper_key,
+                child: split.right,
+            },
+        );
+    }
+}
+
+fn split_internal(
+    pool: &mut BufferPool,
+    left_id: PageId,
+    internal: &InternalPage,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<Split> {
+    let weights: Vec<usize> = internal
+        .cells
+        .iter()
+        .map(|cell| 2 + cell.key.len() + 4 + 2)
+        .collect();
+    let promoted = balanced_internal_split(&weights)?;
+    let promoted_cell = internal.cells[promoted].clone();
+    let left = InternalPage {
+        cells: internal.cells[..promoted].to_vec(),
+        rightmost_child: promoted_cell.child,
+    };
+    let right = InternalPage {
+        cells: internal.cells[promoted + 1..].to_vec(),
+        rightmost_child: internal.rightmost_child,
+    };
+    let right_id = undo.allocate(pool)?;
+    stats.pages_read += 1;
+    let written: Result<()> = (|| {
+        encode_internal(pool.write(left_id)?, &left)?;
+        encode_internal(pool.write(right_id)?, &right)?;
+        Ok(())
+    })();
+    pool.unpin(right_id);
+    written?;
+    Ok(Split {
+        separator: promoted_cell.key,
+        right: right_id,
+    })
+}
+
+fn insert_recursive(
+    pool: &mut BufferPool,
+    id: PageId,
+    key: &[u8],
+    value: &[u8],
+    owner: TxnId,
+    undo: &mut UndoLog,
+    stats: &mut ExecStats,
+) -> Result<Option<Split>> {
+    pool.fetch(id)?;
+    stats.pages_read += 1;
+    if pool.read(id)?[0] == PAGE_LEAF {
+        let leaf = match decode_leaf(id, pool.read(id)?) {
+            Ok(leaf) => leaf,
+            Err(error) => {
+                pool.unpin(id);
+                return Err(error);
+            }
+        };
+        return insert_into_leaf(pool, id, leaf, key, value, owner, undo, stats);
+    }
+    let mut internal = match decode_internal(id, pool.read(id)?) {
+        Ok(internal) => internal,
+        Err(error) => {
+            pool.unpin(id);
+            return Err(error);
+        }
+    };
+    let child_index = internal.child_index(key);
+    let child = internal.child_at(child_index);
+    let child_split = match insert_recursive(pool, child, key, value, owner, undo, stats) {
+        Ok(split) => split,
+        Err(error) => {
+            pool.unpin(id);
+            return Err(error);
+        }
+    };
+    let Some(split) = child_split else {
+        pool.unpin(id);
+        return Ok(None);
+    };
+
+    let result = (|| {
+        undo.capture(pool, id, owner)?;
+        add_split_to_internal(&mut internal, child_index, child, split);
+        if internal.encoded_len() <= PAGE_SIZE {
+            encode_internal(pool.write(id)?, &internal)?;
+            Ok(None)
+        } else {
+            split_internal(pool, id, &internal, undo, stats).map(Some)
+        }
+    })();
+    pool.unpin(id);
+    result
 }
 
 pub fn delete(
