@@ -10,8 +10,9 @@
 //!
 //! 运行:
 //!   cargo test --release --test v1_storage_acceptance
-//!   cargo test --release --test v1_storage_acceptance --features failpoints   # R04 崩溃矩阵
-//!   cargo test --test v1_storage_acceptance -- --ignored                      # R01 大数据量
+//!       (R01/R02/R03/R06 全部执行,无 ignored/skipped)
+//!   cargo test --release --test v1_storage_acceptance --features failpoints
+//!       (额外执行 R04 崩溃矩阵)
 //!
 //! R01/R03 的大数据集由测试父进程生成到临时 SQL 文件,由**独立子进程**流式
 //! 加载;RSS 由父进程读取 `/proc/<子进程 pid>/status` 的 `VmHWM`,因此数据
@@ -72,7 +73,7 @@ const R01_BATCH_ROWS: u64 = 200;
 #[allow(dead_code)]
 const R01_KEYSET_PAGE_ROWS: i64 = 2000;
 #[allow(dead_code)]
-const R01_SEED: u64 = 0x5101_4E01;
+const R01_SEED: u64 = 0x01010001;
 
 /// R02:acceptance-map R02(100k 行,1000 次主键点查,页数 < 全表扫描 5%)。
 #[allow(dead_code)]
@@ -80,7 +81,7 @@ const R02_ROWS: u64 = 100_000;
 #[allow(dead_code)]
 const R02_POINT_LOOKUPS: u64 = 1000;
 #[allow(dead_code)]
-const R02_SEED: u64 = 0x5102_4E02;
+const R02_SEED: u64 = 0x02020002;
 
 /// R03:PRODUCT_REQUIREMENTS_V1 §R03 + acceptance-map R03(≥100 MiB,单行更新
 /// 后新增 WAL < 1 MiB)。
@@ -93,9 +94,9 @@ const R03_ROWS: u64 = 70_000;
 #[allow(dead_code)]
 const R03_PAYLOAD_LEN: usize = 1500;
 #[allow(dead_code)]
-const R03_SEED: u64 = 0x5103_4E03;
+const R03_SEED: u64 = 0x03030003;
 #[allow(dead_code)]
-const R03_EXTRA_TABLES: u64 = 40;
+const R03_EXTRA_TABLES: u64 = 64;
 
 /// R04:independent-acceptance.md §R04(6 个边界 × ≥20 个固定 seed)。
 #[allow(dead_code)]
@@ -111,7 +112,7 @@ const R04_BOUNDARIES: [&str; 6] = [
 const R04_SEEDS_PER_BOUNDARY: u64 = 20;
 
 /// R06 固定种子(仅用于生成 payload 内容,不影响断言阈值)。
-const R06_SEED: u64 = 0x5106_4E06;
+const R06_SEED: u64 = 0x06060006;
 
 use geekdb::v1::{Config, Database, ExecStats, OutcomeKind};
 use geekdb::{DbError, Row, Value};
@@ -2044,7 +2045,6 @@ fn r02_payload(id: u64) -> String {
 }
 
 #[test]
-#[ignore = "R02:100k 行 × 3 索引 + 全库结构审计(release 下运行)"]
 fn r02_persistent_btree_indexes_and_reuse() {
     let dir = temp_dir("r02");
     let db = Database::open_with_config(&dir, v1_config(8 * 1024 * 1024)).expect("open r02 db");
@@ -2328,6 +2328,124 @@ fn r02_persistent_btree_indexes_and_reuse() {
         .expect("freelist chain must stay walkable after reuse");
     assert_eq!(freed2.len() as u32, meta_reuse.freelist_count, "freelist chain after reuse");
 
+    // --- 6b. 升序插入对照:同构表按主键升序连续装载(规格 required "另做一组升序
+    // 插入作为对照"),再删除一个连续主键区间并复用 freed 页。
+    let asc_rows: u64 = 10_000;
+    must_exec(&mut s, "CREATE TABLE F_BTREE_ASC (id BIGINT PRIMARY KEY, uniq BIGINT UNIQUE, grp BIGINT, payload TEXT)");
+    must_exec(&mut s, "CREATE INDEX idx_grp_asc ON F_BTREE_ASC (grp)");
+    let t_asc = Instant::now();
+    let ascending_ids: Vec<u64> = (1..=asc_rows).collect();
+    for chunk in ascending_ids.chunks(250) {
+        s.begin().expect("begin ascending insert txn");
+        for &id in chunk {
+            must_exec(
+                &mut s,
+                &format!(
+                    "INSERT INTO F_BTREE_ASC VALUES ({}, {}, {}, {})",
+                    id,
+                    id + 2_000_000,
+                    id % 50,
+                    sql_quote(&r02_payload(id))
+                ),
+            );
+        }
+        s.commit().expect("commit ascending insert txn");
+    }
+    println!("EVIDENCE R02 ascending control: {asc_rows} rows loaded in {:?}", t_asc.elapsed());
+    assert_eq!(scalar(&mut s, "SELECT COUNT(*) FROM F_BTREE_ASC"), Value::BigInt(asc_rows as i64));
+
+    db.checkpoint().expect("checkpoint before ascending delete");
+    let asc_meta_before = DiskFile::open(&dir.join("data.gdb")).read_meta().expect("meta before ascending delete");
+    {
+        let mut d = DiskFile::open(&dir.join("data.gdb"));
+        let m = d.read_meta().unwrap();
+        let tabs = read_catalog(&mut d, m.catalog_root).expect("catalog after ascending load");
+        let a = tabs.iter().find(|t| t.name == "f_btree_asc").expect("F_BTREE_ASC def");
+        let (arows, aviol) = audit_tree_strict(&mut d, a.row_root, "fresh ascending row tree", true);
+        assert!(aviol.is_empty(), "R02: ascending control tree violates the frozen B+Tree contract: {aviol:?}");
+        let (aix, aviol2) = audit_tree_strict(
+            &mut d,
+            a.indexes.iter().find(|(n, _)| n == "idx_grp_asc").unwrap().1,
+            "fresh ascending idx_grp_asc",
+            true,
+        );
+        assert!(aviol2.is_empty(), "R02: ascending control index violates the contract: {aviol2:?}");
+        assert_eq!(arows.cells as u64, asc_rows, "ascending control row tree must hold every key");
+        assert_eq!(aix.cells as u64, asc_rows, "ascending control index must hold every key");
+        println!(
+            "EVIDENCE R02 ascending tree: leaves={} cells={} height={}; idx leaves={} cells={} height={}",
+            arows.leaves.len(), arows.cells, arows.height, aix.leaves.len(), aix.cells, aix.height
+        );
+    }
+
+    let asc_lo: u64 = 1_500;
+    let asc_hi: u64 = 5_499;
+    let asc_del_rows = asc_hi - asc_lo + 1;
+    // 未提交页不可淘汰,因此按 100 行/事务分批删除(连续区间整体仍覆盖
+    // [asc_lo, asc_hi],每笔事务是一次原子提交)。
+    let asc_victims: Vec<u64> = (asc_lo..=asc_hi).collect();
+    let mut asc_deleted = 0u64;
+    for chunk in asc_victims.chunks(100) {
+        s.begin().expect("begin ascending delete txn");
+        for id in chunk {
+            let o = must_exec(&mut s, &format!("DELETE FROM F_BTREE_ASC WHERE id = {id}"));
+            assert_eq!(o.affected, 1, "ascending delete of id {id} must affect exactly one row");
+            asc_deleted += o.affected;
+        }
+        s.commit().expect("commit ascending delete txn");
+    }
+    assert_eq!(asc_deleted, asc_del_rows, "contiguous ascending delete must remove exactly {asc_del_rows} rows");
+    db.checkpoint().expect("checkpoint after ascending delete");
+    let asc_meta_after = DiskFile::open(&dir.join("data.gdb")).read_meta().expect("meta after ascending delete");
+    println!(
+        "EVIDENCE R02 contiguous delete [{asc_lo}, {asc_hi}] ({asc_del_rows} rows): freelist_count {} -> {}",
+        asc_meta_before.freelist_count, asc_meta_after.freelist_count
+    );
+    assert!(
+        asc_meta_after.freelist_count > asc_meta_before.freelist_count,
+        "R02: contiguous deletion must publish freed pages to the freelist ({} -> {})",
+        asc_meta_before.freelist_count, asc_meta_after.freelist_count
+    );
+
+    let asc_pages_before = fs::metadata(dir.join("data.gdb")).unwrap().len() / PAGE_SIZE as u64;
+    let asc_new_ids: Vec<u64> = (120_000u64..(120_000 + asc_del_rows)).collect();
+    for chunk in asc_new_ids.chunks(250) {
+        s.begin().expect("begin ascending reinsert txn");
+        for &id in chunk {
+            must_exec(
+                &mut s,
+                &format!(
+                    "INSERT INTO F_BTREE_ASC VALUES ({}, {}, {}, {})",
+                    id,
+                    id + 2_000_000,
+                    id % 50,
+                    sql_quote(&r02_payload(id))
+                ),
+            );
+        }
+        s.commit().expect("commit ascending reinsert txn");
+    }
+    let asc_pages_after = fs::metadata(dir.join("data.gdb")).unwrap().len() / PAGE_SIZE as u64;
+    db.checkpoint().expect("checkpoint after ascending reinsert");
+    let asc_meta_reuse = DiskFile::open(&dir.join("data.gdb")).read_meta().expect("meta after ascending reinsert");
+    assert_eq!(scalar(&mut s, "SELECT COUNT(*) FROM F_BTREE_ASC"), Value::BigInt(asc_rows as i64), "ascending table count must be restored after delete + reinsert");
+    let asc_consumed = asc_meta_after.freelist_count as i64 - asc_meta_reuse.freelist_count as i64;
+    println!(
+        "EVIDENCE R02 ascending reuse: file pages {asc_pages_before} -> {asc_pages_after} ({} new), freelist {} -> {} ({} pages consumed)",
+        asc_pages_after - asc_pages_before,
+        asc_meta_after.freelist_count, asc_meta_reuse.freelist_count, asc_consumed
+    );
+    assert!(
+        asc_consumed > 0,
+        "R02: ascending re-insert consumed none of the {} freed pages (freelist {} -> {})",
+        asc_meta_after.freelist_count, asc_meta_after.freelist_count, asc_meta_reuse.freelist_count
+    );
+    assert!(
+        asc_pages_after - asc_pages_before < asc_del_rows,
+        "R02: re-inserting {asc_del_rows} rows grew the file by {} pages; freed pages are not being reused",
+        asc_pages_after - asc_pages_before
+    );
+
     // --- 7. 重启一致性:关闭后重新打开,数据/索引/删除结果全部一致。
     let expected_ids: BTreeSet<u64> = (1..=R02_ROWS).filter(|i| i % 50 != 7).chain(200_001..=(200_000 + deleted)).collect();
     let sample: Vec<u64> = expected_ids.iter().copied().take(400).step_by(2).collect();
@@ -2363,6 +2481,15 @@ fn r02_persistent_btree_indexes_and_reuse() {
         Value::BigInt(expected_ids.len() as i64),
         "count via full scan after restart"
     );
+    assert_eq!(
+        must_select(&mut s2, "SELECT COUNT(*) FROM F_BTREE_ASC").0[0][0],
+        Value::BigInt(asc_rows as i64),
+        "ascending control table must survive restart"
+    );
+    let (asc_gone, _) = must_select(&mut s2, &format!("SELECT id FROM F_BTREE_ASC WHERE id >= {asc_lo} AND id <= {asc_hi}"));
+    assert!(asc_gone.is_empty(), "contiguous deleted range must stay gone after restart");
+    let (asc_new, _) = must_select(&mut s2, "SELECT id FROM F_BTREE_ASC WHERE id >= 120000");
+    assert_eq!(asc_new.len() as u64, asc_del_rows, "ascending reinserted rows must survive restart");
 
     // --- 8. 全库结构审计(独立解析 data.gdb)。
     let mut disk = DiskFile::open(&dir.join("data.gdb"));
@@ -2513,14 +2640,13 @@ fn r03_payload(seed: u64, id: u64) -> String {
 }
 
 #[test]
-#[ignore = "R03:100 MiB 基线 + WAL/检查点字节审计(release 下运行)"]
 fn r03_incremental_wal_checkpoint_and_reclaim() {
     let dir = temp_dir("r03");
     // 阈值 0 = 关闭自动检查点,以便逐字节观察 WAL 增长与手动检查点行为。
     let db = Database::open_with_config(&dir, r03_config(8 * 1024 * 1024, 4 * 1024 * 1024, 0)).expect("open r03");
     let mut s = db.session().unwrap();
 
-    // --- 1. 建 41 张表、装载 >=100 MiB 用户数据(强制 catalog 有体量)。
+    // --- 1. 建 65 张表(T_MAIN + 64 个小表)、装载 >=100 MiB 用户数据(强制 catalog 有体量)。
     let t0 = Instant::now();
     must_exec(&mut s, "CREATE TABLE T_MAIN (id BIGINT PRIMARY KEY, grp BIGINT, payload TEXT)");
     let mut user_payload = 0u64;
@@ -2535,17 +2661,18 @@ fn r03_incremental_wal_checkpoint_and_reclaim() {
         s.commit().expect("commit r03 load txn");
     }
     for t in 0..R03_EXTRA_TABLES {
-        must_exec(&mut s, &format!("CREATE TABLE T_X{t} (id BIGINT PRIMARY KEY, v BIGINT)"));
+        must_exec(&mut s, &format!("CREATE TABLE T_X{t} (id BIGINT PRIMARY KEY, v BIGINT, note TEXT)"));
         s.begin().expect("begin x txn");
         for id in 1..=20u64 {
-            must_exec(&mut s, &format!("INSERT INTO T_X{t} VALUES ({id}, {})", id * 7));
+            must_exec(&mut s, &format!("INSERT INTO T_X{t} VALUES ({id}, {}, {})", id * 7, sql_quote(&format!("row-{t}-{id}"))));
         }
         s.commit().expect("commit x txn");
     }
     println!(
-        "EVIDENCE R03 baseline: {} rows + {} tables in {:?}, user payload = {} bytes (min {R03_MIN_USER_PAYLOAD_BYTES})",
+        "EVIDENCE R03 baseline: {} rows + {} extra tables ({} total) in {:?}, user payload = {} bytes (min {R03_MIN_USER_PAYLOAD_BYTES})",
         R03_ROWS,
         R03_EXTRA_TABLES,
+        R03_EXTRA_TABLES + 1,
         t0.elapsed(),
         user_payload
     );
@@ -2708,6 +2835,31 @@ fn r03_incremental_wal_checkpoint_and_reclaim() {
         rec.pages.len() * PAGE_SIZE / 1024,
         R03_MAX_WAL_PER_COMMIT as usize / 1024
     );
+    // independent-acceptance.md §R03 场景 2:遍历 catalog BTree 收集 catalog 页
+    // 集合,断言单行更新的 Commit 记录不含 catalog 页(证明提交没有序列化整个 Catalog)。
+    {
+        let mut disk = DiskFile::open(&dir.join("data.gdb"));
+        let m = disk.read_meta().expect("R03: meta for catalog page set");
+        let (catalog, _) = audit_tree(&mut disk, m.catalog_root, "catalog for update");
+        let catalog_overlap: Vec<u32> = rec.pages.iter().copied().filter(|p| catalog.pages.contains(p)).collect();
+        println!(
+            "EVIDENCE R03 single-row update commit pages: {:?}; catalog tree pages = {}; overlap = {:?}",
+            rec.pages,
+            catalog.pages.len(),
+            catalog_overlap
+        );
+        assert!(
+            catalog.pages.len() >= 2,
+            "R03: the catalog tree must span multiple pages with {} tables, got {} pages; a single-page catalog cannot prove incremental commits",
+            R03_EXTRA_TABLES + 1,
+            catalog.pages.len()
+        );
+        assert!(
+            catalog_overlap.is_empty(),
+            "R03: the single-row update commit must not carry catalog pages, carried {catalog_overlap:?}"
+        );
+    }
+
     let (rows, _) = must_select(&mut s, &format!("SELECT payload FROM T_MAIN WHERE id = {target}"));
     assert_eq!(
         rows[0][0],
@@ -2715,7 +2867,7 @@ fn r03_incremental_wal_checkpoint_and_reclaim() {
         "updated payload must be readable"
     );
 
-    // --- 5. 提交不做全量 catalog 序列化:在第 41 张表之后再建两张表,
+    // --- 5. 提交不做全量 catalog 序列化:在第 65 张表之后再建两张表,
     //        DDL 提交增量必须远小于 catalog 体量,且不随表数量线性膨胀。
     let cat_pages: usize = {
         let mut d = DiskFile::open(&dir.join("data.gdb"));
@@ -2858,7 +3010,6 @@ fn r03_incremental_wal_checkpoint_and_reclaim() {
 }
 
 #[test]
-#[ignore = "R03:自动检查点阈值(release 下运行)"]
 fn r03_auto_checkpoint_keeps_wal_bounded() {
     let dir = temp_dir("r03auto");
     // 段 4 MiB、阈值 2 MiB:超过阈值必须在提交返回前于排他闩内做检查点。
@@ -2988,7 +3139,6 @@ fn child_lines(child: &mut std::process::Child) -> (Vec<String>, Option<std::pro
 }
 
 #[test]
-#[ignore = "R06:锁超时/会话生命周期/第二进程(release 下运行)"]
 fn r06_lock_timeout_session_lifecycle_and_busy() {
     let dir = temp_dir("r06");
     let lock_ms = 300u64;
