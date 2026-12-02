@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{DbError, Result};
 use crate::v1::pager::{PageId, PAGE_SIZE};
-use crate::wal::TxnId;
+use crate::wal::{failpoints, TxnId};
 
 pub const WAL_MAGIC: u32 = 0x4C41_5747;
 pub const WAL_VERSION: u16 = 2;
@@ -243,6 +243,72 @@ fn parse_segment_name(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// 列出并校验段序号:非法条目/序号 0/非普通文件/缺号 → WalCorrupted。
+/// open 与 scan 共用同一套段完整性判定。
+fn list_segment_seqs(wal_dir: &Path) -> Result<Vec<u64>> {
+    let mut seqs = Vec::new();
+    for entry in fs::read_dir(wal_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| {
+            DbError::WalCorrupted("non-utf8 wal segment name".into())
+        })?;
+        let seq = parse_segment_name(name).ok_or_else(|| {
+            DbError::WalCorrupted(format!("unexpected wal entry {name}"))
+        })?;
+        if seq == 0 {
+            return Err(DbError::WalCorrupted(format!(
+                "segment sequence must start at 1, found {name}"
+            )));
+        }
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            return Err(DbError::WalCorrupted(format!(
+                "wal entry {name} is not a regular file"
+            )));
+        }
+        seqs.push(seq);
+    }
+    seqs.sort_unstable();
+    for pair in seqs.windows(2) {
+        if pair[1] != pair[0] + 1 {
+            return Err(DbError::WalCorrupted(format!(
+                "wal segment sequence gap: {} -> {}",
+                pair[0], pair[1]
+            )));
+        }
+    }
+    Ok(seqs)
+}
+
+/// scan 第 c 步:头部可读时先校验 magic/version/record_len≥36/
+/// record_len==36+payload_len,任一不符 → WalCorrupted。必须先于截尾判定,
+/// 不得把长度损坏伪装成物理截断。返回一致的 record_len。
+fn validate_record_header(bytes: &[u8]) -> Result<usize> {
+    debug_assert!(bytes.len() >= WAL_HEADER_LEN);
+    let record_len = read_u32(bytes, 0) as usize;
+    let magic = read_u32(bytes, 4);
+    if magic != WAL_MAGIC {
+        return Err(DbError::WalCorrupted(format!("bad magic {magic:#010x}")));
+    }
+    let version = read_u16(bytes, 8);
+    if version != WAL_VERSION {
+        return Err(DbError::WalCorrupted(format!("bad version {version}")));
+    }
+    if record_len < MIN_RECORD_LEN {
+        return Err(DbError::WalCorrupted(format!(
+            "record_len {record_len} below minimum {MIN_RECORD_LEN}"
+        )));
+    }
+    let payload_len = read_u32(bytes, 28) as usize;
+    if record_len as u64 != WAL_HEADER_LEN as u64 + payload_len as u64 + 4 {
+        return Err(DbError::WalCorrupted(format!(
+            "record_len {record_len} != 36 + payload_len {payload_len}"
+        )));
+    }
+    Ok(record_len)
+}
+
 impl WalV1 {
     /// 定位/创建当前段,不做恢复。`dir` 为数据库根目录,段位于 `dir/wal/`。
     /// 段序号从 1 开始、严格连续;缺号或非法条目报 WalCorrupted。
@@ -254,39 +320,10 @@ impl WalV1 {
         }
         let wal_dir = dir.join("wal");
         fs::create_dir_all(&wal_dir)?;
-        let mut seqs = Vec::new();
+        let seqs = list_segment_seqs(&wal_dir)?;
         let mut total_bytes = 0u64;
-        for entry in fs::read_dir(&wal_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_str().ok_or_else(|| {
-                DbError::WalCorrupted("non-utf8 wal segment name".into())
-            })?;
-            let seq = parse_segment_name(name).ok_or_else(|| {
-                DbError::WalCorrupted(format!("unexpected wal entry {name}"))
-            })?;
-            if seq == 0 {
-                return Err(DbError::WalCorrupted(format!(
-                    "segment sequence must start at 1, found {name}"
-                )));
-            }
-            let meta = entry.metadata()?;
-            if !meta.is_file() {
-                return Err(DbError::WalCorrupted(format!(
-                    "wal entry {name} is not a regular file"
-                )));
-            }
-            total_bytes += meta.len();
-            seqs.push(seq);
-        }
-        seqs.sort_unstable();
-        for pair in seqs.windows(2) {
-            if pair[1] != pair[0] + 1 {
-                return Err(DbError::WalCorrupted(format!(
-                    "wal segment sequence gap: {} -> {}",
-                    pair[0], pair[1]
-                )));
-            }
+        for seq in &seqs {
+            total_bytes += fs::metadata(segment_path(&wal_dir, *seq))?.len();
         }
         let current_seq = seqs.last().copied().unwrap_or(1);
         let current_file = OpenOptions::new()
@@ -342,9 +379,22 @@ impl WalV1 {
         if self.current_size > 0 && self.current_size + len > self.segment_bytes {
             self.rotate()?;
         }
+        if failpoints::is_active("v1_wal_mid_write") {
+            // Crash part-way through the record write: the segment ends at a
+            // legal prefix of the record and recovery must truncate the tail.
+            let prefix_len = bytes.len() / 2;
+            self.current_file.write_all(&bytes[..prefix_len])?;
+            failpoints::crash("v1_wal_mid_write");
+        }
+        // write_all → flush → sync_all; any I/O failure propagates and leaves
+        // current_size/total_bytes/next_lsn untouched (fault state, no publish).
         self.current_file.write_all(bytes)?;
         self.current_file.flush()?;
         self.current_file.sync_all()?;
+        if failpoints::is_active("v1_wal_after_sync") {
+            // The complete record is durable but not yet published/returned.
+            failpoints::crash("v1_wal_after_sync");
+        }
         self.current_size += len;
         self.total_bytes += len;
         Ok(())
@@ -364,8 +414,96 @@ impl WalV1 {
         Ok(())
     }
 
-    pub fn scan(_dir: &Path) -> Result<ScanOutcome> {
-        todo!("A5: 恢复判定顺序 a–f(wal-checkpoint.md 第 5 节);损坏不得伪装截断")
+    /// 恢复原语(wal-checkpoint.md 第 5 节第 3 步 a–f):按序号扫描全部段,
+    /// 逐记录判定,返回完整记录序列 + 截尾字节数 + 最大 Commit txn_id。
+    /// 仅最后一段允许物理截尾,截断后文件落在最后完整记录边界并 sync;
+    /// 头部/校验和/payload/lsn 顺序损坏 → WalCorrupted 且不改动任何文件。
+    /// 本原语只做日志判定与截尾,页重放/meta 采纳由 checkpoint::recover 编排。
+    pub fn scan(dir: &Path) -> Result<ScanOutcome> {
+        let wal_dir = dir.join("wal");
+        let mut outcome = ScanOutcome {
+            records: Vec::new(),
+            truncated_bytes: 0,
+            max_txn_id: 0,
+        };
+        if !wal_dir.exists() {
+            return Ok(outcome);
+        }
+        let seqs = list_segment_seqs(&wal_dir)?;
+        let Some(&last_seq) = seqs.last() else {
+            return Ok(outcome);
+        };
+        // Commit 的 lsn 严格递增;Checkpoint 的 lsn = 最后提交 lsn(第 4 节 B),
+        // 允许与前一记录相等,但不得回退。
+        let mut last_lsn: Option<Lsn> = None;
+        for seq in &seqs {
+            let path = segment_path(&wal_dir, *seq);
+            let data = fs::read(&path)?;
+            let is_last = *seq == last_seq;
+            let mut offset = 0usize;
+            let mut truncate_at: Option<usize> = None;
+            while offset < data.len() {
+                let remaining = &data[offset..];
+                // b. 剩余不足头部 → 物理截断(仅最后一段)。
+                if remaining.len() < WAL_HEADER_LEN {
+                    if !is_last {
+                        return Err(DbError::WalCorrupted(format!(
+                            "segment {seq:06} ends with {} unreadable header bytes; \
+                             only the last segment may be truncated",
+                            remaining.len()
+                        )));
+                    }
+                    truncate_at = Some(offset);
+                    outcome.truncated_bytes = remaining.len() as u64;
+                    break;
+                }
+                // c. 头部一致性先于截尾判定,长度损坏不得伪装截断。
+                let record_len = validate_record_header(remaining)?;
+                // d. 头部一致但剩余不足整记录 → 物理截断(仅最后一段)。
+                if remaining.len() < record_len {
+                    if !is_last {
+                        return Err(DbError::WalCorrupted(format!(
+                            "segment {seq:06} ends inside a record; \
+                             only the last segment may be truncated"
+                        )));
+                    }
+                    truncate_at = Some(offset);
+                    outcome.truncated_bytes = remaining.len() as u64;
+                    break;
+                }
+                // e. 整记录:checksum/payload 结构(decode_record)+ lsn 顺序。
+                let rec = decode_record(&remaining[..record_len])?;
+                let lsn = match &rec {
+                    Record::Commit(commit) => commit.lsn,
+                    Record::Checkpoint(checkpoint) => checkpoint.checkpoint_lsn,
+                };
+                if let Some(prev) = last_lsn {
+                    let ordered = match &rec {
+                        Record::Commit(_) => lsn > prev,
+                        Record::Checkpoint(_) => lsn >= prev,
+                    };
+                    if !ordered {
+                        return Err(DbError::WalCorrupted(format!(
+                            "record lsn {lsn} violates ordering against previous lsn {prev}"
+                        )));
+                    }
+                }
+                last_lsn = Some(lsn);
+                if let Record::Commit(commit) = &rec {
+                    outcome.max_txn_id = outcome.max_txn_id.max(commit.txn_id);
+                }
+                outcome.records.push(rec);
+                offset += record_len;
+            }
+            // f. 截断后文件落在最后完整记录边界;损坏路径已在上面提前返回,
+            // 不会改动任何文件。
+            if let Some(end) = truncate_at {
+                let file = OpenOptions::new().write(true).open(&path)?;
+                file.set_len(end as u64)?;
+                file.sync_all()?;
+            }
+        }
+        Ok(outcome)
     }
 
     pub fn delete_segments_below(&mut self, _checkpoint_lsn: Lsn) -> Result<()> {
