@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::Bound;
 
@@ -57,18 +58,70 @@ pub(crate) fn plan_query(
     let first_source = query.sources.first().ok_or_else(|| {
         DbError::InvalidOperation("SELECT requires at least one source".into())
     })?;
+    let required_columns = required_columns(query);
 
     let mut conjuncts = Vec::new();
     if let Some(filter) = &query.filter {
         collect_conjuncts(filter, &mut conjuncts);
     }
 
-    let mut current = plan_source(first_source, &conjuncts, catalog, params)?;
-    for source in query.sources.iter().skip(1) {
+    // A WHERE conjunct that references exactly one source can run at that
+    // source, except when the source is the right input of a LEFT JOIN. In the
+    // latter case filtering first would remove rows before they can be
+    // NULL-extended. ON predicates deliberately remain on their Join nodes.
+    let pushdown: Vec<Option<usize>> = conjuncts
+        .iter()
+        .map(|expr| {
+            let mut referenced = BTreeSet::new();
+            visit_expr_columns(expr, &mut |source, _| {
+                referenced.insert(source);
+            });
+            if referenced.len() != 1 {
+                return None;
+            }
+            let source = *referenced.first().expect("one referenced source");
+            let right_of_left_join = query.sources.get(source).is_some_and(|source| {
+                source
+                    .join
+                    .as_ref()
+                    .is_some_and(|(kind, _)| *kind == JoinKind::Left)
+            });
+            (!right_of_left_join).then_some(source)
+        })
+        .collect();
+
+    let local_conjuncts = |source: usize| -> Vec<&BoundExpr> {
+        conjuncts
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| pushdown[*position] == Some(source))
+            .map(|(_, expr)| *expr)
+            .collect()
+    };
+    let source_columns = |source: usize| -> Vec<usize> {
+        required_columns[source].iter().copied().collect()
+    };
+
+    let mut current = plan_source(
+        first_source,
+        0,
+        &local_conjuncts(0),
+        source_columns(0),
+        catalog,
+        params,
+    )?;
+    for (source_index, source) in query.sources.iter().enumerate().skip(1) {
         let (kind, on) = source.join.as_ref().ok_or_else(|| {
             DbError::Internal("joined source is missing its JOIN condition".into())
         })?;
-        let right = plan_source(source, &[], catalog, params)?;
+        let right = plan_source(
+            source,
+            source_index,
+            &local_conjuncts(source_index),
+            source_columns(source_index),
+            catalog,
+            params,
+        )?;
         current = Plan::Join {
             kind: *kind,
             left: Box::new(current),
@@ -77,12 +130,16 @@ pub(crate) fn plan_query(
         };
     }
 
-    // Keep the complete predicate above every join. In particular, filtering a
-    // right input before a LEFT JOIN would incorrectly discard NULL-extended rows.
-    if let Some(filter) = &query.filter {
+    let residual: Vec<&BoundExpr> = conjuncts
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| pushdown[*position].is_none())
+        .map(|(_, expr)| *expr)
+        .collect();
+    if let Some(predicate) = conjunction(&residual) {
         current = Plan::Filter {
             input: Box::new(current),
-            predicate: filter.clone(),
+            predicate,
         };
     }
 
@@ -156,33 +213,113 @@ fn collect_conjuncts<'a>(expr: &'a BoundExpr, output: &mut Vec<&'a BoundExpr>) {
     }
 }
 
+fn required_columns(query: &BoundQuery) -> Vec<BTreeSet<usize>> {
+    let mut required = vec![BTreeSet::new(); query.sources.len()];
+    for source in &query.sources {
+        if let Some((_, on)) = &source.join {
+            visit_expr_columns(on, &mut |source, column| {
+                if let Some(required) = required.get_mut(source) {
+                    required.insert(column);
+                }
+            });
+        }
+    }
+    for expr in query
+        .projection
+        .iter()
+        .chain(query.filter.iter())
+        .chain(query.group_by.iter())
+        .chain(query.having.iter())
+        .chain(query.order_by.iter().map(|(expr, _)| expr))
+        .chain(query.limit.iter())
+        .chain(query.offset.iter())
+    {
+        visit_expr_columns(expr, &mut |source, column| {
+            if let Some(required) = required.get_mut(source) {
+                required.insert(column);
+            }
+        });
+    }
+    required
+}
+
+fn visit_expr_columns(expr: &BoundExpr, visitor: &mut impl FnMut(usize, usize)) {
+    match expr {
+        BoundExpr::Column { source, index } => visitor(*source, *index),
+        BoundExpr::Binary { left, right, .. } => {
+            visit_expr_columns(left, visitor);
+            visit_expr_columns(right, visitor);
+        }
+        BoundExpr::Unary { operand, .. } | BoundExpr::IsNull { operand, .. } => {
+            visit_expr_columns(operand, visitor);
+        }
+        BoundExpr::InList { operand, list, .. } => {
+            visit_expr_columns(operand, visitor);
+            for item in list {
+                visit_expr_columns(item, visitor);
+            }
+        }
+        BoundExpr::InSubquery { operand, .. } => visit_expr_columns(operand, visitor),
+        BoundExpr::Aggregate { arg: Some(arg), .. } => visit_expr_columns(arg, visitor),
+        BoundExpr::Literal(_)
+        | BoundExpr::Param(_)
+        | BoundExpr::Exists { .. }
+        | BoundExpr::ScalarSubquery(_)
+        | BoundExpr::Aggregate { arg: None, .. } => {}
+    }
+}
+
+fn conjunction(conjuncts: &[&BoundExpr]) -> Option<BoundExpr> {
+    let (first, rest) = conjuncts.split_first()?;
+    let mut predicate = (**first).clone();
+    for conjunct in rest {
+        predicate = BoundExpr::Binary {
+            op: BinaryOp::And,
+            left: Box::new(predicate),
+            right: Box::new((**conjunct).clone()),
+        };
+    }
+    Some(predicate)
+}
+
 fn plan_source(
     source: &BoundSource,
+    source_index: usize,
     conjuncts: &[&BoundExpr],
+    columns: Vec<usize>,
     catalog: &CatalogCache,
     params: &[Value],
 ) -> Result<Plan> {
     let table = catalog
         .get(&source.table)
         .ok_or_else(|| DbError::UnknownTable(source.table.clone()))?;
-    // The executor currently addresses raw source/index slots. Carrying every
-    // column avoids changing those slots until projection pruning is coordinated.
-    let columns = (0..table.columns.len()).collect();
-
-    if let Some((index, range)) = choose_index(table, conjuncts, params)? {
-        Ok(Plan::IndexScan {
+    let access = if let Some((index, range)) =
+        choose_index(table, source_index, conjuncts, params)?
+    {
+        Plan::IndexScan {
             table: source.table.clone(),
             index,
             range,
             columns,
-        })
+        }
     } else {
-        Ok(Plan::Scan {
+        Plan::Scan {
             table: source.table.clone(),
             alias: source.alias.clone(),
             columns,
-        })
-    }
+        }
+    };
+
+    // Keep local predicates above the access path as residual checks. Besides
+    // covering non-indexed conjuncts, this preserves exact equality semantics
+    // for encoded secondary-key prefix ranges.
+    Ok(match conjunction(conjuncts) {
+        Some(predicate) => Plan::Filter {
+            input: Box::new(access),
+            predicate,
+        },
+        None => access,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -194,12 +331,13 @@ struct Comparison<'a> {
 
 fn choose_index(
     table: &TableDef,
+    source: usize,
     conjuncts: &[&BoundExpr],
     params: &[Value],
 ) -> Result<Option<(IndexChoice, KeyRange)>> {
     let comparisons: Vec<Comparison<'_>> = conjuncts
         .iter()
-        .filter_map(|expr| comparison_for_source(expr, 0))
+        .filter_map(|expr| comparison_for_source(expr, source))
         .collect();
 
     if let Some(pk) = table.pk_column {
