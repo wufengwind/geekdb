@@ -1217,6 +1217,67 @@ pub fn free_tree(
     Ok(())
 }
 
+/// Materialise a bounded scan using an exclusive `&mut BufferPool`.
+///
+/// The frozen [`range`] cursor borrows a [`SharedPool`] because it may outlive
+/// the caller's lock. Catalog/index maintenance (CREATE INDEX, foreign-key
+/// checks) already holds `&mut BufferPool` and uses this helper instead of
+/// re-implementing leaf decoding outside this module. Ordering and bound
+/// semantics are identical to [`range`].
+pub fn scan_range(
+    pool: &mut BufferPool,
+    root: PageId,
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+    stats: &mut ExecStats,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    if root == 0 {
+        return Ok(Vec::new());
+    }
+    let key = match &start {
+        Bound::Included(key) | Bound::Excluded(key) => Some(key.as_slice()),
+        Bound::Unbounded => None,
+    };
+    let (_, mut leaf) = locate_leaf(pool, root, key, stats)?;
+    let mut index = match &start {
+        Bound::Included(key) => leaf
+            .cells
+            .partition_point(|cell| cell.key.as_slice() < key.as_slice()),
+        Bound::Excluded(key) => leaf
+            .cells
+            .partition_point(|cell| cell.key.as_slice() <= key.as_slice()),
+        Bound::Unbounded => 0,
+    };
+
+    let mut out = Vec::new();
+    loop {
+        while index < leaf.cells.len() {
+            let cell = &leaf.cells[index];
+            index += 1;
+            let past_end = match &end {
+                Bound::Included(end) => cell.key.as_slice() > end.as_slice(),
+                Bound::Excluded(end) => cell.key.as_slice() >= end.as_slice(),
+                Bound::Unbounded => false,
+            };
+            if past_end {
+                return Ok(out);
+            }
+            let value = read_cell_value(pool, cell, stats)?;
+            out.push((cell.key.clone(), value));
+        }
+        let right = leaf.right_sibling;
+        if right == 0 {
+            return Ok(out);
+        }
+        pool.fetch(right)?;
+        stats.pages_read += 1;
+        let decoded = decode_leaf(right, pool.read(right)?);
+        pool.unpin(right);
+        leaf = decoded?;
+        index = 0;
+    }
+}
+
 pub fn range(
     pool: &SharedPool,
     root: PageId,
