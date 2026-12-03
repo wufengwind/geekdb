@@ -1,5 +1,99 @@
 # GeekDB v1 产品轮最终验证记录（R01–R16）
 
+> **当前恢复子任务 1（本文件最上方的记录为本次实测）**
+> - 交接执行编号：`1e97795ad1a8`；恢复次数：0；监督轮次：1。
+> - 工作区：`/root/multi-agent-db/workspaces/20a3173df949`
+> - 分支：`task/20a3173df949`（未合并、未推送、未操作 main）
+> - 真实 HEAD：`5fd5367248af07979177f0e749e42fa7577da1d4`
+>   （`docs(v1): record real per-requirement R01-R16 acceptance runs in this worktree`）。
+> - 开始验证前 `git status --short` 无输出；本次只更新本文档，不修改 `src/`、`tests/` 或冻结 `spec/`。
+> - 本文只是实际验证记录，不是产品验收或发布标记；产品验收标记仍由编排器/集成控制器负责。
+
+## 本次独立验证：统一产品验收入口
+
+### 1. 单独编译（先执行）
+
+```sh
+cargo test --release --test product_acceptance --features failpoints --no-run
+```
+
+实际结果：**exit 0**；`Finished release profile [optimized] target(s) in 5.38s`；生成
+`tests/product_acceptance.rs` 的 release 测试可执行文件。该步骤与下面的运行步骤分开执行、分开记录。
+
+### 2. 单独串行运行（不加 `--nocapture`）
+
+```sh
+cargo test --release --test product_acceptance --features failpoints -- --test-threads=1
+```
+
+实际结果：**exit 0**；挂钟时间以 libtest 汇总为准：**300.09 s（5m0.09s）**。完整汇总行：
+
+```text
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 300.09s
+```
+
+本次捕获窗口中逐项出现的真实测试名与结果如下（16 项全部 `ok`，没有过滤、忽略或失败）：
+
+| 需求 | 本次统一入口的实际输出行 | 子进程证据 |
+|---|---|---|
+| R01 | `test req_r01_bounded_page_storage_and_buffer_pool ... ok` | `target/product-acceptance-evidence/R01-*.log` |
+| R02 | `test req_r02_persistent_btree_and_secondary_indexes ... ok` | `target/product-acceptance-evidence/R02-*.log` |
+| R03 | `test req_r03_incremental_wal_checkpoint_and_reclaim ... ok` | `target/product-acceptance-evidence/R03-*.log` |
+| R04 | `test req_r04_crash_and_corruption_recovery ... ok` | `target/product-acceptance-evidence/R04-*.log` |
+| R05 | `test req_r05_concurrent_sessions_and_isolation ... ok` | `target/product-acceptance-evidence/R05-*.log` |
+| R06 | `test req_r06_conflict_and_resource_lifecycle ... ok` | `target/product-acceptance-evidence/R06-*.log` |
+| R07 | `test req_r07_schema_and_constraints ... ok` | `target/product-acceptance-evidence/R07-*.log` |
+| R08 | `test req_r08_relational_queries ... ok` | `target/product-acceptance-evidence/R08-*.log` |
+| R09 | `test req_r09_grouping_and_result_shaping ... ok` | `target/product-acceptance-evidence/R09-*.log` |
+| R10 | `test req_r10_subqueries_and_expressions ... ok` | `target/product-acceptance-evidence/R10-*.log` |
+| R11 | `test req_r11_observable_optimizer ... ok` | `target/product-acceptance-evidence/R11-*.log` |
+| R12 | `test req_r12_embedded_api_and_order_sample ... ok` | `target/product-acceptance-evidence/R12-*.log` |
+| R13 | `test req_r13_sql_differential_against_sqlite3 ... ok` | `target/product-acceptance-evidence/R13-*.log` |
+| R14 | `test req_r14_state_machine_and_concurrency_history ... ok` | `target/product-acceptance-evidence/R14-*.log` |
+| R15 | `test req_r15_release_performance_and_resource_baseline ... ok` | `target/product-acceptance-evidence/R15-*.log` |
+| R16 | `test req_r16_release_migration_backup_and_format ... ok` | `target/product-acceptance-evidence/R16-*.log` |
+
+harness 自身真实 spawn 各 release+failpoints 子测试，拒绝零测试、过滤或失败，并将每个子进程的命令、
+退出码、stdout/stderr 写入上述证据目录。本次运行后目录中有 20 个日志文件；`target/` 是 gitignore
+产物，不提交。统一入口的紧凑输出保留了全部 16 个 `test req_rNN_... ... ok` 行，不再依赖被截断的
+`--all-targets` 输出或文字声明代替运行记录。
+
+### 3. 本次未覆盖风险与边界
+
+- R04 验证仍是独立子进程 `abort()` 的进程中断边界，**不是真实掉电验证**。
+- 本次没有借统一入口把缺失的冻结字面 target 名伪装成字面通过；历史记录第 8 节登记的命名、
+  独立 QA 细项、冷备份及其他限制仍需控制器/QA 裁决。
+- R12 多个长子命令的证据文件仍存在 slug 截断碰撞风险；统一入口的 16 项通过行与 harness 内
+  对每个具名子测试的断言均真实执行，但不能把被覆盖的日志当成各自独立留存。
+- 本次没有真实验收失败，因此未做实现修复，也未修改任何测试或冻结规格；不单方面宣称产品完成。
+
+## 本次独立验证：release 构建与全量回归
+
+以下两条均在上述统一入口之后分别独立执行；没有用全量命令替代统一入口的 16 行验收证据。
+
+1. `cargo build --release` → **exit 0**；
+   `Finished release profile [optimized] target(s) in 2.89s`。
+2. `cargo test --all-targets --features failpoints` → **exit 0**；编译阶段 finished in 13.13s。
+   实测共有 38 个 `test result:` 汇总行，逐项相加为 **622 passed / 0 failed / 4 ignored**。
+   其中 `product_acceptance` 再次得到 `16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`，
+   finished in 117.64s；`v1_storage_acceptance` 为 11 passed / 54.75s，
+   `v1_resource_acceptance` 为 6 passed / 101.92s。
+   4 个 ignored 全部来自 `v1_perf` 的 `r15_performance_baseline`、`r15_reassert_r01`、
+   `r15_reassert_r02`、`r15_reassert_r03`；本恢复轮没有把它们改写成已运行。R15 在本次独立统一入口中由
+   `req_r15_release_performance_and_resource_baseline` 真实执行并为 `ok`，该入口自身是 0 ignored。
+   全量输出中出现的既有测试编译 warning 不影响 exit 0，但仍属于后续清理项。
+
+本次结论仅限：在验证对象 HEAD `5fd5367248af07979177f0e749e42fa7577da1d4` 上，独立统一入口
+R01–R16 全部 `ok`（16/16）、独立 release 构建 exit 0、规定全量回归 exit 0。历史缺口及未覆盖风险
+不因这些通过记录而自动消失。
+
+---
+
+# 历史验证记录（恢复前 HEAD `9a96444a7c1a5f5d9b0320729d038d4bc449e31a`）
+
+> 以下内容原样保留用于追溯；其中的“本轮”“当前”“工作区”“分支”和 HEAD 均指上述历史轮次，
+> **不是本次恢复子任务 1 的结果**。本次结果只以文首“当前恢复子任务 1”及随后补记的规定全量验证为准。
+
 > **本轮标识**
 > - 交接执行编号：`b9a1ff9a11ef`；恢复次数：0；监督轮次：0。
 > - 工作区：`/root/multi-agent-db/workspaces/1e97795ad1a8`
