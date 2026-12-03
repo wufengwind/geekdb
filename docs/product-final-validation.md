@@ -8,6 +8,20 @@
 > - 交接指定集成提交 `a6874a033f7cda7b8334f8831680f1fa3bf74458` 已是 HEAD 祖先，无需 merge。
 > - 本次只核对并更新本文档；未修改 `src/`、`tests/` 或冻结 `spec/`，未操作 main、未推送。
 
+> **恢复子任务 1 补充（交接执行编号 `ece4254a6809`；恢复次数 0；监督轮次 2）**
+> - 起点 HEAD（本轮验证对象）：`a6a293ad68ba5aa421cbc209cea142774035541d`；工作区
+>   `/root/multi-agent-db/workspaces/14b3540d80bd`；分支 `task/14b3540d80bd`（不操作 main、未推送）。
+> - 本轮只做评审唯一实质缺陷 **F1（文档完整性）** 的恢复动作，且唯一改动文件为本文档：文末新增
+>   『历史章节恢复』一节，逐字复原被提交 `5fd5367` 删除的 `9a96444` 版第 13 节（返修轮：900 s 超时
+>   根因、`dml_row_scan_bounds` 修复、修复后 `cargo test --all-targets --features failpoints`
+>   exit 0 / 挂钟 396.8 s、R15 证据 `git_sha=60c7bc2`、二级索引 DML 仍全表扫描等边界披露），
+>   并显式引用提交 `9a96444a7c1a5f5d9b0320729d038d4bc449e31a` 与
+>   `60c7bc21577b6ebd6a697c92e62fca15287aab93` 作为基线 `a6874a0` → HEAD 之间
+>   `src/v1/executor.rs`、`src/v1/planner.rs` 差异的根因与验证出处。
+> - 同时把下文失实的“全部保留 / 原样保留”表述更正为与 git 历史一致的逐点说明，并登记旧
+>   第 6/7/9 节整节删除、第 11/12 节被改写为现第 9/10 节（明细删减）这一文档缺口。本轮未修改
+>   `src/`、`tests/`、`spec/`、`Cargo.toml`，未重跑任何验收命令，故不新增实测数字。
+
 ## 恢复子任务 4（ff81bd3d4ef5）：本轮统一入口与证据逐项核对
 
 ### 1. 本轮实际执行的统一入口
@@ -78,7 +92,37 @@ WAL 增量 4140 B（上限 1048576 B）；R15 的 `git_sha` 与本次验证对�
   构建是统一入口内部真实执行的子命令，不被冒记为上述独立命令。下述各恢复子任务的构建/全量结果
   属于其登记的历史验证对象，不改写成本次新增实测。
 - 本轮未发生验收失败，未做实现修复；上述原始输出和证据目录均为 gitignore 产物，不提交到 Git。
-  下方前次恢复子任务 4 及更早记录全部保留，仅改标为历史，避免与本次交接混淆。
+- **保留情况更正（评审 F1，本轮改）**：此处原先写作“下方前次恢复子任务 4 及更早记录全部保留”，
+  与 git 历史不符，现按事实逐点说明：
+  1. `7172db1`、`0b47889`、`a6a293a` 三轮追加记录时只改了上一节的标题行（分别 −1 / −1 / −2 行），
+     正文确为原文保留并改标为历史。
+  2. `8b3e7cf`（恢复子任务 2）不是纯保留：它把当时的“本次独立验证”一节改写为“恢复子任务 1
+     实测（保留）”加本轮记录，用本轮 303.82 s 的实测替掉了恢复子任务 1 在 `5fd5367` 上那次
+     统一入口的 300.09 s 汇总行，并把泛化的 `R01-*.log` 表格换成精确路径。被替掉的那次记录
+     只能经 `git show 50564fd:docs/product-final-validation.md` 查阅。
+  3. 失实的主因是链内提交 `5fd5367`：它重写本文时把 `9a96444` 版的第 0–13 节压缩为第 0–10 节
+     （`git show 5fd5367 --stat` → 本文 293 insertions / 628 deletions；含 `396.8` 的删除行 3 行），
+     逐节核对（`git diff 9a96444 5fd5367 -- docs/product-final-validation.md`）如下：
+     - 文首『返修增量』说明块：**整块删除**（本轮已恢复）。
+     - 第 6 节（全量测试矩阵 A–E 批次 + 6.1 全量默认 `cargo test`）：**整节删除**；新第 4 节只留
+       `cargo test --all-targets --features failpoints` 一条命令与逐 target 摘要（622 passed 合计），
+       批次 A–E 的 dev / release 组件矩阵不再存在。
+     - 第 7 节（v0.1 历史回归逐命令表，174 / 191 / 191 passed）：**整节删除**，其结果只以新第 4 节
+       的合计数隐含。
+     - 第 9 节（静态与文档检查 + 9.1 固定种子登记对照）：**整节删除**，仅新第 5 节 R16 的
+       `assert_clean_source_tree` 行保留“无 `todo!`、无第三方内核关键字”两项口径。
+     - 第 11 节（证据索引与复现）：改写为现第 9 节，只保留命令清单与 `target/validate/`、
+       `target/product-acceptance-evidence/` 两个路径，快照目录与 10.15 / 10.16 探针脚本索引删除。
+     - 第 12 节（结论与移交）：改写为现第 10 节，原“17 项缺口按归属逐条分解”的明细不再列出。
+     - 第 13 节（返修轮超时修复与复核）：**整节删除**（本轮已逐字恢复）。
+     - 第 0–5、8、10 节：改写、重排为现在的第 0–10 节，数值口径换成在 HEAD `9a96444` 上的复跑。
+     删除动机是收敛到该工作区逐轮实测记录，不代表这些历史证据失效，但它使基线 `a6874a0` → HEAD
+     之间唯一源码改动（提交 `60c7bc2`：`src/v1/executor.rs` +4/−14、`src/v1/planner.rs` +24）
+     在交付文档内失去根因与验证依据。
+  本轮（恢复子任务 1）已把其中与链内唯一源码改动直接相关的文首『返修增量』与第 13 节逐字恢复为
+  文末明确标注的历史章节；旧第 6/7/9 节（整节删除）与第 11/12 节（改写为现第 9/10 节、明细删减）
+  **均未逐字恢复**，原文只能通过
+  `git show 9a96444:docs/product-final-validation.md` 查阅，本文如实登记该缺口，不宣称已含全部历史。
 
 ---
 
@@ -303,9 +347,17 @@ harness 自身真实 spawn 各 release+failpoints 子测试，拒绝零测试、
 
 # 更早历史验证记录（当时 HEAD `9a96444a7c1a5f5d9b0320729d038d4bc449e31a`，非本次验证对象）
 
-> 以下内容原样保留用于追溯；其中的“本轮”“当前”“工作区”“分支”和 HEAD 均指上述历史轮次，
-> **不是本次恢复子任务 2 的结果**。本次统一入口结果只以文首“当前恢复子任务 2”为准；
-> release 构建与全量回归则明确保留恢复子任务 1 的实测对象和数值。
+> 以下内容用于追溯，但**并非 `9a96444` 版的原样副本**（此处表述本轮按评审 F1 更正）：本节正文
+> 来自链内提交 `5fd5367` 的重写版本，标题标注的 HEAD `9a96444` 只是该次重写的验证对象。`5fd5367`
+> 相对 `9a96444` 删去了原文第 6、7、9、13 节与文首『返修增量』说明，把第 11、12 节改写为现第 9、10
+> 节（证据索引与缺口归属明细大量删减），并把第 0–5、8、10 节改写、重排为现在的第 0–10 节（逐节
+> 对照见上文『保留情况更正』第 3 点）。因此本节保留的是“返修之后那一轮的实测口径”，不是完整历史原文。
+> 其中的“本轮”“当前”“工作区”“分支”和 HEAD 均指上述历史轮次，**不是其后任何恢复子任务轮次的
+> 实测结果**：统一入口的最新本轮实测以文首『恢复子任务 4（ff81bd3d4ef5）』一节为准（该节验证对象
+> 为 `0b47889`，16 passed / 0 failed / 0 ignored / 0 filtered out，外部挂钟 303.81 s），
+> release 构建与全量回归则保留『恢复子任务 1 实测（保留）』一节登记的对象和数值。被删的
+> `9a96444` 版第 13 节（返修轮）已在本轮逐字恢复至文末『历史章节恢复』一节，其余被删各节仍未恢复，
+> 按上一节的说明查阅 git 历史。
 
 > **本轮标识**
 > - 交接执行编号：`b9a1ff9a11ef`；恢复次数：0；监督轮次：0。
@@ -722,3 +774,155 @@ cargo run --release --example orders_inventory
 3. `spec/v1/acceptance-map.md` 的状态列与 M1–M4 门仍未改动；如接受等价入口，请由控制器改写
    并在其中引用本文件。
 4. 本轮仅更新本文档；未修改 `src/`、`tests/`、`spec/`，未合并 main、未推送。
+
+---
+
+# 历史章节恢复（恢复子任务 1，交接执行编号 `ece4254a6809`；恢复次数 0，监督轮次 2）
+
+> **本节性质（先读）**：下面的第 13 节是提交
+> `9a96444a7c1a5f5d9b0320729d038d4bc449e31a`（`docs(v1): record 900s timeout fix and post-fix
+> all-targets verification`）原文第 684–752 行的**逐字恢复**，并沿用原编号「13 / 13.1–13.4」，
+> 以便与 `git show 9a96444:docs/product-final-validation.md` 逐行对照。编号与上文历史部分的
+> 0–10 不连续，是有意保留原文编号，不是笔误。
+>
+> - 该节的验证对象是返修轮 HEAD `60c7bc21577b6ebd6a697c92e62fca15287aab93`
+>   （工作区 `/root/multi-agent-db/workspaces/b9a1ff9a11ef`，分支 `task/b9a1ff9a11ef`，未合并、未推送）。
+>   它是**历史验证记录**，不属于本文文首任何恢复子任务的本轮实测；本轮没有重跑任何测试命令，
+>   因此不新增任何实测数字，也不改写历史数字。
+> - 恢复原因：链内提交 `5fd5367`（`docs(v1): record real per-requirement R01-R16 acceptance runs in
+>   this worktree`）重写本文时，把 `9a96444` 版的第 0–13 节压缩为第 0–10 节
+>   （`git diff --numstat 9a96444 5fd5367 -- docs/product-final-validation.md` → `293 628`，
+>   其中 3 行含修复后挂钟 `396.8 s` 的记录被删除），整节删掉了本第 13 节，以及文首『返修增量』
+>   说明块与旧第 6 节（全量测试矩阵）、第 7 节（v0.1 历史回归）、第 9 节（静态与文档检查，含 9.1
+>   固定种子登记对照）、第 11 节（证据索引与复现）、第 12 节（结论与移交）。删除后，基线
+>   `a6874a033f7cda7b8334f8831680f1fa3bf74458` → HEAD 之间唯一的源码改动（`src/v1/executor.rs`
+>   +4/−14、`src/v1/planner.rs` +24，即提交 `60c7bc2`）在交付文档内查不到根因与验证依据；
+>   评审据此判定为唯一实质缺陷 F1（文档完整性）。本节恢复正是该缺陷的修复动作。
+> - 本轮只恢复与源码改动直接相关的第 13 节。旧第 6 节（原文 482–527 行）、第 7 节（528–540 行）、
+>   第 9 节（566–600 行）为整节删除，第 11 节（627–665 行）、第 12 节（666–683 行）被改写为现第 9、
+>   10 节且明细删减——**以上各节本轮均未逐字恢复**，其内容只能经
+>   `git show 9a96444:docs/product-final-validation.md` 查阅；本文如实披露这一点，不宣称已包含全部
+>   历史证据。
+
+## 13. 返修轮：`--all-targets --features failpoints` 超时修复与复核（HEAD `60c7bc2`）
+
+### 13.0 原文首『返修增量』说明（同步恢复，取自 `9a96444` 版第 3–11 行，逐字）
+
+> **返修增量（交接执行编号 `1a2d9c982a3a`，恢复次数 0，监督轮次 0）**
+> `cargo test --all-targets --features failpoints` 此前 900 s 超时。本提交定位并修复根因：
+> `src/v1/executor.rs` 的 UPDATE/DELETE 无论谓词如何都对主行树做全表扫描；R02 的 6,000 次
+> 按主键 DELETE 被放大为约 2.4 亿行访问，release 下单条存储验收耗时约 333 s。
+> 修复：`src/v1/planner.rs` 新增 `dml_row_scan_bounds`，仅当能从谓词推出主键范围时收窄
+> UPDATE/DELETE 的行树扫描；残余谓词仍在收窄后的行上完整求值，不可收窄时退回全表扫描，
+> 保持原语义。修复后该命令 **exit 0 / 挂钟 396.8 s（6m36s，其中 product_acceptance libtest 102.38 s）**，
+> 38 个 `test result: ok`、0 failed；R02 存储验收 release 由约 333 s 降至 24.35 s。详见第 13 节。
+
+### 13.1 现象与根因
+
+- 现象：`cargo test --all-targets --features failpoints` 在 900 s 上限内无法完成。
+  单独跑 `cargo test --release --test v1_storage_acceptance --features failpoints`
+  （R01/R02/R03 的冻结存储入口）约 333 s，其中 R02 用 100,000 行表反复
+  DELETE 2,000 行 + 重插 2,000 行，约 6,000 次按主键单行 DELETE。
+- 根因：`src/v1/executor.rs::execute_write` 的 UPDATE/DELETE 对行树调用
+  `btree::range(..., Bound::Unbounded, Bound::Unbounded, ...)`，无论 `WHERE` 是否给出
+  主键条件都全表扫描整棵主键树，之后才做谓词过滤。R02 的每次 `DELETE WHERE pk = ?`
+  因此都要遍历约 10 万行，累计数亿行访问。
+- 修复：`src/v1/planner.rs` 新增 `dml_row_scan_bounds`，复用索引选择器同源的
+  `choose_index(table, 0(主键列), conjuncts, params)`：主键等值 → 单点范围；
+  主键区间 → 上/下界；否则回退 `Unbounded`。`executor.rs` 把该范围传给
+  `btree::range`，谓词仍作为残余条件在收窄后的每一行上完整求值。niladic 校验、
+  类型回退、二级索引谓词、NULL、参数类型不匹配等不可收窄情形全部退回全表扫描，
+  语义与修复前完全一致。
+
+### 13.2 修复后规定命令与结果
+
+```sh
+cd /root/multi-agent-db/workspaces/b9a1ff9a11ef
+time cargo test --all-targets --features failpoints
+# EXIT_CODE=0；挂钟 real 6m36.8s（user 4m33.2s / sys 1m15.9s），< 900 s
+```
+
+- 38 个 `test result: ok`、0 failed；4 ignored（`v1_perf` 的 `--ignored` 用例）。
+- `product_acceptance` target：16 passed / 0 failed，libtest 102.38 s；R01–R15 每项真实
+  spawn release+failpoints 子进程，R16 六组检查 + 干净源码树 `cargo build --release`
+  子构建全部 exit 0。
+- 日志：`/tmp/alltargets-committed.log`（构建产物，不入库）；每项 spawn 证据
+  `target/product-acceptance-evidence/Rxx-*.log`，R15 EVIDENCE 行印的
+  `git_sha=60c7bc21577b6ebd6a697c92e62fca15287aab93` 与本次修复提交一致。
+
+### 13.3 逐项复核（本返修轮）
+
+| 编号 | 本轮实际命令 | 退出码 | 结果 | 本轮证据 |
+|---|---|---|---|---|
+| R01 | `product_acceptance::req_r01` → spawn `cargo test --release --test v1_resource_acceptance --features failpoints -- --test-threads=1 --nocapture r01_` | 0 | 2 passed / 54.27 s；peak_rss_kib=43984、reopen_peak_rss_kib=66084 < 上限 131072 KiB | `R01-*.log` |
+| R02 | spawn `v1_resource_acceptance r02_` + `v1_storage_acceptance r02_` | 0 | 存储入口 2 passed / 24.35 s（修复前 333 s）；100k 装载 14.54 s；删除/重插 freelist 298→0、页账自洽 | `R02-*v1_storage_acceptance-*.log`、`R02-*v1_resource*.log` |
+| R03 | spawn `v1_resource_acceptance r03_` + `v1_storage_acceptance r03_` | 0 | 存储入口 2 passed / 9.28 s；单行更新 WAL delta 4,140 B < 1 MiB；自动检查点峰值 3,382,780 B 有界 | `R03-*v1_storage*.log`、`R03-*v1_resource*.log` |
+| R04 | spawn `cargo test --release --test v1_recovery --features failpoints -- --test-threads=1 --nocapture r04_` | 0 | 3 passed / 47.99 s；120 次真实子进程 abort 全恢复 | `R04-*.log` |
+| R05 | spawn `v1_concurrency_acceptance r05_` | 0 | 5 passed / 5.82 s（脏读/活动读者/丢失更新/写偏斜/串行历史） | `R05-*.log` |
+| R06 | spawn `v1_concurrency_acceptance r06_` | 0 | 8 passed / 5.35 s（锁超时/生命周期/资源上限/8 会话压力） | `R06-*.log` |
+| R07–R11 | spawn `v1_sql_acceptance r07_ … r11_` | 0 | 各 1 passed（模式约束/JOIN/聚合整形/子查询/EXPLAIN 下推） | `R07…R11-*.log` |
+| R12 | spawn `v1_sql_acceptance r12_` + `v1_public_api` 4 具名 + `cargo run --release --example orders_inventory` | 0 | sql 1 passed；public_api 逐名断言全 ok（同名截断只保留最后一条日志）；示例 OK | `R12-*.log` |
+| R13 | spawn `v1_sql_acceptance r13_`（python3 3.12.3 差分） | 0 | 1 passed / 0.18 s | `R13-*.log` |
+| R14 | spawn `v1_concurrency_acceptance r14_` | 0 | 2 passed；state machine steps=10000；3 个固定种子并发历史重放 | `R14-*.log` |
+| R15 | spawn `v1_resource_acceptance r15_` | 0 | 2 passed / 35.23 s；release 三轮 100k 工作负载；peak_rss_kib=33056 / 上限 131072 | `R15-*.log` |
+| R16 | `product_acceptance::req_r16` 六组 + 干净源码树 `cargo build --release` | 0 | 空源码构建 5.62 s；迁移/备份/格式/WAL 版本/CLI 往返全通过 | `R16-empty-build-*.log` |
+| 全量回归 | `cargo test --all-targets --features failpoints` | 0 | 38 ok / 0 failed / 4 ignored，挂钟 396.8 s | `/tmp/alltargets-committed.log`（不入库） |
+
+> 本轮证据目录由本返修运行重建（20 个文件，`target/product-acceptance-evidence/`），
+> 评审时可用 13.2 的命令重新生成。`R07…R11-*.log`、`R13-*.log` 均
+> `test result: ok. 1 passed` 且退出码 0。
+
+### 13.4 未覆盖风险（与原第 10 节一致，不因本修复降级）
+
+第 10 节的 17 项缺口逐条保持原状；本修复只关掉“900 s 全量超时”这个执行造价问题，
+不改变 R01–R16 的任何阈值断言，也不改变验收状态（仍由控制器/编排器标记）。此外本
+修复自身引入以下需记录（但不改变判定）的边界：
+
+- `dml_row_scan_bounds` 只用**主键**列收窄 DML 行树扫描；二级索引上的等式
+  `WHERE`（如 `DELETE FROM t WHERE idx_col = ?`）仍全表扫描，属后续优化（正确性不受影响，
+  残余谓词仍逐行求值）。
+- 收窄范围复用 `choose_index` 的类型编码逻辑；对 NULL 主键、参数类型不匹配等会退回
+  `Unbounded` 全表扫描，语义与修复前完全一致。
+- 本修复不涉及 10.15 的 `ORDER BY`+Sort 挡住 `LIMIT` 的分页性能问题，那是正交优化点。
+
+### 13.5 恢复时的只读核对（本轮实际执行；本轮未运行任何测试命令）
+
+| 核对点 | 本轮实际命令 | 本轮实测输出 |
+|---|---|---|
+| 基线→HEAD 链内唯一源码改动 | `git log --oneline a6874a0..HEAD` | 9 个提交：`324ab7a`、`60c7bc2`、`9a96444`、`5fd5367`、`50564fd`、`8b3e7cf`、`7172db1`、`0b47889`、`a6a293a`；除 `60c7bc2` 外全部为 `docs(v1)` |
+| 源码差异范围 | `git diff --numstat a6874a0 HEAD -- src/ tests/ spec/ Cargo.toml` | 仅 `4 14 src/v1/executor.rs`、`24 0 src/v1/planner.rs`；`tests/`、`spec/`、`Cargo.toml` 无差异 |
+| 该差异是否恰等于 `60c7bc2` | `git show 60c7bc2 -- src/ \| git patch-id --stable`；`git diff a6874a0 HEAD -- src/ \| git patch-id --stable` | 两者同为 `224577984eaecf3c65ff8e1a64fcbccfd25539fb` → `60c7bc2` 之后再无提交触碰 `src/`，HEAD 仍原样包含该修复 |
+| 修复在 HEAD 仍然存在 | `grep -n 'dml_row_scan_bounds' src/v1/planner.rs src/v1/executor.rs` | `src/v1/planner.rs:544`（函数定义，内部 `choose_index(table, 0, &conjuncts, params)`）、`src/v1/executor.rs:1696`（UPDATE 分支）、`src/v1/executor.rs:1748`（DELETE 分支） |
+| 本节原文来源 | `git show 9a96444:docs/product-final-validation.md`（第 684–752 行为第 13 节正文，第 3–11 行为文首『返修增量』） | 取上述两段分别与本文 13.0、13.1–13.4 对应块做 `diff`，输出均为空（逐字一致），未改任何数字、阈值或结论 |
+| 删除动作的规模 | `git show 5fd5367 --stat`；`git diff 9a96444 5fd5367 -- docs/product-final-validation.md \| grep -c '^-.*396\.8'` | `docs/product-final-validation.md`：293 insertions(+) / 628 deletions(-)；其中含修复后挂钟 `396.8` 的删除行为 3 行 |
+| 恢复节可检索 | `grep -c '60c7bc2\|dml_row_scan_bounds\|396\.8\|返修轮' docs/product-final-validation.md` | 30 行命中（含本节 13.0–13.6 的根因、修复、命令、计数与边界细节） |
+| 本轮改动范围 | `git diff --stat` | 仅 `docs/product-final-validation.md` 一个文件；`src/`、`tests/`、`spec/`、`Cargo.toml` 未动 |
+
+> **审计锚点**：控制器审计基线 `a6874a033f7cda7b8334f8831680f1fa3bf74458` → 本文档所在 HEAD 的
+> `src/v1/executor.rs`、`src/v1/planner.rs` 差异时，根因与验证依据即
+> **提交 `60c7bc21577b6ebd6a697c92e62fca15287aab93`**（唯一源码改动：`dml_row_scan_bounds` 按主键
+> 谓词收窄 UPDATE/DELETE 行树扫描）与 **提交 `9a96444a7c1a5f5d9b0320729d038d4bc449e31a` 第 13 节**
+> （该修复的 900 s 超时根因、修复后 `cargo test --all-targets --features failpoints`
+> exit 0 / 挂钟 396.8 s、38 ok / 0 failed / 4 ignored、R15 证据 `git_sha=60c7bc2` 与边界披露）。
+> 两者现均可在本节内直接引用，无需再翻检 git 之外的记录。
+
+### 13.6 编号映射与披露保留（恢复时补充，不改写历史结论）
+
+- 原 13.4 引用的「第 10 节的 17 项缺口」是 `9a96444` 版的编号。现行历史部分对应**第 8 节**
+  （16 条编号清单），两者口径差异如实列出，不视为已消解：
+  - 现行第 8 节另含新增第 15 条（R12 证据文件名 slug 截断碰撞）与第 16 条（R13/R14 判定口径说明）。
+  - 旧第 10 节的 **10.6**（R05 写偏斜经核对无规格冲突，但必须继续写明“允许串行写者”口径）、
+    **10.8**（第一轮 CLI 两条越界写法的假失败记录）、**10.9**（并发只在单进程多线程内验证、
+    跨进程仅 `DatabaseBusy`）**未逐条搬入现行第 8 节**，仍需在
+    `git show 9a96444:docs/product-final-validation.md` 第 601–626 行查阅；本节明确保留该披露，
+    后续轮次不得把它们当成已关闭项。
+- 继承缺口（评审 F2）本轮**不整改也不弱化**，现行第 8 节继续显式登记：13 个冻结字面测试 target
+  名缺失、`src/bin/v1_load.rs` 不存在、`Cargo.toml` 版本仍为 `0.1.0`、
+  `spec/v1/acceptance-map.md` 状态仍为“未验证”。
+- 本节不改变任何判定：`exit 0 / 挂钟 396.8 s / 38 个 test result: ok / 0 failed / 4 ignored`
+  只属于返修轮 `60c7bc2` 的历史观测；统一入口的最新本轮实测仍是文首恢复子任务 4 记录的
+  `16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`（验证对象 `0b47889`，
+  外部挂钟 303.81 s）。历史数字与本轮数字互为对照，**不得互相替代或冒记**。
+- 本轮（恢复子任务 1）没有重跑统一验收入口，也没有重跑
+  `cargo test --all-targets --features failpoints`；该复核属于本次修复的后续步骤，其命令、退出码、
+  计数与 HEAD sha 由后续步骤实测后单独追加，本节不预先写入未实际执行的结果。
