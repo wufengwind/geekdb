@@ -1421,6 +1421,7 @@ fn r06_lock_contention_times_out_bounded_and_retry_after_release_succeeds() {
 
     let release_reader = Arc::new(AtomicUsize::new(0));
     let timed_out = Arc::new(AtomicUsize::new(0));
+    let entered_begin = Arc::new(AtomicUsize::new(0));
     let barrier = Arc::new(Barrier::new(SESSIONS - 1));
     let mut waiter_handles = Vec::new();
     for _ in 0..SESSIONS - 1 {
@@ -1428,9 +1429,13 @@ fn r06_lock_contention_times_out_bounded_and_retry_after_release_succeeds() {
         let barrier = Arc::clone(&barrier);
         let release = Arc::clone(&release_reader);
         let done = Arc::clone(&timed_out);
+        let entering = Arc::clone(&entered_begin);
         waiter_handles.push(thread::spawn(move || {
             let mut s = db.session().expect("waiter session");
             barrier.wait();
+            // 通知父线程本写者已进入 begin();父线程据此确保新读者确实排在
+            // 已等待的写者之后,使「写者优先」断言可证伪。
+            entering.fetch_add(1, Ordering::SeqCst);
             let t = Instant::now();
             let first = s.begin();
             let first_wait = t.elapsed();
@@ -1471,6 +1476,20 @@ fn r06_lock_contention_times_out_bounded_and_retry_after_release_succeeds() {
     }
 
     // --- 写者排队期间,新到的读者也必须被挡住(写者优先,transactions.md §1)。
+    // 先等全部 7 个写者进入阻塞的 begin(),再放行新读者;否则「新读者插队」
+    // 不可证伪(新读者可能先于写者入队而合法地立即拿到共享闩)。
+    let entered_deadline = Instant::now() + Duration::from_secs(10);
+    while entered_begin.load(Ordering::SeqCst) < SESSIONS - 1 {
+        assert!(
+            Instant::now() < entered_deadline,
+            "R06: only {}/{} writers entered begin() before the fresh reader",
+            entered_begin.load(Ordering::SeqCst),
+            SESSIONS - 1
+        );
+        thread::sleep(Duration::from_micros(100));
+    }
+    // 微调余量,确保全部写者都已真正停在 begin() 内部。
+    thread::sleep(Duration::from_millis(5));
     let fresh_reader = {
         let db = Arc::clone(&db);
         thread::spawn(move || {
@@ -1507,12 +1526,19 @@ fn r06_lock_contention_times_out_bounded_and_retry_after_release_succeeds() {
         thread::sleep(Duration::from_millis(2));
     }
     let (read_wait, read_res) = fresh_reader.join().expect("fresh reader finished");
+    // 写者优先(transactions.md §1):新读者排在等待写者之后。无论最终是拿到共享闩
+    // 还是 LockTimeout,它都必须先等写者离开队列;写者 lock_timeout = 200 ms 且先于
+    // 新读者入队,因此 read_wait < 100 ms 只可能是新读者插队(回归必须被发现)。
     assert!(
-        read_wait >= Duration::from_millis(R06_WAIT_MIN_MS) || read_res.is_ok(),
-        "R06: a reader arriving behind a waiting writer barged through in {read_wait:?}"
+        read_wait >= Duration::from_millis(R06_WAIT_MIN_MS),
+        "R06: a reader arriving behind waiting writers must wait its turn; it returned in {read_wait:?}"
     );
     if let Err(e) = read_res {
         assert!(matches!(e, DbError::LockTimeout), "R06: fresh reader got {e:?}");
+        assert!(
+            read_wait <= Duration::from_millis(R06_WAIT_MAX_MS),
+            "R06: a reader queued behind waiting writers must have a bounded wait, got {read_wait:?}"
+        );
     }
 
     reader.commit().expect("R06: the active reader must be able to commit");
@@ -2091,23 +2117,44 @@ fn r06_resource_limit_under_one_mib_pool_rolls_back_and_recovers() {
     assert!(!s.in_transaction(), "R06: a failed auto-commit statement leaves no transaction");
     exec_ok(&mut s, "SELECT COUNT(*) FROM ws");
 
-    // 事务内:错误只回滚该语句,事务保持;回滚后未提交效果必须消失。
+    // 事务内(冻结契约 api.md §2 + transactions.md §3):`ResourceLimit` → 回滚当前
+    // 事务。触发方式按 independent-acceptance.md §R06 场景 6 —— 单事务插入超过
+    // 池容量的未提交工作集;1 MiB 池只能钉住 256 个不可淘汰帧,2.5 KiB 级 TEXT 行
+    // 每行超出 MAX_INLINE_ROW(2048)并产生至少一个溢出页,数百行即可撞上限。
+    // 不允许用排序/分组工作区溢出掩盖 ResourceLimit 的状态影响。
     let mut t = db.session().expect("txn session");
+    exec_ok(&mut t, "CREATE TABLE BIG_T (id BIGINT PRIMARY KEY, payload TEXT)");
     t.begin().expect("begin");
-    exec_ok(&mut t, "INSERT INTO ws VALUES (999999, 1)");
-    let err = exec_err(&mut t, "SELECT g, COUNT(*) FROM ws GROUP BY g ORDER BY g");
-    assert_eq!(err_tag(&err), "ResourceLimit", "R06: GROUP BY overflow inside a txn");
-    assert!(t.in_transaction(), "R06: ResourceLimit must not destroy the transaction");
-    t.rollback().expect("rollback after ResourceLimit");
+    let payload = "x".repeat(2_500);
+    let mut resource_err = None;
+    for i in 0..600i64 {
+        let sql = format!("INSERT INTO BIG_T VALUES ({}, '{}')", 1_000 + i, payload);
+        if let Err(e) = t.execute(&sql) {
+            resource_err = Some(e);
+            break;
+        }
+    }
+    let err = resource_err.expect("R06: the oversized insert transaction must hit ResourceLimit");
     assert_eq!(
-        scalar(&mut t, "SELECT COUNT(*) FROM ws"),
-        6000,
-        "R06: the rolled-back row must not survive ResourceLimit handling"
+        err_tag(&err),
+        "ResourceLimit",
+        "R06: oversizing the pool via uncommitted inserts must hit ResourceLimit"
     );
+    // 冻结契约:ResourceLimit 回滚当前事务(不是只回滚语句、也不是保持事务)。
+    assert!(
+        !t.in_transaction(),
+        "R06: api.md §2 / transactions.md §3 — ResourceLimit must roll back the transaction"
+    );
+    assert_eq!(
+        scalar(&mut t, "SELECT COUNT(*) FROM BIG_T"),
+        0,
+        "R06: the oversized transaction must be rolled back in full — no partial rows"
+    );
+    // 同会话后续小事务仍必须成功(错误不污染会话,也不泄漏闩)。
     t.begin().expect("later transaction after ResourceLimit");
-    exec_ok(&mut t, "INSERT INTO ws VALUES (999998, 2)");
+    exec_ok(&mut t, "INSERT INTO BIG_T VALUES (999998, 'after')");
     t.commit().expect("later transaction must commit");
-    assert_eq!(scalar(&mut t, "SELECT COUNT(*) FROM ws"), 6001);
+    assert_eq!(scalar(&mut t, "SELECT COUNT(*) FROM BIG_T"), 1);
 
     // 8 个并发会话同时撞资源上限:全部要么成功要么 ResourceLimit/LockTimeout,
     // 不允许 Internal,且完成后数据一致。
@@ -2146,7 +2193,7 @@ fn r06_resource_limit_under_one_mib_pool_rolls_back_and_recovers() {
     let mut final_s = db.session().expect("final session");
     assert_eq!(
         scalar(&mut final_s, "SELECT COUNT(*) FROM ws"),
-        6001 + SESSIONS as i64,
+        6000 + SESSIONS as i64,
         "R06: post-exhaustion commits must all be present, none lost or duplicated"
     );
     println!("EVIDENCE R06 resource limit: 1 MiB pool, {total_hits} ResourceLimit errors, all sessions recovered");
@@ -3266,6 +3313,10 @@ fn r14_long_deterministic_state_machine_with_restarts() {
     assert_eq!(
         a.final_hash, b.final_hash,
         "R14: identical seeds must produce an identical final state hash"
+    );
+    assert_eq!(
+        a.trace, b.trace,
+        "R14: identical seeds must reproduce the per-step trace hash"
     );
     assert_eq!(a.hashes, c.hashes, "R14: restarts changed the observable state sequence");
     assert_eq!(a.final_hash, c.final_hash, "R14: restarts changed the final state");
