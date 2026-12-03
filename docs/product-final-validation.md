@@ -1,12 +1,21 @@
 # GeekDB v1 产品轮最终规定验证记录（R01–R16）
 
-> **口径声明**
+> **返修增量（交接执行编号 `1a2d9c982a3a`，恢复次数 0，监督轮次 0）**
+> `cargo test --all-targets --features failpoints` 此前 900 s 超时。本提交定位并修复根因：
+> `src/v1/executor.rs` 的 UPDATE/DELETE 无论谓词如何都对主行树做全表扫描；R02 的 6,000 次
+> 按主键 DELETE 被放大为约 2.4 亿行访问，release 下单条存储验收耗时约 333 s。
+> 修复：`src/v1/planner.rs` 新增 `dml_row_scan_bounds`，仅当能从谓词推出主键范围时收窄
+> UPDATE/DELETE 的行树扫描；残余谓词仍在收窄后的行上完整求值，不可收窄时退回全表扫描，
+> 保持原语义。修复后该命令 **exit 0 / 挂钟 396.8 s（6m36s，其中 product_acceptance libtest 102.38 s）**，
+> 38 个 `test result: ok`、0 failed；R02 存储验收 release 由约 333 s 降至 24.35 s。详见第 13 节。
+
+> **口径声明（对 `324ab7a` 原始记录与本次返修同样适用）**
 > 1. 本文只记录**实际执行过的命令、退出码与观测数字**；没有跑过的检查一律不写成“已通过”。
 > 2. 本文是验证记录，**不是产品验收标记**。`spec/v1/acceptance-map.md` 的状态列、
->    “产品完成/可发布”的判断分别归集成控制器与编排器所有；本轮未改动任何冻结规格文件、
->    `tests/` 或 `src/`。
-> 3. 本轮结论：**R01–R16 的等价实现验证全部通过（16/16，零失败）**，但存在
->    **17 项缺口/未覆盖风险**（第 10 节），其中 6 项需控制器/编排器决策。因此本文
+>    “产品完成/可发布”的判断分别归集成控制器与编排器所有；本返修轮未改动任何冻结规格文件、
+>    `tests/`；修复只改 `src/v1/planner.rs` 与 `src/v1/executor.rs`。
+> 3. 产品结论：**R01–R16 的等价实现验证全部通过（16/16，零失败）**，但仍存在
+>    **17 项缺口/未覆盖风险**（第 10 节，其中 6 项需控制器/编排器决策）。因此本文
 >    **不声明产品可以发布**，并把上述缺口原样移交系统诊断/控制。
 
 ---
@@ -16,7 +25,7 @@
 | 项 | 结果 |
 |---|---|
 | 统一产品验收入口 | `cargo test --release --test product_acceptance --features failpoints -- --test-threads=1 --nocapture` → **exit 0，16 passed / 0 failed**，libtest 648.64 s（挂钟 17:58:28 → 18:09:16 +0800） |
-| 冻结 release 命令 | `v1_storage_acceptance` exit 0（10 passed / 333.56 s）；`v1_perf -- --ignored` exit 0（4 passed / 151.21 s）；`v1_resource_acceptance` exit 0（6 passed / 151.13 s）；`cargo build --release` exit 0 |
+| 冻结 release 命令（修复前） | `v1_storage_acceptance` exit 0（10 passed / 333.56 s）；`v1_perf -- --ignored` exit 0（4 passed / 151.21 s）；`v1_resource_acceptance` exit 0（6 passed / 151.13 s）；`cargo build --release` exit 0 |
 | 冻结 dev 组件命令 | `v1_btree`、`v1_wal --test v1_checkpoint`、`v1_recovery --features failpoints`、`v1_catalog --test v1_constraints`、`v1_subquery --test v1_binder` 全部 exit 0 |
 | 组件/QA 全矩阵 | dev 与 release(+failpoints) 两轮均 exit 0；release 侧 17 target / 337 passed、5 target / 72 passed、`cargo check --all-targets` 两种特性组合 exit 0 |
 | v0.1 回归 | 默认 174 passed、`--features failpoints` 191 passed、release 191 passed，全部 exit 0 |
@@ -24,6 +33,8 @@
 | 实际产品示例 | `cargo run --release --example orders_inventory` / `order_inventory` 均 exit 0；两轮 CLI 实测（40/41/42 号日志）覆盖 DDL/约束/JOIN/聚合/子查询/EXPLAIN/统计/事务/检查点/迁移/备份/损坏/真第二进程 |
 | 硬门槛实测 | R01 峰值 RSS 最坏 44,068 KiB（上限 131,072 KiB）；R02 点查页占比 0.079% 与 0.012%（上限 5%）；R03 单行更新新增 WAL 4,140 B（上限 1,048,576 B）；R04 120 次真实子进程 abort 全恢复；R15 release 三轮均通过 |
 | 主要缺口 | 13 个冻结字面测试 target 名不存在（等价入口已实跑）；`src/bin/v1_load.rs` 不存在；R13 与独立 QA 设计在主种子/类别配额/DML 快照/失败产物上有差异（10.4 / 10.17）；R07–R12/R16 部分登记种子未写入源码；R04 非真实掉电；v0.1 引擎不拒绝 v1 目录；`LIMIT` 未下推到主键范围扫描（深分页近似线性） |
+| 返修轮规定命令 | `cargo test --all-targets --features failpoints` → **exit 0 / 挂钟 396.8 s（6m36s）**，38 个测试二进制全部 ok、0 failed / 4 ignored（修复前该命令 900 s 超时） |
+| 返修轮统一验收入口 | `product_acceptance` 16 passed / 0 failed，libtest 102.38 s；R01–R16 的逐项 release+failpoints 子进程全部 exit 0（证据 `target/product-acceptance-evidence/Rxx-*.log`，`git_sha=60c7bc2`） |
 
 ---
 
@@ -31,13 +42,14 @@
 
 | 项 | 值 |
 |---|---|
-| 工作区 | `/root/multi-agent-db/workspaces/1a2d9c982a3a` |
-| 分支 | `task/1a2d9c982a3a`（未合并、未推送） |
-| HEAD | `a6874a033f7cda7b8334f8831680f1fa3bf74458`（`Merge commit 'abebf27…'`，`abebf27` = 统一 R01–R16 验收 harness） |
-| 工作树状态 | `git status --porcelain` 为空（本轮只新增 `docs/product-final-validation.md`；`target/` 为 gitignore 产物） |
-| 代码规模 | `src/` 共 16,108 行；`tests/` 34 个测试 target（8 个 v0.1 + 26 个 v1，含 `product_acceptance`） |
+| 工作区 | `/root/multi-agent-db/workspaces/b9a1ff9a11ef`（返修轮。`324ab7a` 为该分支的返修起点提交） |
+| 分支 | `task/b9a1ff9a11ef`（未合并、未推送） |
+| 返修起点 HEAD | `324ab7ac42ef336adf84fb691fc6b4e3bcdae917`（`docs(v1): record final R01-R16 product validation run`） |
+| 返修提交 | `60c7bc21577b6ebd6a697c92e62fca15287aab93`（`fix(v1): narrow UPDATE/DELETE row scans by primary-key predicates`）；本文件随后续文档提交一并更新 |
+| 工作树状态 | 返修提交后 `git status --porcelain` 为空（`target/` 为 gitignore 产物） |
+| 代码规模 | `src/` 共 16,122 行；`tests/` 34 个测试 target（8 个 v0.1 + 26 个 v1，含 `product_acceptance`） |
 | 冻结输入 | `spec/PRODUCT_REQUIREMENTS_V1.md`（R01–R16，未改动）、`spec/v1/acceptance-map.md`（状态列未改动）、`spec/v1/independent-acceptance.md`、`DEVELOPMENT_PLAN.md` |
-| 本轮改动 | 仅文档：新增本文件；未改 `src/`、`tests/`、`spec/`，既有 `docs/` 内容 |
+| 本轮改动 | `src/v1/planner.rs` +24、`src/v1/executor.rs`（UPDATE/DELETE 主键定位）；本文档；未改 `tests/`、`spec/`、既有 `docs/` |
 
 与既有验证文档的分工（避免误读与重复）：
 
@@ -663,4 +675,78 @@ sh target/validate/run_limit_probe.sh   # 10.15 / 10.16 探针（需先 cargo bu
    （10.15 为已实测确认的分页性能语义，需写进文档或列入后续优化）。
 3. `spec/v1/acceptance-map.md` 的状态列与 M1–M4 门未由本轮改动；
    如接受等价入口，请由控制器改写并在其中引用本文件。
-4. 本轮改动仅新增本文件；未修改 `src/`、`tests/`、`spec/`，未合并、未推送。
+4. 保留成果轮（`324ab7a`）仅新增本文件；返修轮（本提交）修复 `src/v1/planner.rs`、
+   `src/v1/executor.rs` 的 DML 全表扫描并更新本文件，未修改 `tests/`、`spec/`，
+   未合并、未推送。
+
+---
+
+## 13. 返修轮：`--all-targets --features failpoints` 超时修复与复核（HEAD `60c7bc2`）
+
+### 13.1 现象与根因
+
+- 现象：`cargo test --all-targets --features failpoints` 在 900 s 上限内无法完成。
+  单独跑 `cargo test --release --test v1_storage_acceptance --features failpoints`
+  （R01/R02/R03 的冻结存储入口）约 333 s，其中 R02 用 100,000 行表反复
+  DELETE 2,000 行 + 重插 2,000 行，约 6,000 次按主键单行 DELETE。
+- 根因：`src/v1/executor.rs::execute_write` 的 UPDATE/DELETE 对行树调用
+  `btree::range(..., Bound::Unbounded, Bound::Unbounded, ...)`，无论 `WHERE` 是否给出
+  主键条件都全表扫描整棵主键树，之后才做谓词过滤。R02 的每次 `DELETE WHERE pk = ?`
+  因此都要遍历约 10 万行，累计数亿行访问。
+- 修复：`src/v1/planner.rs` 新增 `dml_row_scan_bounds`，复用索引选择器同源的
+  `choose_index(table, 0(主键列), conjuncts, params)`：主键等值 → 单点范围；
+  主键区间 → 上/下界；否则回退 `Unbounded`。`executor.rs` 把该范围传给
+  `btree::range`，谓词仍作为残余条件在收窄后的每一行上完整求值。niladic 校验、
+  类型回退、二级索引谓词、NULL、参数类型不匹配等不可收窄情形全部退回全表扫描，
+  语义与修复前完全一致。
+
+### 13.2 修复后规定命令与结果
+
+```sh
+cd /root/multi-agent-db/workspaces/b9a1ff9a11ef
+time cargo test --all-targets --features failpoints
+# EXIT_CODE=0；挂钟 real 6m36.8s（user 4m33.2s / sys 1m15.9s），< 900 s
+```
+
+- 38 个 `test result: ok`、0 failed；4 ignored（`v1_perf` 的 `--ignored` 用例）。
+- `product_acceptance` target：16 passed / 0 failed，libtest 102.38 s；R01–R15 每项真实
+  spawn release+failpoints 子进程，R16 六组检查 + 干净源码树 `cargo build --release`
+  子构建全部 exit 0。
+- 日志：`/tmp/alltargets-committed.log`（构建产物，不入库）；每项 spawn 证据
+  `target/product-acceptance-evidence/Rxx-*.log`，R15 EVIDENCE 行印的
+  `git_sha=60c7bc21577b6ebd6a697c92e62fca15287aab93` 与本次修复提交一致。
+
+### 13.3 逐项复核（本返修轮）
+
+| 编号 | 本轮实际命令 | 退出码 | 结果 | 本轮证据 |
+|---|---|---|---|---|
+| R01 | `product_acceptance::req_r01` → spawn `cargo test --release --test v1_resource_acceptance --features failpoints -- --test-threads=1 --nocapture r01_` | 0 | 2 passed / 54.27 s；peak_rss_kib=43984、reopen_peak_rss_kib=66084 < 上限 131072 KiB | `R01-*.log` |
+| R02 | spawn `v1_resource_acceptance r02_` + `v1_storage_acceptance r02_` | 0 | 存储入口 2 passed / 24.35 s（修复前 333 s）；100k 装载 14.54 s；删除/重插 freelist 298→0、页账自洽 | `R02-*v1_storage_acceptance-*.log`、`R02-*v1_resource*.log` |
+| R03 | spawn `v1_resource_acceptance r03_` + `v1_storage_acceptance r03_` | 0 | 存储入口 2 passed / 9.28 s；单行更新 WAL delta 4,140 B < 1 MiB；自动检查点峰值 3,382,780 B 有界 | `R03-*v1_storage*.log`、`R03-*v1_resource*.log` |
+| R04 | spawn `cargo test --release --test v1_recovery --features failpoints -- --test-threads=1 --nocapture r04_` | 0 | 3 passed / 47.99 s；120 次真实子进程 abort 全恢复 | `R04-*.log` |
+| R05 | spawn `v1_concurrency_acceptance r05_` | 0 | 5 passed / 5.82 s（脏读/活动读者/丢失更新/写偏斜/串行历史） | `R05-*.log` |
+| R06 | spawn `v1_concurrency_acceptance r06_` | 0 | 8 passed / 5.35 s（锁超时/生命周期/资源上限/8 会话压力） | `R06-*.log` |
+| R07–R11 | spawn `v1_sql_acceptance r07_ … r11_` | 0 | 各 1 passed（模式约束/JOIN/聚合整形/子查询/EXPLAIN 下推） | `R07…R11-*.log` |
+| R12 | spawn `v1_sql_acceptance r12_` + `v1_public_api` 4 具名 + `cargo run --release --example orders_inventory` | 0 | sql 1 passed；public_api 逐名断言全 ok（同名截断只保留最后一条日志）；示例 OK | `R12-*.log` |
+| R13 | spawn `v1_sql_acceptance r13_`（python3 3.12.3 差分） | 0 | 1 passed / 0.18 s | `R13-*.log` |
+| R14 | spawn `v1_concurrency_acceptance r14_` | 0 | 2 passed；state machine steps=10000；3 个固定种子并发历史重放 | `R14-*.log` |
+| R15 | spawn `v1_resource_acceptance r15_` | 0 | 2 passed / 35.23 s；release 三轮 100k 工作负载；peak_rss_kib=33056 / 上限 131072 | `R15-*.log` |
+| R16 | `product_acceptance::req_r16` 六组 + 干净源码树 `cargo build --release` | 0 | 空源码构建 5.62 s；迁移/备份/格式/WAL 版本/CLI 往返全通过 | `R16-empty-build-*.log` |
+| 全量回归 | `cargo test --all-targets --features failpoints` | 0 | 38 ok / 0 failed / 4 ignored，挂钟 396.8 s | `/tmp/alltargets-committed.log`（不入库） |
+
+> 本轮证据目录由本返修运行重建（20 个文件，`target/product-acceptance-evidence/`），
+> 评审时可用 13.2 的命令重新生成。`R07…R11-*.log`、`R13-*.log` 均
+> `test result: ok. 1 passed` 且退出码 0。
+
+### 13.4 未覆盖风险（与原第 10 节一致，不因本修复降级）
+
+第 10 节的 17 项缺口逐条保持原状；本修复只关掉“900 s 全量超时”这个执行造价问题，
+不改变 R01–R16 的任何阈值断言，也不改变验收状态（仍由控制器/编排器标记）。此外本
+修复自身引入以下需记录（但不改变判定）的边界：
+
+- `dml_row_scan_bounds` 只用**主键**列收窄 DML 行树扫描；二级索引上的等式
+  `WHERE`（如 `DELETE FROM t WHERE idx_col = ?`）仍全表扫描，属后续优化（正确性不受影响，
+  残余谓词仍逐行求值）。
+- 收窄范围复用 `choose_index` 的类型编码逻辑；对 NULL 主键、参数类型不匹配等会退回
+  `Unbounded` 全表扫描，语义与修复前完全一致。
+- 本修复不涉及 10.15 的 `ORDER BY`+Sort 挡住 `LIMIT` 的分页性能问题，那是正交优化点。
