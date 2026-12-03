@@ -1,6 +1,53 @@
 # GeekDB v1 产品轮最终验证记录（R01–R16）
 
-> **当前恢复子任务 2（本文件最上方的记录为本次实测）**
+> **当前恢复子任务 3（本汇总节为本次实测）**
+> - 交接执行编号：`b4209dd7cb3b`；恢复次数：0；监督轮次：1。
+> - 工作区：`/root/multi-agent-db/workspaces/708bdc4e37f4`
+> - 分支：`task/708bdc4e37f4`（未合并、未推送、未操作 main）。
+> - 开始验证时的真实 HEAD（验证对象）：`8b3e7cf8d00968817e6b67b08ea36c4c88696786`
+>   （`docs(v1): record current R01-R16 acceptance evidence`）；开始验证前工作树无未提交变更。
+> - 交接指定集成提交 `a6874a033f7cda7b8334f8831680f1fa3bf74458` 已是 HEAD 祖先，无需 merge。
+> - 本次只更新本文档；未修改 `src/`、`tests/` 或冻结 `spec/`。
+
+## 恢复子任务 3：规定最终验证汇总
+
+以下两条命令在当前验证对象上**分别、按顺序执行**；Cargo 子命令及参数与规定完全一致，
+未给全量测试命令追加过滤、`--ignored` 或 `--nocapture` 参数。仅为留存完整输出而合并
+stdout/stderr 并通过 `tee` 落盘，shell 启用 `pipefail` 保留 Cargo 的失败退出码。
+
+| 顺序 | 规定命令 | 实际退出码 | 实测结果 |
+|---|---|---|---|
+| 1 | `cargo build --release` | **0** | ``Finished `release` profile [optimized] target(s) in 5.76s`` |
+| 2 | `cargo test --all-targets --features failpoints` | **0** | 编译阶段 ``Finished `test` profile [optimized + debuginfo] target(s) in 14.58s``；38 个 `test result:` 汇总行均为 `ok` |
+
+第二条命令的 38 个 libtest 汇总行逐项相加，实际总计为：
+
+```text
+summaries=38 passed=622 failed=0 ignored=4 measured=0 filtered_out=0
+```
+
+即 **622 passed / 0 failed / 4 ignored**。其中：
+
+- `product_acceptance`：`16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`，
+  finished in **111.49s**。
+- 4 个 ignored 全部来自 `v1_perf`：`r15_performance_baseline`、`r15_reassert_r01`、
+  `r15_reassert_r02`、`r15_reassert_r03`；该 target 本次默认全量汇总为
+  `2 passed; 0 failed; 4 ignored`。这些 ignored **没有计入 passed，也没有被改写为已运行**；
+  本子任务未额外执行其专用 `--ignored` 命令。
+- 38 个汇总行中有 3 个零测试 target（`src/main.rs` 与两个 example 测试载体），均为
+  `0 passed; 0 failed`；其余 35 个汇总行均有实际 passed 用例。全量输出中的既有测试编译
+  warning 不影响上述 exit 0，但仍属于历史记录中的后续清理项。
+
+本次原始输出分别保存在 gitignore 产物
+`target/validate/recovery-3-build-release.log` 与
+`target/validate/recovery-3-all-targets-failpoints.log`，不提交到 Git。
+本汇总只证明上述两条规定命令在 HEAD `8b3e7cf8d00968817e6b67b08ea36c4c88696786`
+上实际 exit 0 及相应计数；不替代 R01–R16 独立验收，不消除下方登记的历史缺口与未覆盖风险，
+也不单方面宣称产品完成或可以发布。
+
+---
+
+> **恢复子任务 2（历史实测，保留）**
 > - 交接执行编号：`20a3173df949`；恢复次数：0；监督轮次：1。
 > - 工作区：`/root/multi-agent-db/workspaces/b4209dd7cb3b`
 > - 分支：`task/b4209dd7cb3b`（未合并、未推送、未操作 main）
