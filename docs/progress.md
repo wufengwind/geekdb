@@ -88,7 +88,7 @@
 | C1 | 门面接线（`Database`/`Config`/恢复装配/阈值检查点） | **实现已合入，验收未做** | `4b44b65`（`src/v1/mod.rs`）、`9eb11cb`（接线）；main `d7363bf` 补上门面级契约测试 | 上面 5 个 SQL 目标全部只经公开 `geekdb::v1::*` 驱动；`cargo test --test v1_public_api` → **33 passed**（本轮）；**`spec/v1/acceptance-map.md` 要求的 `tests/v1_api.rs` 仍不存在**（`cargo test --test v1_api` → exit 101） |
 | 公开 API 契约套件（非验收入口） | `tests/v1_public_api.rs`（33 例，只 `use geekdb::v1::*` 与 `geekdb::{DbError,Value,DataType}`） | 已合入 | main `d7363bf`（本任务分支已合入 main `56dc809`） | 固定公开类型签名/`Send` 与 `!Sync` 契约/错误分类矩阵/文件布局；开发侧证据，**不得引用为 R12/R16 验收通过** |
 | C2 / C3 | CLI v1 子命令、`geekdb migrate`、`examples/` | **未开始** | — | `src/main.rs` 无 v1 入口；`src/bin/`、`examples/` 目录不存在 |
-| D1 / D2 / D3 | 性能基线、发布验收、产品验收 | **未开始** | — | `v1_perf`/`v1_release`/`v1_diff_sql`/`v1_state_machine`/`v1_isolation_history` 均 exit 101；`docs/v1/perf-baseline.md` 不存在 |
+| D1 / D2 / D3 | 性能基线、发布验收、产品验收 | **D1 测量已交付；D2/D3 未开始** | `cbde6d8`、`5b0d4e2` | `v1_perf` release 三轮 + R01/R02/R03 复断言 → 4 passed、exit 0；`v1_resource_acceptance` → 6 passed、exit 0；`docs/v1/perf-baseline.md` 已记录机器/提交/p50/p95/吞吐/RSS/文件大小。`v1_release`/`v1_diff_sql`/`v1_state_machine`/`v1_isolation_history` 仍 exit 101（非本任务） |
 
 ### 1.3 v1 模块入口速查（基线 main `56dc809`；`src/` 与 `5e15d74` 逐字节一致。全部已实现，无骨架；行数为 `wc -l`）
 
