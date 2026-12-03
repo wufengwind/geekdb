@@ -1,6 +1,81 @@
 # GeekDB v1 产品轮最终验证记录（R01–R16）
 
-> **当前恢复子任务 3（本汇总节为本次实测）**
+> **当前恢复子任务 4（本汇总节为本次实测与核对）**
+> - 交接执行编号：`708bdc4e37f4`；恢复次数：0；监督轮次：1。
+> - 工作区：`/root/multi-agent-db/workspaces/ff81bd3d4ef5`；分支：`task/ff81bd3d4ef5`。
+> - 开始验证时的真实 HEAD（验证对象）：`7172db120ad5b11897f656ecf90e5e813d248898`
+>   （`docs(v1): record recovery 3 final validation`）；开始验证前工作树无未提交变更。
+> - 交接指定集成提交 `a6874a033f7cda7b8334f8831680f1fa3bf74458` 已是 HEAD 祖先，无需 merge。
+> - 本次只核对并更新本文档；未修改 `src/`、`tests/` 或冻结 `spec/`，未操作 main、未推送。
+
+## 恢复子任务 4：统一入口输出与 R01–R16 证据逐项核对
+
+### 1. 本轮实际执行的统一入口
+
+编译与运行分开执行；运行命令没有追加测试名过滤、`--ignored` 或 `--nocapture`。为保留完整输出，
+两条命令均以 `/usr/bin/time` 计时，并通过 `tee` 保存合并后的 stdout/stderr；shell 启用 `pipefail`。
+
+| 顺序 | 实际命令 | 退出码 | 本轮实际结果与原始日志 |
+|---|---|---|---|
+| 1 | `/usr/bin/time -f 'WALL_SECONDS=%e\nEXIT_CODE=%x' cargo test --release --test product_acceptance --features failpoints --no-run` | **0**（`EXIT_CODE=0`） | Cargo ``Finished `release` profile [optimized] target(s) in 5.42s``，外部挂钟 **5.43 s**；`target/validate/recovery-4-product-acceptance-build.log` |
+| 2 | `/usr/bin/time -f 'WALL_SECONDS=%e\nEXIT_CODE=%x' cargo test --release --test product_acceptance --features failpoints -- --test-threads=1` | **0**（`EXIT_CODE=0`） | `16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`，libtest **283.22 s**，外部挂钟 **283.26 s**；`target/validate/recovery-4-product-acceptance.log` |
+
+第二条命令的顶层输出逐一列出 R01–R16 对应的 16 个 `req_rNN_... ... ok`，编号连续、无缺失、
+无重复，顶层没有 ignored 或 filtered out。下文表格中的顶层结果均直接取自这次输出，不引用历史轮次
+替代本轮实测。
+
+需要区分两层计数：统一入口顶层是 **0 filtered out**；harness 为各项选择独立 QA 用例而真实 spawn
+的子命令带有固定 filter，因此子日志会如实显示非零 `filtered out`。下表逐项保留这些原始计数，不把
+子进程描述成全 target 无过滤运行，也不把被过滤的其他用例算作本轮通过。
+
+### 2. R01–R16 顶层结果与子日志对照表
+
+表中子进程测试命令的共同形式为
+`cargo test --release --test <target> --features failpoints -- --test-threads=1 --nocapture <filter>`；
+“target / filter”列给出每条的替换值。证据文件均位于 `target/product-acceptance-evidence/`，表内写
+实际 basename；所有列出日志的 `exit` 头字段均为 **`exit status: 0`**。`P/F/I/M/O` 依次表示日志原样
+报告的 passed / failed / ignored / measured / filtered out。
+
+| 需求 | 本轮统一入口实际测试名 → 顶层结果 | 本轮子进程 target / filter → 日志实测汇总 | 本轮实际证据文件 basename |
+|---|---|---|---|
+| R01 | `req_r01_bounded_page_storage_and_buffer_pool` → **ok** | `v1_resource_acceptance` / `r01_` → **P/F/I/M/O = 2/0/0/0/4**，48.60 s（含实际匹配到的 `r01_resource_child`） | `R01-cargo_test_--release_--test_v1_resource_acceptance_--features_failpoints_--_--test-threads_1_--n.log` |
+| R02 | `req_r02_persistent_btree_and_secondary_indexes` → **ok** | `v1_resource_acceptance` / `r02_` → **1/0/0/0/5**，9.37 s；<br>`v1_storage_acceptance` / `r02_` → **2/0/0/0/9**，21.54 s | `R02-cargo_test_--release_--test_v1_resource_acceptance_--features_failpoints_--_--test-threads_1_--n.log`<br>`R02-cargo_test_--release_--test_v1_storage_acceptance_--features_failpoints_--_--test-threads_1_--no.log` |
+| R03 | `req_r03_incremental_wal_checkpoint_and_reclaim` → **ok** | `v1_resource_acceptance` / `r03_` → **1/0/0/0/5**，4.92 s；<br>`v1_storage_acceptance` / `r03_` → **2/0/0/0/9**，7.29 s | `R03-cargo_test_--release_--test_v1_resource_acceptance_--features_failpoints_--_--test-threads_1_--n.log`<br>`R03-cargo_test_--release_--test_v1_storage_acceptance_--features_failpoints_--_--test-threads_1_--no.log` |
+| R04 | `req_r04_crash_and_corruption_recovery` → **ok** | `v1_recovery` / `r04_` → **3/0/0/0/0**，43.90 s（含实际匹配到的 `acc_r04_child`）；日志明确记录 6 边界 × 20 种子 = 120 次子进程 abort | `R04-cargo_test_--release_--test_v1_recovery_--features_failpoints_--_--test-threads_1_--nocapture_r0.log` |
+| R05 | `req_r05_concurrent_sessions_and_isolation` → **ok** | `v1_concurrency_acceptance` / `r05_` → **5/0/0/0/11**，4.43 s | `R05-cargo_test_--release_--test_v1_concurrency_acceptance_--features_failpoints_--_--test-threads_1_.log` |
+| R06 | `req_r06_conflict_and_resource_lifecycle` → **ok** | `v1_concurrency_acceptance` / `r06_` → **8/0/0/0/8**，3.80 s | `R06-cargo_test_--release_--test_v1_concurrency_acceptance_--features_failpoints_--_--test-threads_1_.log` |
+| R07 | `req_r07_schema_and_constraints` → **ok** | `v1_sql_acceptance` / `r07_` → **1/0/0/0/6**，0.13 s | `R07-cargo_test_--release_--test_v1_sql_acceptance_--features_failpoints_--_--test-threads_1_--nocapt.log` |
+| R08 | `req_r08_relational_queries` → **ok** | `v1_sql_acceptance` / `r08_` → **1/0/0/0/6**，0.04 s | `R08-cargo_test_--release_--test_v1_sql_acceptance_--features_failpoints_--_--test-threads_1_--nocapt.log` |
+| R09 | `req_r09_grouping_and_result_shaping` → **ok** | `v1_sql_acceptance` / `r09_` → **1/0/0/0/6**，0.05 s | `R09-cargo_test_--release_--test_v1_sql_acceptance_--features_failpoints_--_--test-threads_1_--nocapt.log` |
+| R10 | `req_r10_subqueries_and_expressions` → **ok** | `v1_sql_acceptance` / `r10_` → **1/0/0/0/6**，0.05 s | `R10-cargo_test_--release_--test_v1_sql_acceptance_--features_failpoints_--_--test-threads_1_--nocapt.log` |
+| R11 | `req_r11_observable_optimizer` → **ok** | `v1_sql_acceptance` / `r11_` → **1/0/0/0/6**，0.10 s | `R11-cargo_test_--release_--test_v1_sql_acceptance_--features_failpoints_--_--test-threads_1_--nocapt.log` |
+| R12 | `req_r12_embedded_api_and_order_sample` → **ok** | `v1_sql_acceptance` / `r12_` → **1/0/0/0/6**，0.07 s；<br>`v1_public_api` 的 4 个具名 filter 均由本次顶层测试实际顺序执行并断言通过，但磁盘只保留最后一个 `data_and_indexes_survive_reopen_and_checkpoint` 日志（**1/0/0/0/32**，0.05 s），见下文碰撞限制；<br>`cargo run --release --example orders_inventory` → exit 0，输出 `orders_inventory example OK` | `R12-cargo_test_--release_--test_v1_sql_acceptance_--features_failpoints_--_--test-threads_1_--nocapt.log`<br>`R12-cargo_test_--release_--test_v1_public_api_--features_failpoints_--_--test-threads_1_--nocapture_.log`<br>`R12-orders-inventory-example-cargo_run_--release_--example_orders_inventory.log` |
+| R13 | `req_r13_sql_differential_against_sqlite3` → **ok** | `v1_sql_acceptance` / `r13_` → **1/0/0/0/6**，0.20 s | `R13-cargo_test_--release_--test_v1_sql_acceptance_--features_failpoints_--_--test-threads_1_--nocapt.log` |
+| R14 | `req_r14_state_machine_and_concurrency_history` → **ok** | `v1_concurrency_acceptance` / `r14_` → **2/0/0/0/14**，87.14 s；日志记录 `steps=10000` 及 3 个固定种子并发历史 | `R14-cargo_test_--release_--test_v1_concurrency_acceptance_--features_failpoints_--_--test-threads_1_.log` |
+| R15 | `req_r15_release_performance_and_resource_baseline` → **ok** | `v1_resource_acceptance` / `r15_` → **2/0/0/0/4**，28.92 s（含实际匹配到的 `r15_perf_child`）；日志记录 3 轮、100000 行及 `git_sha=7172db120ad5b11897f656ecf90e5e813d248898` | `R15-cargo_test_--release_--test_v1_resource_acceptance_--features_failpoints_--_--test-threads_1_--n.log` |
+| R16 | `req_r16_release_migration_backup_and_format` → **ok** | 顶层测试内六组检查实际执行；其中干净源码树 `cargo build --release` 另有独立证据，exit 0、5.22 s。六组内部检查没有各自的 libtest 汇总，本文不虚构子测试计数 | `R16-empty-build-cargo_build_--release.log` |
+
+### 3. 一致性核对结论与本轮未覆盖风险
+
+- 本轮共核对 **20 份**实际证据日志：18 份含 libtest `test result:`，另外 2 份是 R12 样例和 R16
+  干净源码树构建。20 份头部退出状态均为 0；18 份 libtest 汇总均为非零 passed、0 failed、0 ignored。
+  没有把 `filtered out` 数量写成通过数，也没有把 R01/R04/R15 中实际匹配到的 helper 用例漏出表格。
+- 当前顶层 16 项全部 `ok`，只支持“HEAD `7172db120ad5b11897f656ecf90e5e813d248898` 上本次
+  统一入口通过”这一结论。本文仍不是产品验收或发布标记；既有冻结字面 target、独立 QA 细项、
+  冷备份及其他历史缺口继续保留下文，仍需控制器/QA 裁决。
+- **R12 证据文件碰撞仍在**：触发条件是 4 个 `v1_public_api` 长命令经 96 字符 slug 截断后得到同一
+  文件名，后写日志覆盖先写日志；预期应为每个具名 filter 独立留存。当前磁盘只有最后一个用例日志，
+  另外三个用例由本轮顶层 `ok` 及其顺序执行的 harness 断言支撑，不能宣称它们的独立日志仍存在。
+- R04 本轮证据仍是独立子进程 `abort()` 的**进程中断**，不是真实掉电验证。
+- 本子任务没有重跑 `cargo test --all-targets --features failpoints`、独立 `cargo build --release`
+  或 `cargo test --release --test v1_perf -- --ignored --nocapture`。R12 的样例与 R16 的干净源码树
+  构建是统一入口内部真实执行的子命令，不被冒记为上述独立命令。下述恢复子任务 3 的构建/全量结果
+  属于其登记的历史验证对象，不改写成本次新增实测。
+- 本轮未发生验收失败，未做实现修复；上述原始输出和证据目录均为 gitignore 产物，不提交到 Git。
+
+---
+
+> **恢复子任务 3（历史实测，保留）**
 > - 交接执行编号：`b4209dd7cb3b`；恢复次数：0；监督轮次：1。
 > - 工作区：`/root/multi-agent-db/workspaces/708bdc4e37f4`
 > - 分支：`task/708bdc4e37f4`（未合并、未推送、未操作 main）。
