@@ -1693,15 +1693,10 @@ pub(crate) fn execute_write(
                 .get(table)
                 .cloned()
                 .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+            let (start, end) = planner::dml_row_scan_bounds(&def, filter, params);
             let mut cursor = {
                 let mut statement_stats = lock_unpoisoned(&stats);
-                btree::range(
-                    &shared.pool,
-                    def.row_root,
-                    Bound::Unbounded,
-                    Bound::Unbounded,
-                    &mut statement_stats,
-                )?
+                btree::range(&shared.pool, def.row_root, start, end, &mut statement_stats)?
             };
             let mut changes = Vec::new();
             loop {
@@ -1750,15 +1745,10 @@ pub(crate) fn execute_write(
                 .get(table)
                 .cloned()
                 .ok_or_else(|| DbError::UnknownTable(table.clone()))?;
+            let (start, end) = planner::dml_row_scan_bounds(&def, filter, params);
             let mut cursor = {
                 let mut statement_stats = lock_unpoisoned(&stats);
-                btree::range(
-                    &shared.pool,
-                    def.row_root,
-                    Bound::Unbounded,
-                    Bound::Unbounded,
-                    &mut statement_stats,
-                )?
+                btree::range(&shared.pool, def.row_root, start, end, &mut statement_stats)?
             };
             let mut keys = Vec::new();
             loop {
