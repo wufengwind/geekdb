@@ -31,17 +31,23 @@ R01/R02/R03 的阈值来自 `spec/PRODUCT_REQUIREMENTS_V1.md` 与
 ## 2. 运行命令与退出码
 
 ```sh
-# R15 基准 + 三项硬门槛在 release 下重新实测
-cargo test --release --test v1_perf -- --ignored --nocapture --test-threads=1
-# exit 0, 4 passed / 0 failed / 0 ignored, finished in 151.93s
+# 冻结字面命令：R15 基准 + 三项硬门槛在 release 下重新实测
+cargo test --release --test v1_perf -- --ignored --nocapture
+# exit 0, 4 passed / 0 failed / 0 ignored, finished in 152.02s（提交 f295040）
 
-# R01 / R02 / R03 / R15 资源验收（同一提交）
+# 同一命令固定串行线程（本文件第 4 节表格取自该次运行）
+cargo test --release --test v1_perf -- --ignored --nocapture --test-threads=1
+# exit 0, 4 passed / 0 failed / 0 ignored, finished in 151.93s（提交 cbde6d8）
+
+# R01 / R02 / R03 / R15 资源验收（同一代码）
 cargo test --release --test v1_resource_acceptance -- --test-threads=1 --nocapture
-# exit 0, 6 passed / 0 failed / 0 ignored, finished in 151.87s
+# exit 0, 6 passed / 0 failed / 0 ignored, finished in 151.87s（提交 cbde6d8）
 ```
 
-`--test-threads=1` 只用于避免同一二进制内的重负载测试互相干扰；测试内部另有
-全局锁串行化重负载用例，因此并行运行不会改变正确性断言。
+两种 `v1_perf` 调用都通过；`--test-threads=1` 只用于避免同一二进制内的重负载
+测试互相干扰，测试内部另有全局锁串行化重负载用例，因此并行运行不改变正确性断言。
+冻结原命令（无该标志）本轮复跑的 R15 峰值 RSS 为 33640 KiB，三轮批量写行/秒
+34211.2 / 34987.0 / 34458.9，与第 4 节表格同一量级。
 
 ## 3. R15 固定工作负载
 
