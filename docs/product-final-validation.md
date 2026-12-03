@@ -1633,3 +1633,222 @@ test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
    本轮证据：`target/product-acceptance-evidence/`（20 个 `.log`，全部 `exit: exit status: 0`）；
    起止时间由本机 `date '+%F %T.%3N %z'` 在每条命令前后采样。`target/` 为 gitignore 构建产物，
    未纳入 Git；评审按上述命令在当前工作区重新生成。
+
+---
+
+## 恢复子任务 2：两条规定字面命令本轮实测（交接执行编号 `95eb53602bf1`；恢复次数 0，监督轮次 3）
+
+> **本节性质与本轮边界**：本轮只完成「恢复子任务 2」——分别以**字面命令**直接运行
+> `cargo build --release` 与 `cargo test --all-targets --features failpoints`，记录各自退出码与
+> **完整测试计数**，并把本轮实测追加到本文；提交范围仅 `docs/product-final-validation.md`。
+> 本轮**不**重跑原文第 6 节冻结字面命令矩阵、原文第 7 节 CLI 样例矩阵，也**不**单独重跑统一入口
+> `cargo test --release --test product_acceptance --features failpoints -- --test-threads=1`；
+> 本轮不宣告产品验收通过、不标记发布，最终判定归独立评审、集成控制器与编排器。
+>
+> **不使用历史数字**：下文每一条命令、退出码、`test result:` 行、`EVIDENCE RNN …` 指标都在
+> 本节运行后即时取自当前工作区（运行前后 `git rev-parse HEAD` 均为
+> `e2f39f7e0dd7ec6de9c713d640874bb44d3299ff`，`target/` 为本轮新建），**不引用**任何历史轮次数字替代本轮实测。
+>
+> **字面性**：两条命令的命令串**逐字**为 `cargo build --release`、
+> `cargo test --all-targets --features failpoints`，外层无 `/usr/bin/time`、无 `tee`、无管道、
+> 无 `grep`/`head` 过滤，参数中不含 `--nocapture`、`--ignored` 或测试名过滤；
+> 起止时间由**相邻的独立** `date '+%F %T.%3N %z'` 调用采样，因此挂钟是**上界**（含 ≤ 2 s 工具调用间隔），
+> 命令自身精确耗时以其输出内嵌的 cargo `Finished … in Xs` / libtest `finished in Xs` 为准。
+> 本轮未改动 `src/`、`tests/`、`spec/`、`Cargo.toml`、`Cargo.lock`，未删减 R01–R16 任一条需求，
+> 未弱化任何断言或阈值，未把失败或历史结果包装成本轮通过。
+
+### 1. 本轮身份与改动范围核对（本轮实际命令与原始输出）
+
+| 核对点 | 本轮实际命令 | 本轮实测输出 | 结论 |
+|---|---|---|---|
+| 工作区 / 分支 | `pwd`；`git branch --show-current` | `/root/multi-agent-db/workspaces/4ddad5c25fd7` / `task/4ddad5c25fd7` | 只在当前 PWD 与当前任务分支操作；未访问兄弟工作区、未切换或修改 main、未推送 |
+| 当前 HEAD | `git rev-parse HEAD` | `e2f39f7e0dd7ec6de9c713d640874bb44d3299ff` — `docs(v1): log recovery subtask 1 literal acceptance re-run (handoff 212c7410b6cb)` | 与交接说明的保留成果提交一致；只用本目录 `git log/show/diff` 核对，未 cherry-pick、未 rebase |
+| 运行前工作树 | `git status --porcelain` | 无输出 | 干净；两条命令均在 `e2f39f7` 的原始内容上执行 |
+| 集成校验 | `git merge-base --is-ancestor a6874a033f7cda7b8334f8831680f1fa3bf74458 HEAD` | 退出码 **0** | 最新 main 提交已是当前分支祖先，故**未执行** `git merge --no-edit a6874a0…`；集成仍归控制器 |
+| 工具链（本轮实测） | `cargo --version`；`rustc --version` | `cargo 1.100.1 (3acc79c0c 2026-11-05)`、`rustc 1.100.1 (20ddd0171 2026-11-25)` | 与第 2 节命令同一环境 |
+| 机器（本轮自采） | `uname -a`；`grep -m1 MemTotal /proc/meminfo`；`grep -m1 'model name' /proc/cpuinfo`；`nproc` | `Linux GeekPro 6.14.0-37-generic … x86_64`、`MemTotal: 32539316 kB`、`Intel(R) Core(TM) i7-14700F`、`28` | 与本轮 R15 子日志自述一致（`cpus=28`、`git_sha=e2f39f7e0dd7ec6de9c713d640874bb44d3299ff`） |
+| 冷构建确认 | 第 2 节两条命令前的 `ls target`（无输出）与运行后的 `ls -ld target` | `drwx------ … 12月 4 03:01 target`；输出中 14 行 `Compiling …` 逐个出现 | `target/` 本轮新建，**非缓存命中**；第 1 条命令是真实的全新 release 编译 |
+| 两命令运行后源码/测试/规格 | `git diff --stat HEAD -- src tests spec Cargo.toml Cargo.lock` | 无输出 | **零改动**：未修改实现、测试、冻结规格、依赖清单或锁文件 |
+| 冻结入口未被弱化 | `grep -n "ignored" tests/product_acceptance.rs`；`grep -rn "\[ignore" tests/product_acceptance.rs` | 两条均无输出 | 16 个 `req_rNN` 用例**没有一个**带 `#[ignore]`；本轮顶层汇总 `0 ignored` 与源码一致 |
+| `4 ignored` 的归属 | `grep -c "#\[ignore\]" tests/v1_perf.rs` | `4` | 全部属 `tests/v1_perf.rs` 既有 `#[ignore]` perf 用例，本轮未增删（见第 3 节第 25 行） |
+| 吞吐门槛锚点本轮再核对 | `sed -n '1442p;1444p;1448p;1503p' tests/common/mod.rs` | `assert!(rows_per_sec > 0.0, …)`、`assert!(conc_ops_per_sec > 0.0, …)`、`max_lookup_pages * 20 < full_scan_pages,`、`peak_rss_kib < R01_MAX_RSS_KIB,` | 本节第 7 小节第 6 条（吞吐无下限断言）与原文第 8 节、第 13 节登记的验证强度缺口本轮原样存在；本轮未修改 `tests/` |
+| 既有缺口本轮再确认 | `sed -n '1,6p' spec/v1/acceptance-map.md`；`grep -n '^version' Cargo.toml`；`ls src/bin`；`[ -f tests/v1_isolation.rs ] …` | 「**当前状态:全部未验证**」原文仍在第 4 行；`Cargo.toml:3:version = "0.1.0"`；`ls: cannot access 'src/bin': No such file or directory`；`v1_isolation MISSING`、`v1_join MISSING`、`v1_diff_sql MISSING`、`v1_release MISSING` | 原文第 8 节缺口本轮全部原样存在，未被本轮改写（见本节第 7 小节第 3 条） |
+
+### 2. 两条字面命令本轮实测（命令 / 退出码 / 完整计数 / 挂钟）
+
+| # | 本轮实际命令（逐字） | 起始 → 结束（+0800） | 挂钟（上界） | 命令自述耗时 | 退出码 | 本轮实际计数与结果 |
+|---|---|---|---|---|---|---|
+| 1 | `cargo build --release` | 03:01:21.526 → 03:01:34.940 | **13.41 s** | `` Finished `release` profile [optimized] target(s) in 5.29s `` | **0** | 冷 `target/` 下编译 **14** 个 crate（13 个依赖 + `geekdb v0.1.0`）；输出中 **0 error、0 warning** |
+| 2 | `cargo test --all-targets --features failpoints` | 03:01:48.661 → 03:10:46.864 | **538.20 s**（8 m 58.2 s） | `` Finished `test` profile [optimized + debuginfo] target(s) in 12.82s ``；38 个 test target 的 libtest 自述耗时合计 **502.53 s** | **0** | **38 个 test target 汇总：622 passed / 0 failed / 4 ignored / 0 measured / 0 filtered out**；逐 target 汇总行见第 3 节；其中 `tests/product_acceptance.rs` → ``test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 151.53s``；本轮该命令输出**完整未截断**（尾部可见 `Running unittests examples/orders_inventory.rs` + `test result: ok. 0 passed; …`），且顶层同时可见 16 行 `test req_rNN_... ... ok`（见第 4 节） |
+
+> 第 2 条命令的 `4 ignored` 全部是 `tests/v1_perf.rs` 里既有的 4 个 `#[ignore]` 用例
+> （`r15_performance_baseline`、`r15_reassert_r01`、`r15_reassert_r02`、`r15_reassert_r03`），
+> 本轮**未**以 `--ignored` 运行它们，也不把它们的 `ignored` 计入通过。
+>
+> 第 2 条命令的编译阶段输出 **16 条 warning**（cargo 自述：
+> ``warning: `geekdb` (test "v1_recovery") generated 1 warning``、
+> ``warning: `geekdb` (test "v1_storage_acceptance") generated 15 warnings``），
+> 全部位于 `tests/` 既有代码（unused import / dead code / unused_mut / non_upper_case_globals）；
+> **0 error**，退出码仍为 0。本轮**不修改** `tests/`，故这些 warning 原样保留并如实登记，
+> 与「通过」判定无冲突（见本节第 7 小节第 7 条）。
+
+### 3. 第 2 条命令的 38 个 test target 逐 target 汇总行（本轮原样输出）
+
+下表每行都是本轮该命令 stdout/stderr 中的原文（顺序即 cargo 实际运行顺序）。
+
+| # | target | 本轮 `test result:` 行（逐字） |
+|---|---|---|
+| 1 | `unittests src/lib.rs` | `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s` |
+| 2 | `unittests src/main.rs` | `test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| 3 | `tests/acceptance_recovery.rs` | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s` |
+| 4 | `tests/acceptance_sql.rs` | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s` |
+| 5 | `tests/cli.rs` | `test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s` |
+| 6 | `tests/product_acceptance.rs` | `test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 151.53s` |
+| 7 | `tests/public_api.rs` | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s` |
+| 8 | `tests/skeleton.rs` | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| 9 | `tests/sql_parser.rs` | `test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s` |
+| 10 | `tests/storage.rs` | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| 11 | `tests/v1_application.rs` | `test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.50s` |
+| 12 | `tests/v1_binder.rs` | `test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| 13 | `tests/v1_btree.rs` | `test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s` |
+| 14 | `tests/v1_buffer.rs` | `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s` |
+| 15 | `tests/v1_buffer_pool.rs` | `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s` |
+| 16 | `tests/v1_catalog.rs` | `test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s` |
+| 17 | `tests/v1_checkpoint.rs` | `test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s` |
+| 18 | `tests/v1_concurrency_acceptance.rs` | `test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 127.26s` |
+| 19 | `tests/v1_constraints.rs` | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s` |
+| 20 | `tests/v1_executor.rs` | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s` |
+| 21 | `tests/v1_grouping.rs` | `test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s` |
+| 22 | `tests/v1_keycode.rs` | `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| 23 | `tests/v1_pager.rs` | `test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s` |
+| 24 | `tests/v1_parser.rs` | `test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| 25 | `tests/v1_perf.rs` | `test result: ok. 2 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| 26 | `tests/v1_planner.rs` | `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s` |
+| 27 | `tests/v1_public_api.rs` | `test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.75s` |
+| 28 | `tests/v1_recovery.rs` | `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 53.30s` |
+| 29 | `tests/v1_resource_acceptance.rs` | `test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 101.80s` |
+| 30 | `tests/v1_sql_acceptance.rs` | `test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s` |
+| 31 | `tests/v1_storage_acceptance.rs` | `test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 54.71s` |
+| 32 | `tests/v1_storage_core.rs` | `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.07s` |
+| 33 | `tests/v1_subquery.rs` | `test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s` |
+| 34 | `tests/v1_transactions.rs` | `test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s` |
+| 35 | `tests/v1_wal.rs` | `test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s` |
+| 36 | `tests/wal.rs` | `test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s` |
+| 37 | `unittests examples/order_inventory.rs` | `test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| 38 | `unittests examples/orders_inventory.rs` | `test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s` |
+| — | **合计（38 个 target）** | **622 passed / 0 failed / 4 ignored / 0 measured / 0 filtered out**；libtest 自述耗时合计 **502.53 s**（+ 编译 12.82 s，与第 2 节挂钟上界 538.20 s 相容） |
+
+### 4. `tests/product_acceptance.rs` 本轮顶层可见的 16 行 `req_rNN` 真实结果
+
+第 2 条命令的 stdout 中原样包含 R01–R016 全部 16 个编号的 ok 行（另有 3 行 libtest 的
+「running for over 60 seconds」进度提示，属同一批用例）：
+
+```text
+test req_r09_grouping_and_result_shaping ... ok
+test req_r07_schema_and_constraints ... ok
+test req_r16_release_migration_backup_and_format ... ok
+test req_r08_relational_queries ... ok
+test req_r10_subqueries_and_expressions ... ok
+test req_r11_observable_optimizer ... ok
+test req_r13_sql_differential_against_sqlite3 ... ok
+test req_r06_conflict_and_resource_lifecycle ... ok
+test req_r05_concurrent_sessions_and_isolation ... ok
+test req_r12_embedded_api_and_order_sample ... ok
+test req_r03_incremental_wal_checkpoint_and_reclaim ... ok
+test req_r02_persistent_btree_and_secondary_indexes ... ok
+test req_r15_release_performance_and_resource_baseline ... ok
+test req_r01_bounded_page_storage_and_buffer_pool ... ok
+test req_r04_crash_and_corruption_recovery ... ok
+test req_r14_state_machine_and_concurrency_history ... ok
+```
+
+即 req_r01…req_r16 **编号全覆盖、无缺失、无 ignored、无 filtered out**。这直接说明：
+只要验收器登记并完整捕获第 2 条命令，其输出本身即可匹配到 16 个 `req_rNN` 的真实 ok 行；
+上一轮「捕获截断导致看不到 `product_acceptance` 结果」的问题在本轮未出现（本轮该命令输出一行未丢）。
+
+### 5. 第 2 条命令本轮新生成的 R01–R16 子进程证据（`target/product-acceptance-evidence/`，20 份）
+
+本轮 `target/` 为新建，故这 20 份日志（mtime `03:02:09 → 03:04:36`）全部落在第 2 条命令的运行窗口内。
+本轮 `grep -h "exit: exit status" *.log | sort | uniq -c` → **`20 exit: exit status: 0`**；
+18 份含 libtest 汇总行且全部 `0 failed`，另外 2 份分别是 release 样例运行与空源码树构建（无 libtest 汇总）。
+下表逐字取自本轮日志（`filtered out` 列是**子进程自身**的既有定向 filter 计数，属冻结
+`tests/product_acceptance.rs` 的设计，与顶层入口 `0 filtered out` 不矛盾）。
+
+| 需求 | 本轮子进程 target / 其汇总行（逐字） | 子进程退出 |
+|---|---|---|
+| R01 | `v1_resource_acceptance` → `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 55.92s` | exit status: 0 |
+| R02 | `v1_resource_acceptance` → `… 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 10.90s`；`v1_storage_acceptance` → `… 2 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 26.11s` | 两份均 exit status: 0 |
+| R03 | `v1_resource_acceptance` → `… 1 passed; 0 failed; … 5 filtered out; finished in 6.23s`；`v1_storage_acceptance` → `… 2 passed; 0 failed; … 9 filtered out; finished in 9.48s` | 两份均 exit status: 0 |
+| R04 | `v1_recovery` → `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 60.42s`；日志含 `EVIDENCE R04 matrix: 120 subprocess aborts across 6 boundaries (process interruption, NOT real power loss)` | exit status: 0 |
+| R05 | `v1_concurrency_acceptance` → `… 5 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 5.94s` | exit status: 0 |
+| R06 | `v1_concurrency_acceptance` → `… 8 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 4.97s` | exit status: 0 |
+| R07 | `v1_sql_acceptance` → `… 1 passed; 0 failed; … 6 filtered out; finished in 0.15s` | exit status: 0 |
+| R08 | `v1_sql_acceptance` → `… 1 passed; 0 failed; … 6 filtered out; finished in 0.06s`（含三表 JOIN 子用例） | exit status: 0 |
+| R09 | `v1_sql_acceptance` → `… 1 passed; 0 failed; … 6 filtered out; finished in 0.07s` | exit status: 0 |
+| R10 | `v1_sql_acceptance` → `… 1 passed; 0 failed; … 6 filtered out; finished in 0.07s` | exit status: 0 |
+| R11 | `v1_sql_acceptance` → `… 1 passed; 0 failed; … 6 filtered out; finished in 0.11s` | exit status: 0 |
+| R12 | `v1_sql_acceptance` → `… 1 passed; 0 failed; … 6 filtered out; finished in 0.08s`；`v1_public_api` → `… 1 passed; 0 failed; … 32 filtered out; finished in 0.10s`；样例 `cargo run --release --example orders_inventory` 末行 `orders_inventory example OK`（本轮该样例另见 `second writer blocked: LockTimeout after 300.058357ms (lock_timeout = 300ms)`、`committed: order 7001 for 2 x sku 1000, stock 40 -> 38`） | 三份均 exit status: 0 |
+| R13 | `v1_sql_acceptance` → `… 1 passed; 0 failed; … 6 filtered out; finished in 0.23s`（该 target 的 `r13_fixed_seed_differential_against_python_sqlite3 ... ok` 在本轮子日志中原样出现；≥1000 固定种子用例与 10 条方言清单由冻结断言 `tests/v1_sql_acceptance.rs:1274`（`cases.len() >= 1000`）、`:1271`（`assert_eq!(DIALECT_MANIFEST.len(), 10)`）在该子用例内实际执行；该子日志不打印这些计数行，本文不虚构数值） | exit status: 0 |
+| R14 | `v1_concurrency_acceptance` → `… 2 passed; 0 failed; … 14 filtered out; finished in 143.34s`；含 `steps=10000`、3 个固定种子历史（events 654 / 574 / 468，序号唯一） | exit status: 0 |
+| R15 | `v1_resource_acceptance` → `… 2 passed; 0 failed; … 4 filtered out; finished in 37.71s`；三轮明细见本节第 6 小节 | exit status: 0 |
+| R16 | `R16-empty-build-cargo_build_--release.log` → `` Finished `release` profile [optimized] target(s) in 5.87s ``（空源码树独立构建，路径 `/tmp/geekdb-product-acceptance-empty-build-894763-…`）；六组检查（`assert_clean_source_tree`、空树构建、legacy/migration、backup/restore、format 与 WAL 版本拒绝、CLI 往返）在 `req_r16` 顶层用例内实际执行，无各自 libtest 汇总，本文不虚构子测试计数 | exit status: 0 |
+
+### 6. 关键硬门槛本轮实测值（全部取自本轮日志，无历史替代）
+
+| 门槛 | 本轮实测（2026-12-04，HEAD `e2f39f7`） | 要求 / 上限 | 判定 |
+|---|---|---|---|
+| R01 有界内存峰值 RSS | `EVIDENCE R01 rows=180000 user_payload=270000000 data.gdb=741937152 wal=53872500 pool=8MiB batches=900 keyset_pages=91 peak_rss_kib=43604 limit=131072 KiB samples=3439 child_self_reported_kib=43604 reopen_peak_rss_kib=66084`（`generated sql_file=273329047 bytes payload=270000000 bytes batches=900`） | ≥256 MiB 用户载荷、8 MiB 池、峰值 ≤ 131072 KiB | 通过（本轮峰值 43604 KiB < 131072 KiB） |
+| R02 点查页占比 | resource 侧 `point_lookups=1000 pages_read_min=3 max=4 avg=3.05 full_scan_pages=5074 ratio=0.079%`；storage 侧 `1000 pk point lookups: pages_read min=4 max=6 avg=4.50, full scan pages_read=48628, ratio=0.012%` | < 5% | 通过 |
+| R02 二级索引 / 页重用 | storage 侧 `EVIDENCE R02 secondary equality: 2000 rows, pages_read=8253, rows_visited=2000 (full scan 48628 pages)`；freelist 回收与重启一致性由同一 target 的 `r02_persistent_btree_indexes_and_reuse ... ok` 断言（本轮该 target `2 passed / 0 failed`） | 索引可用、删除页可重用、重启一致 | 通过 |
+| R03 单行更新 WAL 增量 | resource 侧 `wal_before=1083140 wal_after=1087280 delta=4140 limit=1048576`；storage 侧自动检查点样本 `peak 3382780`；storage 侧 `baseline: 70000 rows + 64 extra tables (65 total) … user payload = 105000000 bytes`、`checkpoint: wal bytes 292276660 -> 1116100, segments [1..71] -> [71], checkpoint_lsn=Some(409)` | ≤ 1048576 B、WAL 有界 | 通过 |
+| R04 崩溃恢复 | `EVIDENCE R04 matrix: 120 subprocess aborts across 6 boundaries (process interruption, NOT real power loss)`；`3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out` | 120 次 abort 全部恢复 | 通过；**非真实掉电仍是既定边界**，发布文档必须继续显式声明 |
+| R05 并发会话 | `writers=156 committed=123 rolled_back=33 read_txns=164 timeouts=0 distinct_sessions=8 final=123`、`history log events=1288 (sequence numbers unique)`；`history: writers=160 committed=116 rolled_back=44 read_txns=160 timeouts=0 distinct_sessions=8 final=116`、`events=1280` | ≥8 会话、无脏读、无丢失更新、serializable | 通过 |
+| R06 冲突与资源 | `ops=1008 commits=346 rollbacks=66 timeouts=523 max_wait=25.251225ms err_cases=58`；`15 error classes exercised, 14 post-error transactions committed`；1 MiB 池 `64 ResourceLimit errors, all sessions recovered` | 有界等待、无死锁、释放后可用 | 通过 |
+| R14 历史步数 | `seed=0x140e000e steps=10000 writes=5539 reads=14042 rollbacks=948 restarts=270 commits=4132 constraint_errors=232 param_stmts=730 snapshots=100 final_hash=0x3a4bb39587f6510b data_bytes=12288 wal_segments=1 wal_bytes=11096680 trace=0x40545bcda9b1c7c8`；3 个固定种子历史 events 654 / 574 / 468 | ≥ 10,000 步 + 3 个固定种子历史 | 通过 |
+| R15 release 三轮 + RSS | `round=1 rows=100000 batch_p50_us=17981 batch_p95_us=23009 rows_per_sec=26652.0 join_p50_us=521349 join_p95_us=525594 conc_p50_us=107 conc_p95_us=73970 conc_ops_per_sec=572.2`；`round=2 … rows_per_sec=26111.9 … 519945/536093 … conc_ops_per_sec=620.5`；`round=3 … rows_per_sec=25317.3 … 522966/530067 … conc_ops_per_sec=437.7`；三轮均 `db_bytes=27545600 wal_bytes=15275740 full_scan_pages=6668 max_lookup_pages=4`；`machine=uname=[Linux GeekPro 6.14.0-37-generic … x86_64] cpu=[: Intel(R) Core(TM) i7-14700F] cpus=28 MemTotal: 32539316 kB git_sha=e2f39f7e0dd7ec6de9c713d640874bb44d3299ff rustc=rustc 1.100.1 (20ddd0171 2026-11-25) cargo=cargo 1.100.1 (3acc79c0c 2026-11-05) peak_rss_kib=33052 limit_kib=131072 samples=3740 rounds=3` | 规格要求：release、10 万行、5 类负载各 ≥3 轮、记录机器/提交/数据量/p50-p95/吞吐/RSS/DB 与 WAL 大小；硬门槛为 R01/R02/R03 资源阈值 | 通过（本轮实测硬门槛：`peak_rss_kib=33052 < 131072`、`max_lookup_pages*20=80 < full_scan_pages=6668`、三轮 p50 ≤ p95 与样本数断言全部通过）。吞吐本轮值低于第「恢复子任务 1」一节登记的历史值 29189.2/32702.2/32702.0；本轮**不推断成因**，且冻结断言对 `rows_per_sec` 只要求 `> 0`（`tests/common/mod.rs:1442`），故该差异不会被验收器判失败——验证强度缺口见本节第 7 小节第 6 条 |
+| R16 空树可构建 | 空源码树 `cargo build --release` → exit status 0、`` Finished `release` profile [optimized] target(s) in 5.87s ``；干净源码树断言在 `assert_clean_source_tree()` 内执行 | 无本机隐式依赖 | 通过 |
+
+### 7. 本轮结论
+
+1. **两条规定命令本轮均以字面命令通过**：`cargo build --release` → **exit 0**（冷构建、14 crate、
+   0 error / 0 warning）；`cargo test --all-targets --features failpoints` → **exit 0**
+   （**38 个 test target、622 passed / 0 failed / 4 ignored / 0 measured / 0 filtered out**，
+   逐 target 汇总行完整登记于第 3 节）。本轮该命令捕获输出未截断，顶层同时含
+   `product_acceptance` 的 `16 passed` 汇总与 req_r01…req_r16 全部 16 行真实 ok 行（第 4 节）。
+2. **本轮唯一提交内容是本节文档**：`git diff --stat HEAD -- src tests spec Cargo.toml Cargo.lock` 无输出；
+   `target/` 为 gitignore 构建产物，未纳入 Git；无凭据、原始 CSV、环境文件、运行时数据库或代理日志进入 Git。
+3. **本轮未宣称产品完成**：原文第 8 节登记的缺口本轮再次确证存在（`spec/v1/acceptance-map.md` 仍写
+   「当前状态:全部未验证」、`Cargo.toml` 仍 `version = "0.1.0"`、`src/bin/` 不存在、
+   `tests/v1_isolation.rs` / `v1_join.rs` / `v1_diff_sql.rs` / `v1_release.rs` 缺失、R04 非真实掉电、
+   R16 冷备份边界、R12 证据文件名 slug 截断碰撞——冻结 `tests/product_acceptance.rs` 为 R12 记录
+   **4 次** `v1_public_api` 定向子运行（target 名分别在 `:390`、`:396`、`:402`、`:408`），但本轮证据目录里
+   `v1_public_api` 命名的子日志只有 1 份，其记录的 filter 为最后一次的
+   `data_and_indexes_survive_reopen_and_checkpoint`，即同名 slug 互相覆盖）。
+4. **本轮未覆盖（如实登记，不以第 2 条命令结果冒充）**：统一入口
+   `cargo test --release --test product_acceptance --features failpoints -- --test-threads=1` 本轮
+   未单独运行；原文第 6 节冻结字面命令矩阵的独立重跑、原文第 7 节 CLI 样例矩阵、`tests/v1_perf.rs` 的
+   4 个 `#[ignore]` perf 用例本轮均**只保留历史记录**，未产生新的实测数字。
+5. **`4 ignored` 与 `0 filtered out` 的含义不混淆**：`ignored` 仅指 `tests/v1_perf.rs` 的 4 个既有
+   `#[ignore]`；顶层 `filtered out` 为 0 表示本轮未使用任何测试名过滤；证据子日志里的
+   `filtered out` 是冻结验收器**自身**的定向 filter 设计，与顶层入口不矛盾。
+6. **R15 吞吐无下限断言（本轮再次确证的验证强度缺口）**：冻结 `tests/common/mod.rs:1442`、`:1444`
+   对 `rows_per_sec` / `conc_ops_per_sec` 只断言 `> 0`，真正硬门槛是
+   `peak_rss_kib < R01_MAX_RSS_KIB = 131072`（`:1503`）与 `max_lookup_pages * 20 < full_scan_pages`（`:1448`）；
+   因此吞吐回退不会被验收器捕获。本轮按交接约束**未修改 `tests/`**，仅连同本轮数字一并移交，
+   由评审 / 编排器决定是否补一条吞吐下限。
+7. **warning 如实登记**：第 2 条命令的编译阶段有 16 条 `tests/` 内既有 warning（cargo 自述
+   `v1_recovery` 1 条、`v1_storage_acceptance` 15 条），0 error，不影响退出码；
+   修复它们需要改 `tests/`，与本轮交接冲突，故原样移交。
+
+### 8. 复现本轮结论
+
+```sh
+cd /root/multi-agent-db/workspaces/4ddad5c25fd7
+git rev-parse HEAD   # e2f39f7e0dd7ec6de9c713d640874bb44d3299ff
+cargo build --release
+cargo test --all-targets --features failpoints
+```
+
+本轮证据：`target/product-acceptance-evidence/`（20 个 `.log`，mtime 03:02:09 → 03:04:36，
+全部 `exit: exit status: 0`）；命令起止由相邻独立 `date '+%F %T.%3N %z'` 采样。
+`target/` 为 gitignore 构建产物，未纳入 Git；评审按上述命令在当前工作区重新生成。
