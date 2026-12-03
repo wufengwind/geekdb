@@ -4,6 +4,14 @@
   恢复子任务 5）。`git diff f16f7af076f6fd8cb161c31fd565177c23971332..HEAD -- src spec tests Cargo.toml`
   为空：内核/契约/测试与 f16f7af 基线逐字节一致，本轮只修订本文档与
   [isolation-and-limits.md](isolation-and-limits.md) 并**重新实跑**全部步骤。
+- 子任务 7 复核（HEAD `d482681`，代码逐字节一致）：第 2/3/4/8 节备份恢复字面命令已逐条重跑
+  （只拷 data.gdb 丢 id=300、整目录副本 201、重开 materialization md5 改变、空目录恢复、
+  残尾截断 -100/-4140、WAL/缺段/meta/叶页损坏明确失败 exit 1 且 md5 不变、持锁 checkpoint 被拒、
+  kill -9 autocommit 已提交前缀 278→279 可见可续写），均与本文一致；
+  `v1_recovery --features failpoints` 3 passed / 40.86s、`v1_concurrency_acceptance` 16 passed 重跑确认。
+  第 5.2 节 kill -9 **显式事务**探针在子任务 7 因事务 1s 内已提交、kill 落空（`No such process`），
+  未提交不可见结论以确定性 `v1_recovery` failpoint 矩阵为准，不冒充手工 kill 实测。
+  记录见 [progress.md](../progress.md) 第 1.11 节（转录 `07-bk-repro.log`）。
 - 环境（实测）：Linux x86_64（内核 `6.14.0-37-generic`），rustc / cargo 1.100.1，
   28 逻辑 CPU，`MemTotal: 32539316 kB`。验证日期 2026-12-03。
   `cargo build --release` exit 0（5.35s，依赖已缓存）。

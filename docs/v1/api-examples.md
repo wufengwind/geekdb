@@ -2,6 +2,11 @@
 
 - 验证基线：任务分支 `task/e6b2cdf97e08`，HEAD `1ca9d141603098d2b60fb0594b51abeccf6b00bf`
   （`src/`、`tests/` 与旧文档基线 `f16f7af` 一致，见 [quickstart.md](quickstart.md) 首部）。
+- 子任务 7 复核（HEAD `d482681`，代码逐字节一致）：第 14 节引用的 QA 目标
+  （`v1_public_api` 33 / `v1_application` 13 / `cli` 21）、样例与派单字面命令
+  （`v1_api`/`v1_cli` exit 101）已重跑确认，见 [progress.md](../progress.md) 第 1.11 节。
+  本文 SNIP/RL 探针输出为子任务 3 实测；其锁超时/资源上限结论另由子任务 7 实跑的
+  `v1_concurrency_acceptance`（16 passed）与 isolation-and-limits 探针佐证。
 - **本文代码片段都于 2026-12-03 在仓库外的一次性探针程序里编译并运行过**
   （`/tmp/opencode/docverify-e6b2cdf97e08/apiprobe`，path 依赖本仓库，
   `cargo run --release --bin apiprobe` 退出码 0；片段被包进探针的 main 流程，
@@ -302,7 +307,8 @@ SNIP12 DatabaseFaulted display=database faulted: writes rejected after WAL sync 
 
 （`src/error.rs:64-66`。）faulted 是**进程内**标志：重新 `Database::open` 会跑恢复
 流程并按 WAL 裁定结果（`src/v1/mod.rs:88-114`）。备份口径的冻结契约见
-`spec/v1/api.md` §5；旧版引用的 `backup-recovery.md` 在仓库中不存在，链接已删除。
+`spec/v1/api.md` §5；完整备份恢复流程与实测见 [backup-recovery.md](backup-recovery.md)
+（子任务 5 补建，子任务 7 复核可复现）。
 
 ## 8. 重启可见性与检查点
 

@@ -3,8 +3,12 @@
 Rust 单机嵌入式关系型数据库，由多 Agent 团队协作开发。`Cargo.toml` 仍为
 `version = "0.1.0"`（版本号未随 v1 产品轮提升），MIT 许可证见 `LICENSE`。
 
-> **当前状态（基线：任务分支 `task/17e4fc86563d`，HEAD `a502bad`，已继承 main
-> `f16f7af`；本轮为文档返修子任务 1，只修改本 README）：**
+> **当前状态（任务分支 `task/7df10e13fc73`，起点 HEAD `d482681`，已继承 main
+> `f16f7af` 与 WIP `a502bad`；恢复子任务 1–6 已依次修订 README / spec-matrix /
+> quickstart / api-examples / format-and-migration / isolation-and-limits /
+> backup-recovery / perf-baseline，本轮为恢复子任务 7：最终文档验收，统一各文档
+> 链接、命令、证据与状态口径，验证记录见 [docs/progress.md](docs/progress.md)
+> 第 1.11 节；`src/`、`tests/`、`spec/`、`Cargo.toml` 与 `a502bad` 逐字节一致）：**
 >
 > - **v0.1 是已完成的教学原型 / 历史回归基线，不是本产品。** 它的“数据全驻内存、
 >   无 JOIN/索引/并发”等范围限制自 v1 轮起不再约束产品（`DEVELOPMENT_PLAN.md`），
@@ -166,8 +170,8 @@ prepare/bind、流式 `Rows`、错误分类、`Config` 覆盖等可编译示例�
 | R12 可用嵌入式 API | `cargo test --test v1_api && cargo run --example orders_inventory` | `v1_api` **不存在（exit 101）**；样例本轮 **exit 0**；独立应用级 QA `cargo test --test v1_application` 本轮 **13 passed / exit 0**（只走公开 API：订单库存事务/索引/并发转账/重启恢复/损坏文件）；另有 `v1_sql_acceptance::r12` 与开发侧契约套件 `v1_public_api` 33 passed | 未验证 | `v1_api` 冻结名缺失；`v1_application` 是否等价待控制器裁决 |
 | R13 独立 SQL 差分 | `cargo test --test v1_diff_sql`（需 python3） | 目标名**不存在（exit 101）**。实际：`v1_sql_acceptance::r13_fixed_seed_differential_against_python_sqlite3`（本轮通过；断言 ≥1000 固定种子、D1–D10 方言规避清单、结果/错误类别逐条对比、失败输出最小可复现种子；本机 python3 3.12.3） | 未验证 | 命名偏差待裁决 |
 | R14 状态机与并发历史 | `cargo test --test v1_state_machine --test v1_isolation_history` | 两目标名**不存在（exit 101）**。实际：`v1_concurrency_acceptance::r14_long_deterministic_state_machine_with_restarts`（恰好 10000 步对照测试侧内存模型，≥2000 写/≥1000 读/≥500 回滚/≥20 重启，固定种子重放轨迹哈希一致）与 `r14_fixed_seeds_revalidate_three_concurrency_histories`（3 个固定历史按 serializable 校验），本轮通过 | 未验证 | 命名偏差待裁决 |
-| R15 性能与资源基线 | `cargo test --release --test v1_perf -- --ignored --nocapture` | 本轮：**4 passed / 0 ignored / exit 0**（152.99 s）；10 万行 × 5 类负载 × 3 轮 + R01/R02/R03 同轮复断言。测量表（机器/SHA/p50/p95/吞吐/RSS/DB/WAL 字节）见 [docs/v1/perf-baseline.md](docs/v1/perf-baseline.md)（记录提交 `cbde6d8`/`f295040`/`1dc529f`）；补充套件 `v1_resource_acceptance` 6 passed / exit 0 记录于 `cbde6d8`（`git diff cbde6d8 HEAD -- src/ Cargo.toml` 为空，代码一致） | 未验证 | 测量记录 ≠ 验收标记；标记待控制器 |
-| R16 发布与使用文档 | `cargo test --test v1_release --test v1_cli` | 两目标名**不存在（本轮字面复跑 exit 101）**。已实现并本轮冒烟：`geekdb v1/migrate/checkpoint`（第 1 节，exit 0）、v0.1 目录 → `LegacyFormat` 拒绝（第 4.3 节）、格式/迁移/隔离/备份文档（`docs/v1/`，WIP）。样例与数据重开由 `v1_application`/样例覆盖 | 未验证 | 无 `v1_cli`/`v1_release` QA 入口；`tests/` 内**没有**覆盖 v1 子命令/migrate 的自动化用例（`tests/cli.rs` 仅 v0.1）；**v0.1 反向不拒绝 v1 目录**（第 4.4 节，未修）；WIP 文档引用的 `docs/v1/spec-matrix.md` 与 `examples/alias_relations.rs` 不存在 |
+| R15 性能与资源基线 | `cargo test --release --test v1_perf -- --ignored --nocapture` | 子任务 1 复跑：**4 passed / 0 ignored / exit 0**（152.99 s）；子任务 6 在 HEAD `9b383a7` 按冻结字面命令重测（`v1_perf` 151.59s / `v1_resource_acceptance` 151.14s，均 exit 0），10 万行 × 5 类负载 × 3 轮 + R01/R02/R03 同轮复断言。测量表（机器/SHA/p50/p95/吞吐/RSS/DB/WAL 字节）见 [docs/v1/perf-baseline.md](docs/v1/perf-baseline.md) 第 1–6 节（本轮实测 `9b383a7`），历史值（`cbde6d8`/`f295040`/`1dc529f`）逐条标注于第 7 节；代码一致（`git diff cbde6d8 HEAD -- src/ tests/ Cargo.toml` 为空） | 未验证 | 测量记录 ≠ 验收标记；标记待控制器 |
+| R16 发布与使用文档 | `cargo test --test v1_release --test v1_cli` | 两目标名**不存在（子任务 7 字面复跑 exit 101）**。已实现并冒烟：`geekdb v1/migrate/checkpoint`（第 1 节，exit 0）、v0.1 目录 → `LegacyFormat` 拒绝（第 4.3 节）。文档已交付并统一（`docs/v1/`：quickstart/api-examples/format-and-migration/isolation-and-limits/backup-recovery/perf-baseline/spec-matrix，子任务 2–6 修订，子任务 7 复核命令可复现，见 [docs/progress.md](docs/progress.md) 第 1.11 节）。样例与数据重开由 `v1_application`/样例覆盖 | 未验证 | 无 `v1_cli`/`v1_release` QA 入口；`tests/` 内**没有**覆盖 v1 子命令/migrate 的自动化用例（`tests/cli.rs` 仅 v0.1）；**v0.1 反向不拒绝 v1 目录**（第 4.4 节，未修） |
 
 ## 3. 真实隔离语义（对外声明，与 `spec/v1/transactions.md` 第 1 节一致）
 
@@ -289,23 +293,27 @@ wal_checkpoint_threshold_bytes=67108864`）。
 - **单进程独占、仅 Unix**；跨进程多写者/网络/复制/高可用不支持。
 - **`DatabaseFaulted` 无门面级 Io 注入用例**（第 2 节 R06 行）。
 - **v1 CLI/migrate/checkpoint 无自动化测试**：`tests/` 内没有覆盖这些子命令的
-  用例；现有证据是本轮冒烟（第 1 节）与 WIP 文档转录（第 7 节）。
-- **WIP 文档断链**：`docs/v1/quickstart.md`、`docs/v1/format-and-migration.md` 引用
-  的 `docs/v1/spec-matrix.md`，以及 `docs/v1/api-examples.md` 引用的
-  `examples/alias_relations.rs` **不在仓库中**（本轮 glob 0 命中）。这两处属于
-  被停止任务 `ce3baf90f286` 的 WIP 交付（`a502bad`），本轮只改 README，不修它们。
+  用例；现有证据是冒烟转录（第 1 节）与 `docs/v1/` 文档逐条实测（子任务 7 复核，
+  [docs/progress.md](docs/progress.md) 第 1.11 节）。
+- **文档断链已闭合（子任务 2–6），冻结 QA 入口缺口仍在**：旧 WIP 引用的
+  `docs/v1/spec-matrix.md` 已由子任务 2 补建、`docs/v1/backup-recovery.md` 已由
+  子任务 5 补建并实测；`examples/alias_relations.rs`、`examples/sql_cli_demo.rs`
+  的失效引用已由子任务 3 从 api-examples 删除（`examples/` 实际只有
+  `orders_inventory.rs` 与薄壳别名 `order_inventory.rs`）。**仍缺**的是
+  `v1_cli`/`v1_release` 等 13 个冻结 QA 目标与 `src/bin/v1_load.rs`（第 2、8 节）。
 - **完整测试矩阵未在本轮运行**：dev profile 下重负载验收目标耗时很长（已提交记录
   `cargo test --test v1_storage_acceptance --features failpoints` 实测 2641 s，
   [docs/final-validation.md](docs/final-validation.md) 第 11.5 节）；按
   `DEVELOPMENT_PLAN.md` 交付规则 5，完整矩阵仅在 M4 运行。旧 README 的
   「527 / 548 passed」是基线 `56dc809`（QA 套件合入前）的数字，**已过期作废**。
 
-## 6. 构建与定向验证（本轮在 HEAD `a502bad` 上实跑，退出码如实记录）
+## 6. 构建与定向验证（子任务 1 在 HEAD `a502bad` 实跑；子任务 7 在 `d482681` 复核关键命令，见 [docs/progress.md](docs/progress.md) 第 1.11 节）
 
-本轮只改 README；起跑前 `git status --short` 为空。环境：Linux x86_64
+子任务 1 只改 README；起跑前 `git status --short` 为空。环境：Linux x86_64
 （kernel 6.14.0-37-generic），rustc/cargo 1.100.1，28 逻辑 CPU；`[profile.dev]`/
 `[profile.test]` 为 `opt-level = 2`（保留 debug-assertions 与 overflow-checks，
-`793d292` 引入），release 为 cargo 默认。
+`793d292` 引入），release 为 cargo 默认。下列计数为子任务 1 实测；代码与子任务 7
+HEAD 逐字节一致（`git diff a502bad HEAD -- src/ tests/ spec/ Cargo.toml` 为空）。
 
 ### 6.1 构建与静态检查
 
@@ -356,9 +364,9 @@ cargo test --release --test v1_storage_acceptance          # exit 0，10 passed 
 cargo test --release --test v1_perf -- --ignored --nocapture  # exit 0，4 passed / 0 ignored（152.99 s）
 cargo run --example orders_inventory                       # exit 0
 
-# 已提交记录（本轮未复跑；git diff cbde6d8 HEAD -- src/ Cargo.toml 为空，代码一致）
+# 资源验收（子任务 6 在 HEAD 9b383a7 按冻结字面命令重跑；代码与 cbde6d8 一致）
 cargo test --release --test v1_resource_acceptance -- --test-threads=1 --nocapture
-#   → 6 passed / exit 0（151.87 s，记录提交 cbde6d8，docs/v1/perf-baseline.md 第 2 节）
+#   → 6 passed / exit 0（151.14 s，docs/v1/perf-baseline.md 第 2/4.2 节；历史 cbde6d8 值见第 7 节）
 ```
 
 ### 6.3 v0.1 历史回归（本轮实跑，无退化）
@@ -388,15 +396,17 @@ cargo test --test v1_release --test v1_cli   # R16 字面命令，exit 101
 | [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) | v1 轮任务分解、岗位、定向验证、交付规则 | 现行 |
 | [spec/PRODUCT_REQUIREMENTS_V1.md](spec/PRODUCT_REQUIREMENTS_V1.md) | R01–R16 产品要求（冻结，不可删改降级） | 现行 |
 | [spec/v1/](spec/v1/) | 冻结架构契约 + [acceptance-map.md](spec/v1/acceptance-map.md)（状态列全「未验证」）+ [independent-acceptance.md](spec/v1/independent-acceptance.md) | 现行（冻结） |
-| [docs/v1/perf-baseline.md](docs/v1/perf-baseline.md) | R15 release 实测记录（机器/SHA/p50/p95/吞吐/RSS/字节）+ R01/R02/R03 硬门槛 | 测量记录（`cbde6d8`/`f295040`/`1dc529f`），非验收标记 |
+| [docs/v1/perf-baseline.md](docs/v1/perf-baseline.md) | R15 release 实测记录（机器/SHA/p50/p95/吞吐/RSS/字节）+ R01/R02/R03 硬门槛 | 测量记录（子任务 6 本轮 `9b383a7`，第 1–6 节；历史 `cbde6d8`/`f295040`/`1dc529f` 第 7 节），非验收标记 |
 | [docs/final-validation.md](docs/final-validation.md) | v0.1 最终规定验证（第 1–9 节）+ v1 存储/恢复冻结命令多轮重跑（第 10–13 节） | 逐节标注基线 |
-| [docs/progress.md](docs/progress.md) | v1 轮进度与逐条实测（第一部分）+ v0.1 历史（第二部分） | **混合时效**：第一部分头部基线 `56dc809` 是历史记录，未反映其后合入的 QA 套件/CLI/样例；第 1.7 节（R01 入口偏差）为后补。当前状态以本 README 为准 |
+| [docs/progress.md](docs/progress.md) | v1 轮进度与逐条实测（第一部分）+ v0.1 历史（第二部分） | **混合时效**：第一部分头部基线 `56dc809` 是历史记录；第 1.7 节（R01 入口偏差）、**第 1.11 节（子任务 7 最终文档验收与命令复现）** 为后补。当前状态以本 README 与第 1.11 节为准 |
 | [docs/v1-storage.md](docs/v1-storage.md) | v1 存储层导读（M1 基线 `53760ed` 历史）+ 第 11 节 R01 入口偏差登记（`1e6c58f`） | 历史 + 偏差登记 |
 | [docs/v1-storage-core-qa.md](docs/v1-storage-core-qa.md) | M1 组件组合独立 QA（含 F-1 缺陷证据，修复 `123fb06`） | 历史 |
-| [docs/v1/quickstart.md](docs/v1/quickstart.md) | v1 CLI 快速上手（构建/目录/事务/索引/检查点/迁移/备份/配置） | **WIP**（`a502bad`，被停止任务 `ce3baf90f286` 交付，编写基线 `f16f7af`）；引用的 `spec-matrix.md` 不存在 |
-| [docs/v1/api-examples.md](docs/v1/api-examples.md) | v1 公开 API 可编译示例与错误分类 | **WIP**（同上）；引用的 `examples/alias_relations.rs` 不存在 |
-| [docs/v1/format-and-migration.md](docs/v1/format-and-migration.md) | 格式版本 ↔ 实现 ↔ 实测字节对照、迁移政策 | **WIP**（同上）；引用 `spec-matrix.md` 断链 |
-| [docs/v1/isolation-and-limits.md](docs/v1/isolation-and-limits.md) | 隔离声明、会话模型、单进程独占、配置与 SQL 边界 | **WIP**（同上） |
+| [docs/v1/spec-matrix.md](docs/v1/spec-matrix.md) | R01–R16 真实入口/证据/缺口/状态矩阵 + §18 入口偏差登记 | 子任务 2 补建（`1ca9d14`），子任务 7 统一口径；状态全「未验证」 |
+| [docs/v1/quickstart.md](docs/v1/quickstart.md) | v1 CLI 快速上手（构建/目录/事务/索引/检查点/迁移/备份/配置） | 子任务 3 修订（`1340fa4`），命令本轮可复现；备份链接指向 backup-recovery.md |
+| [docs/v1/api-examples.md](docs/v1/api-examples.md) | v1 公开 API 可编译示例与错误分类 | 子任务 3 修订（`1340fa4`）；失效的 alias_relations/sql_cli_demo 引用已删除 |
+| [docs/v1/format-and-migration.md](docs/v1/format-and-migration.md) | 格式版本 ↔ 实现 ↔ 实测字节对照、迁移政策 | 子任务 4 修订（`761c31a`），字节/迁移本轮可复现 |
+| [docs/v1/isolation-and-limits.md](docs/v1/isolation-and-limits.md) | 隔离声明、会话模型、单进程独占、配置与 SQL 边界 | 子任务 5 修订（`9b383a7`），探针/CLI 本轮可复现 |
+| [docs/v1/backup-recovery.md](docs/v1/backup-recovery.md) | 备份恢复流程、完整性边界（只拷 data.gdb 丢提交警告）、崩溃边界 | 子任务 5 补建并实测（`9b383a7`），本轮可复现 |
 | [docs/quickstart.md](docs/quickstart.md) | v0.1 legacy CLI 快速上手 | v0.1 历史 |
 | [docs/release-v0.1.md](docs/release-v0.1.md) | v0.1 版本说明与限制实测（内存/日志增长/提交结果未知） | v0.1 历史 |
 | [docs/acceptance.md](docs/acceptance.md) / [docs/recovery-acceptance.md](docs/recovery-acceptance.md) | v0.1 QA-SQL / QA-RECOVERY 验收记录 | v0.1 历史 |
@@ -410,12 +420,17 @@ cargo test --test v1_release --test v1_cli   # R16 字面命令，exit 101
    是否认可等价入口或要求补交冻结名文件，由集成控制器/编排器决定；本文与
    `spec/v1/acceptance-map.md` 均不自行改状态。
 2. **R16 闭环**：补 `v1_cli`/`v1_release`（或控制器认可的等价入口）与 v1
-   子命令/migrate 的自动化用例；修复第 4.4 节 legacy 反向不拒绝缺陷；补齐 WIP
-   文档断链（`spec-matrix.md`、`alias_relations.rs`）并完成备份恢复实测记录。
+   子命令/migrate 的自动化用例；修复第 4.4 节 legacy 反向不拒绝缺陷。
+   文档侧断链已闭合（spec-matrix.md、backup-recovery.md 已补建，alias_relations/
+   sql_cli_demo 失效引用已删除），备份恢复实测记录已入库（backup-recovery.md，
+   子任务 7 复核可复现）；**剩余的是冻结 QA 入口与跨版本缺陷，不是文档断链**。
 3. **M4 产品验收**：完整矩阵 + release 构建 + 名单/退出码/SHA 核对，由控制器
    执行、编排器标记。R01–R16 一条未删、未改号、未标记不适用、未降阈值。
-4. **本轮交付边界**：只修改本 README（恢复子任务 1）；`spec/`、`tests/`、`src/`
-   未改动；其余文档（progress/quickstart/API 示例/格式迁移/隔离限制/备份恢复/
-   规格矩阵）的同步修订属于后续子任务。
+4. **本轮交付边界（恢复子任务 7）**：最终文档验收——统一 README 与 `docs/v1/`
+   各文档的链接/命令/证据/状态口径，逐条复现关键命令并把真实退出码写入
+   [docs/progress.md](docs/progress.md) 第 1.11 节；`spec/`、`tests/`、`src/`、
+   `Cargo.toml` 未改动（与 `a502bad` 逐字节一致）。子任务 1–6 已依次修订
+   README/spec-matrix/quickstart/api-examples/format-and-migration/
+   isolation-and-limits/backup-recovery/perf-baseline。**R01–R16 未验收**。
 
 采用 MIT 许可证（见 `LICENSE`）。团队监控控制台由独立私有仓库管理。

@@ -4,6 +4,12 @@
   恢复子任务 5）。`git diff f16f7af076f6fd8cb161c31fd565177c23971332..HEAD -- src spec tests Cargo.toml`
   为空：内核/契约/测试与 f16f7af 基线逐字节一致。构建与性能记录见
   [perf-baseline.md](perf-baseline.md)；R01–R16 入口/证据/缺口见 [spec-matrix.md](spec-matrix.md)。
+- 子任务 7 复核（HEAD `d482681`，代码逐字节一致）：第 9 节 QA 目标已重跑确认
+  （`v1_concurrency_acceptance` 16 passed / 87.15s、`v1_recovery --features failpoints` 3 passed /
+  40.86s、`v1_transactions` 10、`v1_btree` 13、`v1_planner` 3，均 exit 0），第 4 节 `flock` 占锁
+  `DatabaseBusy`（exit 1）与第 5 节 `--config` 拒绝（exit 1/2）已用 release CLI 复现；
+  第 2/5 节锁超时/资源上限探针为子任务 5 实测，其结论由上述 `v1_concurrency_acceptance` 佐证。
+  记录见 [progress.md](../progress.md) 第 1.11 节。
 - 环境（实测）：Linux x86_64（内核 `6.14.0-37-generic`），rustc / cargo 1.100.1，
   28 逻辑 CPU，`MemTotal: 32539316 kB`。验证日期 2026-12-03。`cargo build --release` exit 0（5.35s）。
 - 冻结口径来自 [spec/v1/transactions.md](../../spec/v1/transactions.md) §1；本文补的是

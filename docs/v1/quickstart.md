@@ -3,6 +3,9 @@
 - 验证基线：任务分支 `task/e6b2cdf97e08`，HEAD `1ca9d141603098d2b60fb0594b51abeccf6b00bf`。
   `git diff f16f7af HEAD --stat` 只有 README 与 docs 差异，`src/`、`tests/` 与旧文档
   声称的基线 `f16f7af` 完全一致。
+- 子任务 7 复核（HEAD `d482681`，代码与上基线逐字节一致）：本文第 1–8、10 节关键命令
+  已在恢复子任务 7 逐条重跑、退出码与输出一致，记录见 [progress.md](../progress.md)
+  第 1.11 节（转录 `/tmp/opencode/docverify-7df10e13fc73/05-cli-walkthrough.log`）。
 - 环境（实测）：Linux x86_64（内核 `6.14.0-37-generic`），rustc / cargo 1.100.1，
   28 逻辑 CPU，`MemTotal: 32539316 kB`（约 31 GiB）。验证日期 2026-12-03。
 - **本文的命令与输出于 2026-12-03 在本工作区按顺序重新实际执行**（原始转录在仓库外
@@ -301,8 +304,9 @@ exit=0
 
 **实测结论：只拷 `data.gdb` 会丢掉最后一次检查点之后的提交**（上例的 `id=300`）；整目录
 拷贝（`data.gdb` + `wal/`）才完整。备份口径的冻结契约在 `spec/v1/api.md` §5
-（关闭进程或显式 checkpoint 后整目录复制；不支持在线热拷贝）。旧版本文引用的
-`backup-recovery.md` **在仓库中不存在**，该链接已删除；崩溃恢复边界（仅进程中断验证、
+（关闭进程或显式 checkpoint 后整目录复制；不支持在线热拷贝）。完整备份恢复流程、
+完整性边界与损坏/残尾/kill -9 实测见 [backup-recovery.md](backup-recovery.md)
+（子任务 5 补建并实测，子任务 7 复核可复现）；崩溃恢复边界（仅进程中断验证、
 未做真实掉电验证）见 [isolation-and-limits.md](isolation-and-limits.md) 第 8 节与
 `spec/v1/acceptance-map.md` 的 R04 条目。
 

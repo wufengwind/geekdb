@@ -1,8 +1,11 @@
 # GeekDB v1 规格矩阵（R01–R16：真实入口 / 证据 / 缺口 / 验收状态）
 
 - 编写基线：任务分支 `task/f7069fc5ddd9`，HEAD `71c83b8`（恢复子任务 2，只新增本文件）。
+  恢复子任务 7（HEAD `d482681`）统一了本文与 README/quickstart/api-examples/
+  format-and-migration/isolation-and-limits/backup-recovery/perf-baseline 的链接与状态口径：
+  子任务 3–6 已修订各文档并补建 `backup-recovery.md`，旧「WIP/断链」描述据此更新。
   `src/`、`tests/`、`spec/`、`Cargo.toml` 与 `a502bad` 逐字节一致
-  （`git diff a502bad HEAD --stat` 仅 `README.md`）。
+  （`git diff a502bad HEAD -- src/ tests/ spec/ Cargo.toml Cargo.lock` 为空）。
 - 冻结依据（本文件不改动、不删减、不改号、不降阈值）：
   - [spec/PRODUCT_REQUIREMENTS_V1.md](../../spec/PRODUCT_REQUIREMENTS_V1.md)：R01–R16 产品要求与验收情景（下文逐字引用）。
   - [spec/v1/acceptance-map.md](../../spec/v1/acceptance-map.md)：唯一验收名单——冻结测试入口、定向命令、判定阈值；**状态列全部「未验证」**。
@@ -18,16 +21,21 @@
     （与本矩阵基线代码一致）；环境 Linux x86_64（kernel 6.14.0-37-generic）、
     rustc/cargo 1.100.1、28 逻辑 CPU；`[profile.dev]`/`[profile.test]` `opt-level = 2`
     （`793d292` 引入，保留 debug-assertions/overflow-checks），release 为 cargo 默认。
-  - **E2** [perf-baseline.md](perf-baseline.md)：R15 release 实测与 R01/R02/R03 硬门槛
-    （记录提交 `cbde6d8`、`f295040`、`1dc529f`）。
+  - **E2** [perf-baseline.md](perf-baseline.md)：R15 release 实测与 R01/R02/R03 硬门槛。
+    第 1–6 节为子任务 6 在 HEAD `9b383a7` 按冻结字面命令的本轮重测；
+    历史值（`cbde6d8`、`f295040`、`1dc529f`）逐条标注于第 7 节。
   - **E3** [final-validation.md](../final-validation.md) 第 10–13 节：两条冻结存储/恢复命令
     在 `task/e347b53e61a2`、`task/7066222ec095`、`task/dd5db7555fb5` 上的多轮重跑与
     900 s 超时根因定位。
-  - **E4** [quickstart.md](quickstart.md) 第 7 节：**WIP**（被停止任务 `ce3baf90f286` 交付，
-    编写基线 `f16f7af`）的备份/恢复实跑转录。
+  - **E4** [quickstart.md](quickstart.md) 第 7 节（子任务 3 修订）与
+    [backup-recovery.md](backup-recovery.md)（子任务 5 补建并实测）的备份/恢复实跑转录；
+    子任务 7 复核可复现（E7）。
   - **E5** [progress.md](../progress.md) 第 1.6/1.7 节：隔离证据边界与 R01 入口偏差登记
     （第一部分头部基线 `56dc809` 为历史记录，QA 套件合入前的缺口描述以 E1 为准）。
   - **E6** 测试源码本身（阈值、种子、步数常量可在 `tests/` 内定位，下文给出文件:行号）。
+  - **E7** [progress.md](../progress.md) 第 1.11 节：恢复子任务 7 在 HEAD `d482681` 的最终
+    文档验收——派单三条命令、CLI/格式/备份关键命令逐条复现、QA 目标实跑与退出码、
+    冻结完整性核对（代码与 `a502bad` 一致）。
 
 ## 0. 总表（16 项，无遗漏、无改号）
 
@@ -51,7 +59,7 @@
 | R13 | ≥1000 条固定种子受支持 SQL 与 Python sqlite3 差分；规避清单保留；失败保存最小可复现种子 | `cargo test --test v1_diff_sql`(需 python3) | **不存在（exit 101）** | `tests/v1_sql_acceptance.rs`（`r13_*`，1284 条，D1–D10） | 未验证 |
 | R14 | ≥10000 步状态机对照模型；并发历史检验承诺的隔离语义；固定种子可重放 | `cargo test --test v1_state_machine --test v1_isolation_history` | **不存在（exit 101）** | `tests/v1_concurrency_acceptance.rs`（`r14_*` 2 例） | 未验证 |
 | R15 | release；固定 10 万行；五类负载各 ≥3 轮；记录机器/提交/数据量/p50/p95/吞吐/RSS/DB/WAL 大小；R01/R02/R03 硬门槛复断言 | `cargo test --release --test v1_perf -- --ignored --nocapture` | 存在（`#[ignore]`，显式运行） | `tests/v1_perf.rs`、`tests/v1_resource_acceptance.rs`、`tests/common/mod.rs` | 未验证 |
-| R16 | 空目录构建、样例与数据重开实际执行；迁移/隔离/崩溃边界/格式版本/备份恢复明确；v0.1 显式拒绝或迁移；无未实现生产路径 | `cargo test --test v1_release --test v1_cli` | **不存在（exit 101）** | 无冻结 QA 入口；CLI 实现 `src/cli/`，冒烟记录 E1 第 1 节、WIP 转录 E4 | 未验证 |
+| R16 | 空目录构建、样例与数据重开实际执行；迁移/隔离/崩溃边界/格式版本/备份恢复明确；v0.1 显式拒绝或迁移；无未实现生产路径 | `cargo test --test v1_release --test v1_cli` | **不存在（exit 101）** | 无冻结 QA 入口；CLI 实现 `src/cli/`，冒烟记录 E1 第 1 节、备份恢复实测 E4（backup-recovery.md）、子任务 7 复核 E7 | 未验证 |
 
 ## 1. R01 有界内存页式存储和缓冲池
 
@@ -349,8 +357,8 @@
 
 **已有证据**：
 - E1 第 6.2 节（`a502bad` 复跑冻结字面命令）：`cargo test --release --test v1_perf -- --ignored --nocapture` → **exit 0，4 passed / 0 failed / 0 ignored**（152.99 s）。
-- E2（测量记录，提交 `cbde6d8`/`f295040`/`1dc529f`）：机器/构建/SHA、10 万行固定负载（种子 `0x0F0F000F`）、五类负载 × 3 轮 p50/p95/吞吐表、峰值 RSS 32132 KiB、DB 27,545,600 B / WAL 15,275,740 B；R01/R02/R03 硬门槛同轮复断言（第 5 节数值）。`v1_resource_acceptance` → 6 passed / exit 0（151.87 s，`cbde6d8`；E1 核对 `git diff cbde6d8 HEAD -- src/ Cargo.toml` 为空，代码一致）。
-- E2 第 2 节：冻结字面命令（无 `--test-threads=1`）与串行线程版两种调用都通过；`1dc529f` 记录字面命令复跑。
+- E2 第 1–6 节（子任务 6 本轮重测，HEAD `9b383a7`，代码与 `cbde6d8` 一致）：机器/构建/SHA、10 万行固定负载（种子 `0x0F0F000F`）、五类负载 × 3 轮 p50/p95/吞吐表、`v1_perf` 峰值 RSS **33524 KiB** / `v1_resource_acceptance` **31988 KiB**、DB 27,545,600 B / WAL 15,275,740 B；R01/R02/R03 硬门槛同轮复断言（第 5 节：R01 加载子进程 RSS 29976/30008 KiB、R02 点查 max 4 页对全扫 5074、R03 单行更新 WAL 增量 4140 B）。两条冻结字面命令均 exit 0（`v1_perf` 151.59 s / `v1_resource_acceptance` 151.14 s）。
+- E2 第 7 节（历史，逐条标注提交 `cbde6d8`/`f295040`/`1dc529f`）：峰值 RSS 32132/33640 KiB 等历史值仅作对照，不冒充本轮实测。
 
 **缺口**：无冻结入口缺口；**测量记录 ≠ 验收标记**，R15 及 R01/R02/R03 硬门槛的验收标记待控制器/编排器。性能数字是单机固定负载回归基线，不等同生产规模长期验证（E2 第 7 节）。
 
@@ -368,17 +376,17 @@
 - CLI 实现：`src/cli/{legacy,v1,tools}.rs`（`geekdb v1` / `geekdb migrate` / `geekdb checkpoint`）；E1 第 1 节冒烟（release 二进制、临时目录，各条 exit 0）、第 1.3 节迁移往返一致（`migrated 1 table(s), 1 row(s)`，重开读到更新后的值）。
 - v0.1 拒绝：`LegacyFormat` 副作用分两级（E1 第 4.3 节：门面级留 0 字节 `geekdb.lock`，组件级一个文件不建）；入库用例 `v1_pager::v01_directory_is_explicitly_rejected_without_creating_v1_files`、`v1_transactions::open_rejects_legacy_without_touching_source`、`v1_public_api::legacy_v01_directory_is_refused_without_modification`。
 - 样例与数据重开：`cargo run --example orders_inventory` exit 0（E1）；`v1_application::committed_data_survives_restart_and_checkpoint` 等 13 例（E1）。
-- 备份恢复：E4 第 7 节（**WIP**，编写基线 `f16f7af`）实跑转录：检查点后整目录拷贝可重开续写；**只拷 `data.gdb` 会丢最后一次检查点之后的提交**（实测 `(0 rows)`）。
-- 文档：格式/迁移 [format-and-migration.md](format-and-migration.md)、隔离/限制 [isolation-and-limits.md](isolation-and-limits.md)、API 示例 [api-examples.md](api-examples.md)、快速上手 [quickstart.md](quickstart.md)（均 **WIP**，`a502bad` 继承）；本文件补齐 `spec-matrix.md` 断链。
-- 生产路径无占位：E1 第 6.1 节 `grep -rn 'todo!\|unimplemented!\|TODO\|FIXME' src/` → 0 命中（exit 1）。
+- 备份恢复：[backup-recovery.md](backup-recovery.md)（子任务 5 补建并实测，E4）与 [quickstart.md](quickstart.md) 第 7 节实跑转录：检查点后整目录拷贝可重开续写；**只拷 `data.gdb` 会丢最后一次检查点之后的提交**（实测 `(0 rows)`）；子任务 7 复核可复现（E7）。
+- 文档：格式/迁移 [format-and-migration.md](format-and-migration.md)（子任务 4）、隔离/限制 [isolation-and-limits.md](isolation-and-limits.md)（子任务 5）、API 示例 [api-examples.md](api-examples.md)（子任务 3）、快速上手 [quickstart.md](quickstart.md)（子任务 3）、备份恢复 [backup-recovery.md](backup-recovery.md)（子任务 5）、性能 [perf-baseline.md](perf-baseline.md)（子任务 6）均已修订并交付；本文件（子任务 2）补齐 `spec-matrix.md`，子任务 7 统一各文档链接/命令/证据/状态口径。
+- 生产路径无占位：E1 第 6.1 节 / E7 `grep -rn 'todo!\|unimplemented!\|TODO\|FIXME' src/` → 0 命中（exit 1）。
 
 **缺口**：
 1. **无 `v1_cli`/`v1_release` QA 入口**，v1 子命令/migrate/checkpoint 无自动化测试；空目录全新构建的 QA 记录也未入库（E1 第 1.1 节是增量构建冒烟）。
-2. **v0.1 引擎反向不拒绝 v1 目录**（E1 第 4.4 节，本轮复测仍在，未修）：legacy 入口可在 v1 目录另建 `geekdb.wal` 各写各的，违反 R16「不得静默误读」；当前唯一安全做法是一个数据目录只属于一个引擎版本。
-3. WIP 文档断链未闭合：`docs/v1/backup-recovery.md`（quickstart.md 引用）与 `examples/alias_relations.rs`（api-examples.md 引用）**不存在**；本文件只补齐 `spec-matrix.md` 一处。
+2. **v0.1 引擎反向不拒绝 v1 目录**（E1 第 4.4 节，子任务 7 复测仍在，未修）：legacy 入口可在 v1 目录另建 `geekdb.wal` 各写各的，违反 R16「不得静默误读」；当前唯一安全做法是一个数据目录只属于一个引擎版本。
+3. 文档断链已闭合（子任务 2–6）：`spec-matrix.md`、`backup-recovery.md` 已补建，`examples/alias_relations.rs`/`sql_cli_demo.rs` 失效引用已从 api-examples 删除（`examples/` 实际只有 `orders_inventory.rs` 与薄壳别名 `order_inventory.rs`）。**剩余缺口是冻结 QA 入口（第 1 条）与跨版本缺陷（第 2 条），不是文档断链。**
 4. 验收标记未做。
 
-**验收状态**：**未验证**（有 CLI/迁移/备份冒烟与 WIP 转录；冻结 QA 入口缺失、跨版本缺陷未闭合）。
+**验收状态**：**未验证**（有 CLI/迁移/备份实测转录且子任务 7 复核可复现；冻结 QA 入口缺失、跨版本缺陷未闭合）。
 
 ## 17. v0.1 历史回归与 M4 门禁（不得破坏）
 

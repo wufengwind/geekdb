@@ -4,6 +4,11 @@
   `target/release/geekdb`（`cargo build --release`，exit 0）。
   `git diff f16f7af076f6fd8cb161c31fd565177c23971332..HEAD -- src spec` 为空：
   内核与契约代码和 f16f7af 基线完全一致，本轮只修订本文档并**重新实跑**全部实测。
+- 子任务 7 复核（HEAD `d482681`，代码逐字节一致）：第 2/4/5/6/7/8 节字面命令已逐条重跑，
+  字节数（data.gdb 36864 / wal 914220 / crc 0x36175bd8）、轮转回收、损坏拒绝、迁移
+  3 表 2002 行与四条拒绝均一致；记录见 [progress.md](../progress.md) 第 1.11 节
+  （转录 `/tmp/opencode/docverify-7df10e13fc73/06-fmt-repro.log`）。第 4 节检查点命令
+  已补明 `--config wal_segment_bytes=4096` 以逐字复现 `wal-000008.log` 结果。
 - 冻结契约：[spec/v1/storage-format.md](../../spec/v1/storage-format.md)、
   [spec/v1/wal-checkpoint.md](../../spec/v1/wal-checkpoint.md)。本文是“契约 ↔ 实现 ↔ 实测字节”
   的三方对照；[docs/v1-storage.md](../v1-storage.md) 保留的是更早基线（53760ed / 1e6c58f）的记录。
@@ -185,11 +190,15 @@ bytes 914220  records by type {1: 201, 2: 2}  commit page_count {1: 195, 3: 1, 4
 `40 + 1 × (4 + 4096) = 4140` 字节 WAL。这就是整页 redo 的成本：WAL 字节按
 **脏页数**而不是按逻辑行数增长（R03 门槛见 [perf-baseline.md](perf-baseline.md)）。
 
-轮转与回收实测（`--config wal_segment_bytes=4096`，建表 + 6 条单行插入）：
+轮转与回收实测（建表 + 6 条单行插入均带 `--config wal_segment_bytes=4096`）：
 每条记录（12340 / 4140 B）都超过 4096，各占一段 → `wal-000001.log … wal-000007.log`；
-`geekdb checkpoint` 时旧段已满，Checkpoint 记录轮转进新段 `wal-000008.log`，随后
+**`geekdb checkpoint <dir> --config wal_segment_bytes=4096`**（检查点也须带同一 `--config`，
+子任务 7 复核确认）时旧段已满，Checkpoint 记录轮转进新段 `wal-000008.log`，随后
 1–7 段全部被回收（所有记录 lsn ≤ checkpoint_lsn 且非当前段、不含边界检查点记录），
 只剩 `wal-000008.log` 4140 B；重开后 `SELECT COUNT(id)` = 6，数据不丢。
+若检查点不带 `--config`（默认 16 MiB 段），Checkpoint 记录并入当前段 `wal-000007.log`
+（4140+4140=8280 B），1–6 段被回收、剩 `wal-000007.log` 8280 B，重开同样 COUNT=6——
+两种调用都正确回收，差别只在检查点记录是否触发轮转（子任务 7 两种均实测）。
 
 ## 5. 检查点与恢复
 

@@ -515,6 +515,108 @@ mtime 固定在 2020-01-01 的 `geekdb.wal`）分别走三种入口，实测：
   `--features failpoints` 组合，超时上限须 ≥ 2700 s。未改任何代码、测试、阈值或种子；
   记录见 [`final-validation.md`](final-validation.md) 第 11 节。
 
+### 1.11 恢复子任务 7：最终文档验收与验证记录（任务分支 `task/7df10e13fc73`，交接 `75e70507a1eb`，起点 `d482681`）
+
+本节是恢复子任务 1–6 之后的**最终文档验收轮**：统一 README、快速入门、API 示例、
+格式/迁移、隔离/限制、备份恢复、性能基线与规格矩阵的链接、命令、证据与状态口径，
+并逐条复现文档声称可运行的关键命令。**只改文档**（README.md、docs/v1/ 四份、本文件）；
+`spec/`、`src/`、`tests/`、`Cargo.toml`、`Cargo.lock` 未改动
+（`git diff a502bad HEAD -- spec/ src/ tests/ Cargo.toml Cargo.lock` 为空，已核）。
+**R01–R16 没有任何一项被本轮标记验收**；冻结表状态列仍全部「未验证」，
+最终产品验收（M4 完整矩阵 + 名单/退出码/SHA 核对）仍待集成控制器/编排器执行。
+
+环境（实测）：Linux x86_64（kernel 6.14.0-37-generic），rustc/cargo 1.100.1，28 逻辑 CPU。
+验证日期 2026-12-03。原始转录在仓库外 `/tmp/opencode/docverify-7df10e13fc73/`（不进 Git）。
+
+#### 1.11.1 派单三条命令（真实退出码）
+
+```sh
+git diff --check                                # exit 0（无输出；文档修订后复检亦 exit 0）
+cargo test --test v1_release --test v1_cli      # exit 101：error: no test target named `v1_release`
+cargo run --example orders_inventory            # exit 0，输出 orders_inventory example OK
+```
+
+`v1_release`/`v1_cli` 冻结 QA 目标**仍不存在**（R16 缺口，未闭合，不以其它测试冒充）。
+
+#### 1.11.2 构建与样例
+
+```sh
+cargo build --release                           # exit 0，5.30s，target/release/geekdb 1,934,928 字节
+cargo run --example orders_inventory            # exit 0（debug）
+```
+
+样例覆盖：建表（PK/NOT NULL/UNIQUE/CHECK/REFERENCES + 索引）、prepare/bind 批量插入、
+第二写者 `LockTimeout`、索引点查 pages_read=2 对全扫 26、三表 JOIN+GROUP BY 流式报表、
+超卖 CHECK 拒绝 + ROLLBACK、关闭重开复核 + 显式 checkpoint。
+
+#### 1.11.3 文档关键命令逐条复现（release 二进制，仓库外临时目录）
+
+- **quickstart §1–§8、§10 + README §1.3/§1.4**（转录 `05-cli-walkthrough.log`，61 条命令）：
+  建表/目录布局/xxd 页头、200 行事务导入、`--stats` pages_read=7、回滚 id=5 仍 35、
+  多行 CHECK 违反整条回滚（COUNT 仍 200）、只读事务拒写、主键点查 2 页、
+  二级索引 7→102→7 页（建/删索引驱动）、EXPLAIN IndexScan/Scan、
+  SQL CHECKPOINT + `geekdb checkpoint`（data.gdb 49152 / wal 98640 字节，与文档一致）、
+  事务内 CHECKPOINT 拒绝、v0.1→v1 迁移往返（含 UPDATE 后 'alice!'）、
+  备份整目录拷贝可续写 / 只拷 data.gdb 丢 id=300（`(0 rows)`）、
+  `--config` 合法/非法（exit 1）/未知键（exit 2）、§10 全部不支持语法错误文本、
+  legacy CLI、`flock` 占锁 `DatabaseBusy`（exit 1）释放后可开（exit 0）——**逐条与文档一致**。
+- **format-and-migration §2/§4/§5/§6/§7/§8**（转录 `06-fmt-repro.log`）：
+  字节重建 data.gdb 36864 / wal 914220、crc 0x36175bd8、records {1:201, 2:2}、
+  LegacyFormat 留 0 字节 geekdb.lock、`wal_segment_bytes=4096` 轮转 7 段→检查点后
+  只剩 wal-000008.log 4140 B（**checkpoint 也须带 `--config wal_segment_bytes=4096`**，
+  否则检查点记录并入当前段、剩 8280 B，两者均正确回收、重开 COUNT=6）、
+  meta 比特翻转 / 版本 2→3 重算校验和 → PageCorrupted（exit 1）、
+  v0.1 反向不拒绝 v1 目录缺陷复现（legacy CREATE exit 0、v1 不可见）、
+  迁移 3 表 2002 行、源 md5 不变、四条拒绝 + 保留字预检（目标目录不创建）——**逐条一致**。
+- **backup-recovery §2/§3/§4/§5/§8**（转录 `07-bk-repro.log`）：
+  只拷 data.gdb 丢 id=300、整目录副本 201、重开 materialization（md5 改变）、
+  空目录恢复（无锁文件可开、自动重建）、残尾截断 -100/-4140 丢末笔可续写、
+  完整 WAL 记录损坏 / 缺段 / meta 页 / 叶页损坏明确失败（exit 1，md5 不变）、
+  持锁 checkpoint 被拒、kill -9 autocommit（已提交前缀 278→279 可见、可续写）——**一致**。
+  kill -9 显式事务探针因事务在 1s 内已提交、kill 落空（`No such process`），
+  未提交不可见结论以确定性 `v1_recovery --features failpoints`（下）为准，不冒充手工 kill 实测。
+
+#### 1.11.4 文档引用的 QA 目标（本轮实跑，均 exit 0）
+
+```sh
+cargo test --test v1_public_api --test v1_application --test cli   # 33 + 13 + 21 passed
+cargo test --test v1_transactions                                  # 10 passed
+cargo test --test v1_btree                                         # 13 passed
+cargo test --test v1_planner                                       # 3 passed
+cargo test --test v1_concurrency_acceptance                        # 16 passed（87.15s，R05/R06/R14）
+cargo test --test v1_recovery --features failpoints                # 3 passed（40.86s，R04）
+cargo test --test v1_sql_acceptance                                # 7 passed（R07–R13，含 r13 python3 3.12.3 差分）
+```
+
+这些是**实际存在的最近 QA 入口**，不是冻结字面命令的通过记录。
+release 重负载冻结命令（`v1_storage_acceptance` ≈344s、`v1_perf --ignored` ≈152s、
+`v1_resource_acceptance` ≈151s）本轮未复跑，沿用恢复子任务 1（README 第 6.2 节）与
+子任务 6（perf-baseline 第 1–6 节，HEAD `9b383a7`）在**同一代码**上的已提交实测记录。
+
+#### 1.11.5 静态检查与冻结完整性
+
+```sh
+grep -rn 'todo!\|unimplemented!\|TODO\|FIXME' src/   # 0 命中（exit 1）
+grep -rn "USE INDEX" src/ tests/ spec/               # 0 命中（exit 1）
+git diff --stat a502bad HEAD -- spec/ src/ tests/ Cargo.toml Cargo.lock   # 空
+```
+
+R01–R16 在 `spec/PRODUCT_REQUIREMENTS_V1.md` 与 `spec/v1/acceptance-map.md` 编号齐全
+（各 16 项，无删/改号/标记不适用），acceptance-map 状态列全部「未验证」。
+
+#### 1.11.6 剩余限制（如实，未闭合）
+
+1. **13 个冻结字面 QA 目标仍不存在**（`v1_isolation`/`v1_concurrency`/`v1_session`/
+   `v1_join`/`v1_aggregate`/`v1_explain`/`v1_query`/`v1_api`/`v1_cli`/`v1_release`/
+   `v1_diff_sql`/`v1_state_machine`/`v1_isolation_history`，逐条 exit 101）；
+   R01 负载驱动 `src/bin/v1_load.rs` 仍不存在。命名/载体偏差待控制器裁决（spec-matrix §18）。
+2. **v0.1 引擎反向不拒绝 v1 目录**缺陷未修（R16「不得静默误读」缺口）；
+   一个数据目录只属于一个引擎版本。
+3. **进程中断 ≠ 真实掉电**：R04 全部证据是 failpoint abort / kill -9（page cache 存活）。
+4. **`DatabaseFaulted` 无门面级 Io 注入用例**（代码级结论）。
+5. 本轮**未运行 M4 完整矩阵**；release 重负载命令沿用同代码已提交记录（1.11.4）。
+6. **R01–R16 未验收**：本轮是文档验收与命令复现，不是产品验收标记。
+
 ---
 
 ## 第二部分：v0.1 历史进度记录（原样保留）
