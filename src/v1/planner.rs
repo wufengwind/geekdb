@@ -533,6 +533,30 @@ fn tighten_upper_bound(bound: &mut Bound<Vec<u8>>, key: &[u8], inclusive: bool) 
     }
 }
 
+/// Row-tree scan bounds for UPDATE/DELETE.
+///
+/// UPDATE/DELETE mutate the primary row tree, so only the primary key can be
+/// used to narrow the scan without changing the rows that are considered. If no
+/// sound primary-key range can be derived (no predicate, secondary-index only,
+/// untyped parameter, type mismatch, ...) this falls back to an unbounded scan;
+/// the full predicate is still evaluated over the scanned rows as the residual
+/// check, so the fallback preserves the exact existing behavior.
+pub(crate) fn dml_row_scan_bounds(
+    table: &TableDef,
+    filter: &Option<BoundExpr>,
+    params: &[Value],
+) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    let Some(filter) = filter else {
+        return (Bound::Unbounded, Bound::Unbounded);
+    };
+    let mut conjuncts = Vec::new();
+    collect_conjuncts(filter, &mut conjuncts);
+    match choose_index(table, 0, &conjuncts, params) {
+        Ok(Some((IndexChoice::PrimaryKey, range))) => (range.start, range.end),
+        _ => (Bound::Unbounded, Bound::Unbounded),
+    }
+}
+
 fn choose_secondary_index(
     table: &TableDef,
     comparisons: &[Comparison<'_>],
