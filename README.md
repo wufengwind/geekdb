@@ -132,7 +132,7 @@ Rust 单机嵌入式关系型数据库，由多 Agent 团队协作开发。`Carg
 | R12 可用嵌入式 API | `Database::{open,open_with_config,session,checkpoint,config}`、`Session::{execute,execute_script,query,prepare,begin,begin_read,commit,rollback,in_transaction}`、`PreparedStatement::{param_count,columns,bind,execute,query}`、流式 `Rows`（`Iterator`+`columns`+`stats`）、18 个新 `DbError` 变体全部就位（v0.1 基线 `963a09b^` 共 15 个，当前 `src/error.rs` 共 33 个，逐名比对新增 18 个，均由 `963a09b` 引入） | `v1_executor`/`v1_grouping`/`v1_subquery`/`v1_planner`/`v1_transactions` 全部只经公开 `geekdb::v1::*` 驱动；`v1_public_api`（main `d7363bf`）33 例**只 use 公开类型**，充当签名回归门 | **未验证** | 独立 `tests/v1_api.rs` 与 `examples/orders_inventory.rs`（均不存在；`cargo test --test v1_api` 与 `cargo run --example orders_inventory` → exit 101） |
 | R13 独立 SQL 差分 | — | 无 | **未验证** | `tests/v1_diff_sql.rs` 不存在；≥1000 固定种子 vs Python sqlite3 未跑过一条 |
 | R14 状态机与并发验证 | — | 无 | **未验证** | `tests/v1_state_machine.rs`、`tests/v1_isolation_history.rs` 不存在；≥10000 步未跑 |
-| R15 性能与资源基线 | — | 无 | **未验证** | `tests/v1_perf.rs` 与 `docs/v1/perf-baseline.md` 不存在；无 release 实测轮次 |
+| R15 性能与资源基线 | `tests/v1_perf.rs`（release，10 万行五类负载各 ≥3 轮；R01/R02/R03 硬门槛同轮复断言）与 `tests/v1_resource_acceptance.rs` | `cargo test --release --test v1_perf -- --ignored --nocapture --test-threads=1` → 4 passed、exit 0；`cargo test --release --test v1_resource_acceptance -- --test-threads=1 --nocapture` → 6 passed、exit 0（测量提交 `cbde6d8`） | **未验证**（测量已记录，是否标记通过由编排器/控制器决定） | 无剩余实现缺口；见 [docs/v1/perf-baseline.md](docs/v1/perf-baseline.md) |
 | R16 发布与使用文档 | v1 门面打开 v0.1 目录 → `LegacyFormat` 已实现并测：门面级 `v1_public_api::legacy_v01_directory_is_refused_without_modification`（main `d7363bf`）与 `v1_transactions::open_rejects_legacy_without_touching_source`，组件级 `v1_pager::v01_directory_is_explicitly_rejected_without_creating_v1_files`；**副作用口径已更正**：门面级不建 `data.gdb`、不建 `wal/`、`geekdb.wal` 字节不变，但**会创建/保留 0 字节 `geekdb.lock`**（第 4.4 节）；`src/` 无生产路径占位；本文与 progress/v1-storage 写明隔离/崩溃/格式限制 | 上述三条用例 + 本轮工作区外探针复现（第 4.4 节） | **未验证** | CLI v1 子命令、`geekdb migrate`、`geekdb checkpoint` 工具（`src/main.rs` 内**无任何 v1 入口**，grep 计数 0）；`v1_cli`/`v1_release` 不存在（exit 101）；空目录全新构建、样例重开、备份恢复实测；**v0.1 侧不拒绝 v1 目录**（第 4.4 节缺陷） |
 
 ## 3. 真实隔离语义（对外声明，须与 `spec/v1/transactions.md` 第 1 节一致）
@@ -458,7 +458,7 @@ cargo run --example orders_inventory         # exit 101：no example target name
 ```
 
 `src/bin/`（含 A1 派单要求的 `v1_load.rs` 负载驱动）与 `examples/` 目录在本基线**不存在**；
-`tests/v1_perf.rs` 与 `docs/v1/perf-baseline.md` 也不存在（无任何 release 性能记录）。
+`tests/v1_perf.rs` 与 `docs/v1/perf-baseline.md` 已在本任务分支交付（测试提交 `cbde6d8`、记录提交 `5b0d4e2`），不再属于缺失项。
 
 ## 8.1 剩余验收（按依赖顺序，全部未完成）
 
