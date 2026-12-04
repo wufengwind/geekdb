@@ -11,8 +11,9 @@
 //! R17: a missing `<data_dir>` is created directly, and with no input source
 //! on an interactive terminal the front end opens a sqlite-style shell
 //! (`-i`/`--shell` forces it on a pipe). The shell runs one statement per
-//! entry (lines accumulate until the entry ends with `;`), stays alive across
-//! statement errors and understands the dot commands `.help`, `.tables`,
+//! entry (lines accumulate until a `;` outside string literals and `--`
+//! comments ends it, as in sqlite3), stays alive across statement errors and
+//! understands the dot commands `.help`, `.tables`,
 //! `.stats`, `.checkpoint`, `.quit`/`.exit`.
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -69,9 +70,10 @@ statements stay applied.
 
 Interactive shell (R17):
   Prompt 'geekdb> '; a statement spanning several lines uses the continuation
-  prompt '   ...> '. Entries execute when they end with ';'; errors are
-  reported and the shell stays usable. Dot commands (first token of a fresh
-  entry):
+  prompt '   ...> '. An entry executes at the ';' that ends the statement
+  outside string literals and '--' comments (a ';' inside a TEXT value or a
+  comment does not split it); errors are reported and the shell stays usable.
+  Dot commands (first token of a fresh entry):
     .help                command summary
     .tables              print table names, sorted, one per line (uses
                          Database::table_names)
@@ -280,9 +282,10 @@ dot commands:
   .stats [on|off]      show or change per-statement execution statistics
   .checkpoint          run an explicit checkpoint ('checkpoint complete')
   .quit / .exit        leave the shell (exit code 0, same as EOF)
-SQL statements are accumulated line by line and execute when the entry ends
-with ';'; an error is reported and the shell stays usable. One statement per
-entry (a line with several ';'-separated statements is rejected, use --file).
+SQL statements are accumulated line by line and execute at the ';' that ends
+the statement outside string literals and '--' comments; an error is reported
+and the shell stays usable. One statement per entry (a line with several
+';'-separated statements is rejected, use --file).
 ";
 
 /// The sqlite-style interactive shell (R17). Uses the same public API surface
@@ -313,11 +316,14 @@ fn interactive(
         if input.read_line(&mut line).map_err(io_fail)? == 0 {
             break; // EOF / Ctrl-D
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let raw = line.strip_suffix('\n').unwrap_or(&line);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed = raw.trim();
+        let continuing = !buffer.trim().is_empty();
+        if trimmed.is_empty() && !continuing {
             continue;
         }
-        if buffer.trim().is_empty() && trimmed.starts_with('.') {
+        if !continuing && trimmed.starts_with('.') {
             let mut tokens = trimmed.split_whitespace();
             let command = tokens.next().unwrap_or("");
             let argument = tokens.next();
@@ -357,14 +363,17 @@ fn interactive(
             }
             continue;
         }
-        buffer.push_str(trimmed);
+        // A fresh entry is taken verbatim except for surrounding blanks; a
+        // continuation line keeps its indentation and blank lines because it
+        // may be inside a multi-line TEXT literal.
+        buffer.push_str(if continuing { raw } else { trimmed });
         buffer.push('\n');
-        if !buffer.trim_end().ends_with(';') {
+        let Some(terminator) = statement_terminator(&buffer) else {
             continue;
-        }
-        let entry = buffer.trim().to_string();
+        };
+        let sql: String = buffer.chars().take(terminator).collect();
         buffer.clear();
-        let sql = entry[..entry.len() - 1].trim().to_string();
+        let sql = sql.trim().to_string();
         if sql.is_empty() {
             continue;
         }
@@ -376,6 +385,61 @@ fn interactive(
         }
     }
     Ok(())
+}
+
+/// Char index of the `;` that completes a shell entry, or `None` while the
+/// entry is still open — the sqlite3 rule, decided lexically and not by the
+/// last character of the line. A `;` only terminates when it sits outside a
+/// single-quoted string literal (`'…'`, with `''` as an escaped quote that may
+/// span lines) and outside a `--` line comment, mirroring the kernel tokenizer
+/// in `src/v1/parser.rs`; the entry is complete once everything after that
+/// `;` is whitespace or whole comments (so `SELECT 1; -- note` executes while
+/// `INSERT INTO t VALUES (1, 'a;` stays open until the literal closes and a
+/// top-level `;` follows).
+fn statement_terminator(buffer: &str) -> Option<usize> {
+    let chars: Vec<char> = buffer.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut terminator: Option<usize> = None;
+    while i < n {
+        let c = chars[i];
+        if c == '\'' {
+            i += 1;
+            let mut closed = false;
+            while i < n {
+                if chars[i] == '\'' {
+                    if i + 1 < n && chars[i + 1] == '\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return None; // still inside a string literal
+            }
+            terminator = None; // a literal is statement content
+            continue;
+        }
+        if c == '-' && i + 1 < n && chars[i + 1] == '-' {
+            i += 2;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue; // comments never cancel a pending terminator
+        }
+        if c == ';' {
+            terminator = Some(i);
+        } else if !c.is_whitespace() {
+            terminator = None;
+        }
+        i += 1;
+    }
+    terminator
 }
 
 /// Route a single statement to the streaming cursor when it starts with the
@@ -584,4 +648,54 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, CliError> {
         explain,
         shell,
     }))
+}
+
+#[cfg(test)]
+mod shell_completion_tests {
+    use super::statement_terminator;
+
+    /// The statement text the shell would execute for a buffered entry.
+    fn entry(buffer: &str) -> Option<String> {
+        statement_terminator(buffer).map(|end| buffer.chars().take(end).collect())
+    }
+
+    #[test]
+    fn a_plain_semicolon_ends_the_entry() {
+        assert_eq!(entry("SELECT 1;\n").as_deref(), Some("SELECT 1"));
+        assert_eq!(entry("SELECT 1 ;  \n").as_deref(), Some("SELECT 1 "));
+        assert_eq!(entry("SELECT 1\n").as_deref(), None);
+        // A lone ';' is an empty entry (the shell treats it as a no-op).
+        assert_eq!(entry(";\n").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn semicolons_inside_string_literals_do_not_end_the_entry() {
+        assert_eq!(entry("SELECT 'a;b';\n").as_deref(), Some("SELECT 'a;b'"));
+        // The line ends with ';' but the literal is still open (review case).
+        assert_eq!(entry("INSERT INTO t VALUES (1, 'a;\n").as_deref(), None);
+        assert_eq!(
+            entry("INSERT INTO t VALUES (1, 'a;\nb');\n").as_deref(),
+            Some("INSERT INTO t VALUES (1, 'a;\nb')")
+        );
+        // '' is an escaped quote, not the end of the literal.
+        assert_eq!(
+            entry("INSERT INTO t VALUES (2, 'c''d;');\n").as_deref(),
+            Some("INSERT INTO t VALUES (2, 'c''d;')")
+        );
+        assert_eq!(entry("INSERT INTO t VALUES (2, 'c''d;\n").as_deref(), None);
+    }
+
+    #[test]
+    fn semicolons_inside_line_comments_do_not_end_the_entry() {
+        // Mid-statement comment (review case): the entry waits for the next line.
+        assert_eq!(entry("SELECT id -- pick;\n").as_deref(), None);
+        assert_eq!(
+            entry("SELECT id -- pick;\nFROM t;\n").as_deref(),
+            Some("SELECT id -- pick;\nFROM t")
+        );
+        // A comment after the terminating ';' does not hold the entry open.
+        assert_eq!(entry("SELECT 1; -- done;\n").as_deref(), Some("SELECT 1"));
+        // Significant text after the ';' is not a comment, so the entry waits.
+        assert_eq!(entry("SELECT 1; 'unterminated\n").as_deref(), None);
+    }
 }

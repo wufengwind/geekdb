@@ -624,7 +624,8 @@ shell。交付范围：
 
 - `src/cli/v1.rs`：`geekdb v1 <dir> -i/--shell` 交互式 shell；终端里无输入源时自动
   进入（原先是用法错误 exit 2，属 R17 明确替换的行为，无既有测试断言该分支）；
-  语句逐行累积、`;` 结尾执行，错误报告后会话继续；点命令 `.help` / `.tables` /
+  语句逐行累积、在字符串字面量与 `--` 注释之外的 `;` 处执行（见 1.12.4 返修），
+  错误报告后会话继续；点命令 `.help` / `.tables` /
   `.stats [on|off]` / `.checkpoint` / `.quit`/`.exit`。管道 stdin 不带 `-i` 的批式
   行为与退出码不变（`tests/v1_shell.rs` 有回归用例）。v0.1 默认引擎与
   `tests/cli.rs` 未触碰。
@@ -667,6 +668,9 @@ pub fn table_names(&self) -> Result<Vec<String>>;
 | release 二进制 `--shell` 管道转录 | 0 | 见 quickstart.md 第 12 节（缺目录直建、`.tables` 排序、`'ann;'` 引号分号、`.checkpoint`） |
 | release 二进制 tty 自动进入（`script -qec … /dev/null`） | 0 | 提示符出现、目录自动创建、`.tables` 正常（第 12 节转录） |
 
+> 评审返修（1.12.4）后本表命令全部复跑并通过；`tests/v1_shell.rs` 由 6 例增至 7 例，
+> 另加 `cargo test --bin geekdb` 的 3 例词法单测（数字以 1.12.4 为准）。
+
 #### 1.12.3 剩余限制（如实）
 
 1. tty 自动进入分支的仓库内自动化只有伪终端手工记录，`tests/v1_shell.rs` 走
@@ -676,6 +680,49 @@ pub fn table_names(&self) -> Result<Vec<String>>;
 3. `.tables`/`table_names` 的附录文本尚待协调者批准（1.12.1）；批准前
    `spec/v1/api.md` 保持原样，公开表面与该契约存在一处已声明的未批增量。
 4. 本任务只跑派单相关目标；完整矩阵仍归 M4。
+
+#### 1.12.4 评审返修：shell 条目完成改为词法判定（2026-12-04，同分支）
+
+评审结论 request_changes 的唯一实质缺陷（已复现）：`src/cli/v1.rs` 的条目完成判定
+是 `buffer.trim_end().ends_with(';')`——只看行尾字符，不跟踪字符串/注释状态。触发
+与预期：多行 TEXT 值中某行以 `;` 结尾（`INSERT INTO t VALUES (1, 'a;` 换行
+`b');`）会被误判为条目结束，报两条 `unterminated string literal` 且该行从未插入；
+语句中途 `--` 注释内的 `;`（`SELECT id -- pick;` 换行 `FROM t;`）会把一条合法语句
+拆成两条错误。同一语句走 `-c` 批式路径正常，说明是 shell 自身的录入缺陷；sqlite3
+（R17 的参照）只在字面量与注释之外的 `;` 处完成条目。首版
+`docs/v1/quickstart.md` 第 12 节「`TEXT` 值内的 `;` 不影响判定」的断言因此被证伪。
+
+修复（只动 `src/cli/v1.rs` 与文档，无签名/错误变体/存储格式变更）：
+
+- 新增 `statement_terminator()`：按内核 tokenizer（`src/v1/parser.rs`）同一套词法
+  扫描缓冲，`'…'`（`''` 为转义引号、可跨行）与 `--`（到行尾）内的 `;` 不计；条目在
+  最后一个顶层 `;` 处结束，`;` 之后只允许空白或整段注释（`SELECT 1; -- done` 立即
+  执行，`SELECT 1; '未闭合` 继续等待续行）。未闭合字面量随 EOF 丢弃、exit 0。
+- `interactive()` 相应调整：续行按原样入缓冲（不再 `trim`），因此多行 TEXT 值里的
+  空行与缩进保真；裸 `;` 仍是 no-op。首行仍去空白，点命令判定不变。
+- 文档：模块注释、`V1_USAGE`、`.help` 文本、README 第 1 节、
+  `docs/v1/quickstart.md` 12.1（含返修前后逐字转录）同步为词法口径，原断言已更正。
+- 测试：`tests/v1_shell.rs` 新增
+  `semicolon_inside_literal_or_comment_does_not_split_the_entry`（评审两条反例 +
+  空行/缩进/`''` 转义 + 与 `-c` 批式路径取值一致）；`src/cli/v1.rs` 新增 3 例
+  `statement_terminator` 词法单测。历史 6 例、批式契约与 v0.1 回归未动。
+
+真实验证命令与结果（2026-12-04，Linux x86_64，rustc/cargo 1.100.1，本工作区）：
+
+| 命令 | 退出码 | 结果 |
+| --- | --- | --- |
+| `cargo build` / `cargo build --release` | 0 / 0 | Finished，无新告警 |
+| `cargo test --bin geekdb` | 0 | 3 passed（`cli::v1::shell_completion_tests`），0 failed |
+| `cargo test --test v1_shell` | 0 | 7 passed（含新增反例回归），0 failed |
+| `cargo test --test v1_public_api` | 0 | 35 passed，0 failed（R17 库侧无回归） |
+| `cargo test --test cli`（v0.1 回归） | 0 | 21 passed，0 failed |
+| `cargo test --test v1_catalog --test v1_transactions` | 0 | 17 + 10 passed，0 failed |
+| `cargo check --all-targets` | 0 | 仅 `tests/v1_storage_acceptance.rs`、`tests/v1_recovery.rs` 既有告警；改动文件 0 告警 |
+| 反例复现/修复对照（debug 返修前 → release 返修后） | 0 | 见 quickstart.md 12.1 转录：返修前 4 条 `error: statement:` 且 `(0 rows)`，返修后一次插入、一次查询 |
+
+返修后剩余限制：条目一次一条语句（限制 2）与 tty 分支只有伪终端记录（限制 1）不变；
+新增记录——`;` 之后的非注释文本会让条目继续等待下一个顶层 `;`，届时按「一条语句」
+规则报语法错误（不静默拆分为两条）。
 
 ---
 

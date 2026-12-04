@@ -99,7 +99,8 @@ $BIN checkpoint /tmp/db        # 输出 data.gdb / wal 字节数与段数
 退出码：`0` 成功、`1` SQL/IO/打开恢复失败、`2` 用法错误。
 
 R17（本轮新增）：`<data_dir>` 不存在时直接创建并可进入 sqlite 风格的交互式
-shell——终端里无输入源自动进入，或用 `-i/--shell` 显式进入；语句以 `;` 结束执行，
+shell——终端里无输入源自动进入，或用 `-i/--shell` 显式进入；语句在字符串字面量与
+`--` 注释之外的 `;` 处结束执行（sqlite3 的词法判定，值内的 `;` 不会截断条目），
 语句报错不退出会话。点命令：`.help`、`.tables`（走新增公开 API
 `Database::table_names()`，字典序）、`.stats [on|off]`、`.checkpoint`、
 `.quit`/`.exit`（EOF 同，均 exit 0）。2026-12-04 release 二进制经管道实测
@@ -125,8 +126,9 @@ geekdb> .quit
 exit=0
 ```
 
-真实 tty 自动进入（`script` 伪终端验证）与全部断言见
-`tests/v1_shell.rs`（6 例）；`tests/cli.rs`（v0.1）21 例不受影响。
+真实 tty 自动进入（`script` 伪终端验证）、多行 TEXT 值与 `--` 注释内 `;` 的条目
+判定等全部断言见 `tests/v1_shell.rs`（7 例子进程 + `src/cli/v1.rs` 3 例词法单测，
+`cargo test --bin geekdb`）；`tests/cli.rs`（v0.1）21 例不受影响。
 
 ### 1.3 v0.1 → v1 迁移（本轮实跑，往返一致）
 

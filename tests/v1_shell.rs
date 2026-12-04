@@ -7,9 +7,10 @@
 //! The terminal auto-start branch cannot be exercised without a pty, so the
 //! forced `--shell` flag (same code path, `src/cli/v1.rs::interactive`) reads
 //! scripted lines from a pipe; assertions cover prompts, statement execution,
-//! multi-line entries, dot commands (`.help`/`.tables`/`.stats`/
-//! `.checkpoint`/`.quit`), error survival, and that the historical batch
-//! behaviour of a piped stdin without `--shell` is unchanged.
+//! multi-line entries, lexical entry completion (a ';' inside a TEXT literal or
+//! a `--` comment never splits an entry), dot commands (`.help`/`.tables`/
+//! `.stats`/`.checkpoint`/`.quit`), error survival, and that the historical
+//! batch behaviour of a piped stdin without `--shell` is unchanged.
 
 use std::fs;
 use std::io::Write;
@@ -304,6 +305,59 @@ fn multi_line_entries_and_quoted_semicolons_execute_once() {
     assert!(
         !stderr.contains("error: statement:"),
         "bare ';' must not error: {stderr}"
+    );
+}
+
+#[test]
+fn semicolon_inside_literal_or_comment_does_not_split_the_entry() {
+    let root = TempDir::new("lexical");
+    let db_dir = root.path().join("lex");
+    // Review regression: completion is lexical (sqlite3 rule), not the last
+    // character of the line — the ';' ending the second line is inside the
+    // TEXT literal and the ';' inside the '--' comments never terminates.
+    let script = concat!(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, note TEXT);\n",
+        "INSERT INTO t VALUES (1, 'a;\n",
+        "\n",
+        "  b''');\n",
+        "SELECT id, note FROM t; -- trailing; comment\n",
+        "SELECT id -- pick;\n",
+        "FROM t;\n",
+        ".quit\n",
+    );
+    let (code, stdout, stderr) =
+        run_with_stdin(&["v1", db_dir.to_str().unwrap(), "--shell"], script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        !stderr.contains("error: statement:"),
+        "lexical completion split a valid statement: {stderr}"
+    );
+    assert_eq!(
+        stdout.matches("1 row(s) affected").count(),
+        1,
+        "the multi-line INSERT must run exactly once: {stdout}"
+    );
+    // The literal kept the line-ending ';', the blank line, the indentation
+    // and the escaped quote; both SELECTs ran once.
+    assert!(
+        stdout.contains("| a;\n\n  b' |"),
+        "multi-line TEXT value mangled: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("(1 row)").count(),
+        2,
+        "commented SELECTs must each execute once: {stdout}"
+    );
+
+    // The shell-entered value is byte-identical to the batch path (`-c`).
+    let (code, stdout, stderr) = run_with_stdin(
+        &["v1", db_dir.to_str().unwrap(), "-c", "SELECT id, note FROM t"],
+        "",
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        stdout.contains("| a;\n\n  b' |"),
+        "shell/batch value mismatch: {stdout}"
     );
 }
 
