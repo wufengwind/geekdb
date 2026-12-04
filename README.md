@@ -135,6 +135,13 @@ EOF 与 `.quit`/`.exit` 都正常退出并回滚未提交事务。普通文件�
 v0.1 目录（`LegacyFormat`）与第二进程占用（`DatabaseBusy`）均 exit 1。release
 逐字转录见 [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 13 节。
 
+上面两个入口目前是**两份**行循环实现（`src/cli/v1.rs::interactive` 与
+`src/cli/shell.rs::read_eval_loop`），点命令集合、提示符条件与「语句报错后的退出码」
+逐项不同（第 12 节 exit 0、第 13 节 exit 1）；将其去重为同一循环属
+`spec/v1/api.md` §3 契约变更，**尚待协调者确认**，当前代码零改动，差异实测与
+附录草案见 [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 14 节与
+[docs/progress.md](docs/progress.md) 第 1.14 节。
+
 真实 tty 自动进入（`script` 伪终端验证）、多行 TEXT 值与 `--` 注释内 `;` 的条目
 判定等全部断言见 `tests/v1_shell.rs`（15 例子进程，其中 8 例覆盖独立 `shell` 入口；
 `src/cli/shell.rs` 5 例单测 + `src/cli/v1.rs` 3 例词法单测，`cargo test --bin geekdb`）；
