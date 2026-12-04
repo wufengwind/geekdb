@@ -7,9 +7,10 @@
 //!
 //! ```text
 //! geekdb --data-dir DIR [--execute SQL | --file PATH]   v0.1 engine (behaviour unchanged)
-//! geekdb v1 <data_dir> [-c SQL | --file PATH] [--stats] [--explain SQL]
+//! geekdb v1 <data_dir> [-c SQL | --file PATH] [-i] [--stats] [--explain SQL]
 //!                                                        v1 kernel: pager, B+Tree, WAL,
-//!                                                        buffer pool, executor
+//!                                                        buffer pool, executor; -i or a
+//!                                                        bare terminal opens the shell
 //! geekdb migrate <v0_dir> <v1_dir>                      v0.1 catalog -> new v1 database
 //! geekdb checkpoint <data_dir>                          explicit v1 checkpoint
 //! ```

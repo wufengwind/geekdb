@@ -413,3 +413,129 @@ $ cargo run --release --example order_inventory   # exit 0，实测墙钟 2.88s
 原始转录与探针程序都在仓库外 `/tmp/opencode/docverify-e6b2cdf97e08/`，不进 Git。
 R01–R16 的最终验收状态以 [spec-matrix.md](spec-matrix.md) 与
 `spec/v1/acceptance-map.md` 为准；本文只证明所列命令在当前 HEAD 可复现。
+
+## 12. 交互式 shell 与 `Database::table_names`（R17，2026-12-04 本工作区实测）
+
+R17 新增需求：不存在的目录可直接打开（自动创建），且终端里不给输入源时弹出
+sqlite 风格的交互式 shell。实现位置 `src/cli/v1.rs`（`-i/--shell`；tty 无输入源
+自动进入），公开 API 侧新增 `geekdb::v1::Database::table_names()`（附录草案待
+协调者确认，见 progress.md 第 1.12 节；`spec/v1/api.md` 本文任务未改动）。
+
+以下输出为 release 二进制（`cargo build --release`，exit 0）在
+`/tmp/opencode/r17-doc-1108024` 的逐字转录；为可脚本化经管道喂入（`--shell`），
+行为与 tty 自动进入同一代码路径（tty 分支用 `script` 伪终端单独实测，见下）。
+
+```text
+$ printf 'CREATE TABLE orders (id BIGINT PRIMARY KEY, customer TEXT NOT NULL);\n\
+CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT UNIQUE);\n.tables\n\
+SELECT id FROM customers;\nINSERT INTO customers VALUES (1, '"'"'ann;'"'"');\n\
+.tables\n.checkpoint\n.quit\n' | ./target/release/geekdb v1 $D/shop --shell
+geekdb> table created
+geekdb> table created
+geekdb> customers
+orders
+geekdb> +----+
+| id |
++----+
+(0 rows)
+geekdb> 1 row(s) affected
+geekdb> customers
+orders
+geekdb> checkpoint complete
+geekdb> exit=0
+$ ls $D/shop          # $D/shop 此前不存在 → 直接创建
+data.gdb  geekdb.lock  wal
+exit=0
+```
+
+要点（均已按上例与 `tests/v1_shell.rs` 实测）：
+
+- 入口：`geekdb v1 <不存在的目录> -i`；`-c/--file` 输入会先执行再进入 shell；
+  `--explain` 与 `-i` 互斥（exit 2）。
+- 语句逐行累积，条目在**字符串字面量与 `--` 注释之外**的 `;` 处执行一次（sqlite3
+  的词法判定，见 12.1；一次一条语句；`TEXT` 值内与注释内的 `;` 不影响判定，见上例
+  `'ann;'` 一次插入成功）；续行提示 `   ...> `。
+- 语句错误打印到 stderr（`error: statement: …` + `note:`），shell 继续可用，
+  会话保持；`.quit`/`.exit`/EOF 退出码 0。
+- 点命令：`.help`、`.tables`（`Database::table_names()`，字典序、一行一个，
+  空库无输出，索引不出现）、`.stats [on|off]`、`.checkpoint`。
+- 历史行为不变：管道 stdin 且不带 `-i` 仍按批式脚本执行（首错即停、语法错整批
+  拒绝、无提示符）；`tests/cli.rs`（v0.1 默认引擎）不受影响，21 例通过。
+
+tty 自动进入分支的伪终端实测（`script -qec … /dev/null`，exit 0，目录
+`$D/auto` 自动创建）：
+
+```text
+CREATE TABLE tty_probe (id BIGINT PRIMARY KEY);
+.tables
+.quit
+geekdb> table created
+geekdb> tty_probe
+geekdb>
+```
+
+`Database::table_names` 的库侧行为（空库空 `Vec`、建表后有序、DROP 后消失、
+多会话/多线程可见、与 SQL 可见性一致、跨重开持久）由
+`cargo test --test v1_public_api`（2026-12-04 实测 35 passed）覆盖。
+
+### 12.1 条目完成的词法判定（评审返修，2026-12-04 本工作区实测）
+
+评审指出：首版把「行尾字符是 `;`」当作条目结束，不看字符串/注释状态，因此
+`INSERT INTO t VALUES (1, 'a;` 换行 `b');` 会在值内的 `;` 处被截断（两条
+`error: statement: syntax error: unterminated string literal`，该行从未插入），
+`SELECT id -- pick;` 换行 `FROM t;` 会被拆成两条错误。修复后的判定与内核
+tokenizer（`src/v1/parser.rs`）同一套词法：`'…'`（`''` 为转义引号，可跨行）与
+`--`（到行尾）内的 `;` 不算结束；条目只在字面量与注释之外的 `;` 处执行。返修前
+复现（debug 二进制，本机实测；`error:` 行走 stderr，故在捕获里排在末尾）：
+
+```text
+$ printf "CREATE TABLE t (id BIGINT PRIMARY KEY, note TEXT);\nINSERT INTO t VALUES (1, 'a;\nb');\nSELECT note FROM t;\nSELECT id -- pick;\nFROM t;\n.quit\n" | ./target/debug/geekdb v1 $D/db --shell
+geekdb> table created
+geekdb> geekdb> geekdb> +------+
+| note |
++------+
+(0 rows)
+geekdb> geekdb> geekdb> exit=0
+error: statement: syntax error: unterminated string literal
+error: statement: syntax error: unterminated string literal
+error: statement: syntax error: expected keyword FROM
+error: statement: syntax error: unexpected keyword FROM at start of statement
+```
+
+修复后的 release 二进制（`cargo build --release`，exit 0）跑同样形状的用例（跨行
+TEXT 值的行尾 `;` + 语句中途 `--` 注释内的 `;`）：
+
+```text
+$ printf "CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL);\nINSERT INTO notes VALUES (1, 'line one;\nline two');\nSELECT id, body FROM notes;\nSELECT id -- a comment with ; inside\nFROM notes;\n.quit\n" | ./target/release/geekdb v1 $D/shop --shell
+geekdb> table created
+geekdb>    ...> 1 row(s) affected
+geekdb> +----+--------------------+
+| id | body               |
++----+--------------------+
+| 1  | line one;
+line two |
++----+--------------------+
+(1 row)
+geekdb>    ...> +----+
+| id |
++----+
+| 1  |
++----+
+(1 row)
+geekdb> exit=0
+```
+
+即：跨行 TEXT 值（含行尾 `;`）一次录入、一次插入，`--` 注释里的 `;` 不再截断语句；
+多行值的空行与缩进按原样保留（续行不再被 `trim`），`''` 转义引号、`;` 后的尾随注释
+（`SELECT 1; -- done` 立即执行）与空条目 `;`（no-op）同样按词法处理。
+
+| 命令 | 退出码 | 结果 |
+| --- | --- | --- |
+| `cargo build` / `cargo build --release` | 0 / 0 | Finished，无新告警 |
+| `cargo test --bin geekdb` | 0 | 3 passed：`statement_terminator` 词法单测（字面量/`''` 转义/注释/尾随注释/裸 `;`） |
+| `cargo test --test v1_shell` | 0 | 7 passed（新增 `semicolon_inside_literal_or_comment_does_not_split_the_entry`，含与 `-c` 批式路径的取值一致性断言），0 failed |
+| `cargo test --test v1_public_api` / `--test cli` | 0 / 0 | 35 passed / 21 passed，回归不变 |
+| `cargo test --test v1_catalog --test v1_transactions` | 0 | 17 + 10 passed |
+| `cargo check --all-targets` | 0 | 仅 `tests/v1_storage_acceptance.rs`、`tests/v1_recovery.rs` 既有告警；本次改动文件 0 告警 |
+
+原始转录在仓库外 `/tmp/opencode/r17-fix-*`，不进 Git。

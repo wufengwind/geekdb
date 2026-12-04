@@ -60,8 +60,9 @@ Output:
   ROLLBACK
 
 The v1 subcommands print the same grid and 'N row(s) affected' shapes; see
-`geekdb v1 --help` for its options (-c/--command, --file, --stats, --explain,
---config).
+`geekdb v1 --help` for its options (-c/--command, --file, -i/--shell, --stats,
+--explain, --config). With no input source on a terminal, `geekdb v1 <dir>`
+creates the directory when missing and opens an sqlite-style interactive shell.
 
 Exit codes:
   0  success
