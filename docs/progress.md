@@ -883,6 +883,90 @@ pub fn table_names(&self) -> Result<Vec<String>>;
 3. 1.12.1 的 api.md §1 `table_names` 附录草案与本节 §3 附录草案都还等协调者裁决；
    批准前 `spec/v1/api.md` 与实现之间存在已声明的未批增量。
 
+
+
+### 1.15 R17 文档任务：shell 用法章节与口径核对（任务分支 `task/8d0bae643977`，2026-12-04，HEAD `10f4ff9`）
+
+派单：为 R17（「不存在的文件可以直接创建，可以弹出类似 sqlite 的交互式 shell」）补齐
+用法文档——`README.md` 第 1.2 / 6 节、`docs/v1/quickstart.md` 的 shell 章节（入口用法、
+点命令清单、多行/分号规则、退出码约定、「数据库是目录」的自动创建语义、限制清单），
+并按「协调者已确认结果」处理 `spec/v1/api.md` §1/§3 附录。边界：不改 `src/`、`tests/`，
+不改动 R01–R16 与冻结验收名单，不 merge、不 push。
+
+#### 1.15.1 `spec/v1/api.md` 附录的处理结论：**未落稿**
+
+- 核对动作：`grep -rn "R17\|table_names\|geekdb shell\|interactive" spec/v1/api.md` 无命中
+  （exit 1）；`grep -rn "协调者" --include="*.md" .` 命中的全部是「待协调者确认/批准」
+  （本文 1.12.1 / 1.14.3、`README.md` 第 1.2 节第 6 项、`docs/v1/quickstart.md` 第 14 节），
+  **没有任何批准记录**；上一任务提交 `aef1274` 的说明亦写明「spec/、docs/ 与 git 历史中
+  均无批准记录，故按派单未获批则取消实现执行」。
+- 结论：派单口径「仅按协调者已确认结果落文字」= 已确认集合为空 → `spec/v1/api.md`
+  **一字未改**（`git diff --name-only` 不含 `spec/`）。§1 `Database::table_names` 与
+  §3 CLI/shell 两份附录草案继续留在本文 1.12.1 / 1.14.3 供协调者裁决。
+- 替代落地：已实测的**现状**（不是契约条款、不是提议）写入用户文档——`README.md`
+  第 1.2 节（入口表 + 目录语义 + 分号规则 + 退出码 + R17 限制清单）、
+  `docs/v1/quickstart.md` 第 15 节（shell 参考汇总）、第 15.6 节（限制清单逐条带触发）、
+  `docs/v1/api-examples.md` 第 15 节（`table_names()` 探针）、
+  `docs/v1/isolation-and-limits.md` §8 新增 5 行、`docs/v1/spec-matrix.md` 第 20 节登记。
+
+#### 1.15.2 本轮实测命令与结果（release 二进制，仓库外 `$D=$(mktemp -d)`）
+
+`cargo build --release` → exit 0，`target/release/geekdb` **1,986,048** 字节
+（2026-12-03 记录的 1,934,928 是 `1ca9d14`/`d482681` 基线值）。环境：Linux x86_64
+（kernel `6.14.0-37-generic`）、rustc / cargo 1.100.1、28 逻辑 CPU。
+
+| 命令 | 退出码 | 结果 |
+| --- | --- | --- |
+| `cargo test --test v1_shell`（派单定向验证） | 0 | 15 passed / 0 failed，0.08 s，用例未增删 |
+| `cargo test --bin geekdb` | 0 | 8 passed（`cli::shell` 5 + `cli::v1` 词法 3），0.00 s |
+| `cargo test --test cli`（v0.1 回归） | 0 | 21 passed / 0 failed，0.02 s |
+| `cargo test --test v1_public_api` | 0 | 35 passed / 0 failed，1.17 s（含 `table_names` 2 例） |
+| `bash /tmp/opencode/r17-docs-8d0bae643977/verify.sh` → `verify.log` | 0 | 23 个编号步骤（自动建目录/普通文件/v0.1/busy/点命令/分号/退出码/EOF 回滚/非法字符/`?`/伪终端/usage/`--stats`/`--config`），逐条 `exit=` 实录 |
+| `printf '.quit\n' \| $BIN shell $D/a/nested/db` | 0 | 缺失多级目录直建：`data.gdb` 12,288 B、`wal/wal-000001.log` 16,480 B、`geekdb.lock` 0 B |
+| `printf '.quit\n' \| $BIN v1 $D/v1auto -i` | 0 | 同上，且管道模式仍打印 `geekdb> ` |
+| `printf '.quit\n' \| $BIN shell $D/afile` / `$BIN v1 $D/afile -i` | 1 / 1 | 普通文件拒开；`shell` 文案精确且 md5 前后一致（`73925dec…`），`v1 -i` 只报 `I/O error: File exists (os error 17)` |
+| `printf '.quit\n' \| $BIN shell $D/legacy` | 1 | `legacy v0.1 format …`；`geekdb.wal` md5 不变（`878135f5…`），目录多出 0 字节 `geekdb.lock` |
+| 后台持锁 + `printf '.quit\n' \| $BIN shell $D/busydb` / `v1 … -i` | 1 / 1 | `database busy: another process holds the exclusive lock` |
+| `printf '.help\n.read $D/load.sql\n.tables\n' \| $BIN shell $D/dotdb` | 0 | `.read` 建表 + 插入 + `COUNT(id)=1`，`.tables` → `loaded` |
+| `printf '.stats\n.checkpoint\n.read …\n.quit\n' \| $BIN shell` / `printf '.read …\n.quit\n' \| $BIN v1 -i` | 1 / 0 | 互不支持的点命令：入口 B 报错置 1，入口 A 报错仍 0 |
+| `printf 'SELECT 1; SELECT 2;\n.quit\n'` → B / A | 1 / 0 | B 逐条执行 → 2 条 `expected keyword FROM`；A 整段一条 → 1 条 |
+| 值内 `;`（多行 TEXT）、注释内 `;`、`it''s; fine`、尾随注释、裸 `;` | 0 | 15.4 规则全部复现；条目在顶层 `;` 处结束 |
+| `printf 'BEGIN;\nINSERT INTO keep VALUES (99);\n' \| $BIN shell $D/err` 后重开 `SELECT COUNT(id)` | 0 / 0 | EOF 回滚未提交事务（仍 1 行）；`geekdb v1 -i` 同口径（`k` 表 `COUNT(id)`=0） |
+| 未闭合字面量到 EOF | 0 | 条目丢弃、无报错，重开 `COUNT(id) FROM u` = 0 |
+| 缺参 / 未知选项 / `--explain … -i` / `--config bogus=1` | 均 2 | 用法错误口径一致（`v1` 缺目录同样 2） |
+| `--config buffer_pool_bytes=1024`（两入口） | 1 / 1 | `invalid config: … must be >= 1 MiB and a multiple of 4096`；`ls -d $D/cfg* \| wc -l` = 0（**不建目录**） |
+| `$BIN shell $D/x --stats` / `$BIN v1 $D/y -i --stats` / 单独 `--config` | 0 | `--stats` 先打印 `config: buffer_pool_bytes=8388608 …` 行 + 每条语句后 `stats: pages_read=1 …`；`--config` 单独用不打印 |
+| `printf 'SELECT\x1b[C 1;\n.quit\n' \| $BIN shell $D/esc` | 1 | `syntax error: illegal character: '\u{1b}'` → 无行编辑/历史/补全 |
+| `printf 'SELECT id FROM q WHERE id = ?;\n.quit\n'` → B / A / `-c` | 1 / 0 / 1 | `parameter count mismatch: expected 1, found 0` → 无交互参数绑定 |
+| `printf '…\n' \| script -qec "$BIN shell $D/tty1" /dev/null` | 0 | 伪终端：横幅 `GeekDB v1 interactive shell (R17)` + `geekdb> ` + 续行 `   ...> `，缺目录直建 |
+| `printf '…\n' \| script -qec "$BIN v1 $D/tty2" /dev/null` | 0 | TTY 无输入源**自动进入** shell（仅提示符、无横幅），`.tables`/`.checkpoint` 可用 |
+| `BEGIN;` + `CREATE TABLE pending_t` 后 `.tables`（入口 B） | 0 | 列出 `committed_t` **与未提交的 `pending_t`**；`ROLLBACK;` 后只剩 `committed_t` |
+| 库侧探针 `apiprobe` / `latchprobe`（path 依赖本仓库，`cargo run --release`） | 0 / 0 | `empty: []` → `["alpha","beta"]`（索引不在内）→ 事务内 `["alpha","beta","gamma"]` → 回滚后 `["alpha","beta"]` → `reopened: ["alpha"]`；`latchprobe`：事务窗口内另一会话 SQL 读取报 `lock timeout: bounded wait exceeded` |
+| `$BIN shell`（缺参）/ `$BIN shell --help` / `$BIN --help` | 2 / 0 / 0 | usage 已含 `geekdb shell <data_dir> [--config k=v] [--stats]`（legacy 帮助第 9 行同） |
+| `git status --porcelain src/ tests/ spec/ Cargo.toml Cargo.lock` | 0 | **空输出**：实现、测试、冻结契约与依赖清单零改动 |
+
+转录与探针都在仓库外 `/tmp/opencode/r17-docs-8d0bae643977/`
+（`verify.sh`、`verify.log`、`apiprobe/`），不进 Git；文档里引用的每条命令与退出码
+均取自这些实录，无一条是推断。
+
+#### 1.15.3 剩余限制（如实）
+
+1. **真机终端未验证**：横幅/提示符/续行只有 `script(1)` 伪终端人工核对；CI 与
+   `tests/v1_shell.rs` 15 例全部走管道，`TERM` 变体、窗口 resize、Ctrl-C/SIGINT
+   行为仍无证据（`README.md` 第 1.2 节限制 4、`docs/v1/quickstart.md` 第 15.6 节）。
+2. **两份 shell 循环仍未去重**（1.14 结论不变），文档只描述现状：入口 A 语句报错
+   exit 0、入口 B exit 1；`.stats`/`.checkpoint` 仅 A、`.read` 仅 B。
+3. **`spec/v1/api.md` §1/§3 附录草案仍待批准**，批准前契约正文与已发布实现之间存在
+   已声明的未批增量（`table_names()` 与 CLI/shell 行为）。
+4. **R17 无独立 QA 入口**：`tests/v1_shell.rs` 等全部是实现岗自测；R17 状态为
+   **未验证**，且不在 `spec/v1/acceptance-map.md` 名单内（是否入册由协调者决定）。
+5. `geekdb v1 <普通文件> -i` 的错误文案不如 `geekdb shell` 精确（`File exists (os error 17)`
+   vs `path exists but is not a directory; refusing to overwrite it`）——本任务只记录，
+   不改实现。
+6. **R01–R16 与冻结验收名单未改动**：`spec/PRODUCT_REQUIREMENTS_V1.md`、
+   `spec/v1/acceptance-map.md` 逐字节未变；`docs/v1/spec-matrix.md` 第 0/19 节的
+   16 项映射与「状态全未验证」口径不变（R17 单列第 20 节）。
+
 ---
 
 ## 第二部分：v0.1 历史进度记录（原样保留）

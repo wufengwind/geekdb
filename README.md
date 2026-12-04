@@ -31,6 +31,11 @@ Rust 单机嵌入式关系型数据库，由多 Agent 团队协作开发。`Carg
 >   本轮逐条复跑均 **exit 101**。实际 QA 文件与冻结入口的命名偏差、以及 R01
 >   负载子进程载体偏差（`src/bin/v1_load.rs` 不存在），已登记待控制器裁决
 >   （第 8 节），本文不自行认定等价。
+> - **R17 是轮内新增需求，不在冻结名单里**：「不存在的文件可以直接创建，可以弹出类似
+>   sqlite 的交互式 shell」由派单追加，`spec/PRODUCT_REQUIREMENTS_V1.md` 与
+>   `spec/v1/acceptance-map.md` 的 R01–R16 编号、阈值与状态列本轮**未改动**（新增需求
+>   的入册权在协调者）。实现（`geekdb v1 -i` 与 `geekdb shell`）已合入并有实现岗自测，
+>   文档口径见第 1.2 节、复跑记录见第 6.5 节、独立 QA 入口**不存在 → R17 未验证**。
 
 ## 0. 先读这七条口径
 
@@ -83,6 +88,8 @@ geekdb checkpoint <data_dir>                          显式 v1 四阶段检查�
 ```sh
 cargo build              # exit 0，0 告警
 cargo build --release    # exit 0，target/release/geekdb 1,934,928 字节
+                         #（该字节数是历史基线 a502bad 的记录；R17 CLI 代码合入后
+                         #  本轮 HEAD 10f4ff9 实测为 1,986,048 字节，见第 6.5 节）
 ```
 
 ### 1.2 v1 CLI（本轮用 release 二进制在临时目录实跑，各条 exit 0）
@@ -99,53 +106,105 @@ $BIN checkpoint /tmp/db        # 输出 data.gdb / wal 字节数与段数
 目录布局：`data.gdb` + `geekdb.lock` + `wal/wal-000001.log`（第 4 节）。
 退出码：`0` 成功、`1` SQL/IO/打开恢复失败、`2` 用法错误。
 
-R17（本轮新增）：`<data_dir>` 不存在时直接创建并可进入 sqlite 风格的交互式
-shell——终端里无输入源自动进入，或用 `-i/--shell` 显式进入；语句在字符串字面量与
-`--` 注释之外的 `;` 处结束执行（sqlite3 的词法判定，值内的 `;` 不会截断条目），
-语句报错不退出会话。点命令：`.help`、`.tables`（走新增公开 API
-`Database::table_names()`，字典序）、`.stats [on|off]`、`.checkpoint`、
-`.quit`/`.exit`（EOF 同，均 exit 0）。2026-12-04 release 二进制经管道实测
-（转录另见 [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 12 节）：
+R17（轮内新增需求，**不在 `spec/v1/acceptance-map.md` 冻结名单内**，状态见第 6.5 节）：
+不存在的文件可以直接创建，并可弹出类似 sqlite 的交互式 shell。v1 有两个 shell 入口，
+行为逐项不同（2026-12-04 在 HEAD `10f4ff9` 的 release 二进制上实测，命令与退出码见
+第 6.5 节，逐字转录见 [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 12–15 节）：
+
+| 入口 | 实现 | 进入方式 | 点命令 | 横幅 / 提示符 | 一行多个顶层 `;` | 报错后的退出码 |
+|---|---|---|---|---|---|---|
+| `geekdb v1 <data_dir> [-c SQL\| --file PATH] [-i] [--stats] [--config k=v] [--explain SQL]` | `src/cli/v1.rs::interactive` | `-i/--shell` 强制进入；无输入源且 stdin 是终端时自动进入（`src/cli/v1.rs:147-153`）；`-c/--file` 先执行再进 shell | `.help` `.tables` `.stats [on\|off]` `.checkpoint` `.quit`/`.exit` | 无横幅；`geekdb> ` 一律显示（管道也显示） | 整段作**一条**提交 → 1 条语法错误 | `0`（报完错仍 exit 0） |
+| `geekdb shell <data_dir> [--config k=v] [--stats]` | `src/cli/shell.rs::read_eval_loop` | 总是进入 | `.help` `.tables` `.read FILE` `.quit`/`.exit` | 仅终端显示横幅 `GeekDB v1 interactive shell (R17)` 与提示符；管道两者都没有 | **逐条**执行 → 每条各自报错 | `1`（全成功才 `0`） |
+
+**目录语义（数据库是目录，不是单文件）**：`<data_dir>` 是目录，内含
+`data.gdb` + `wal/wal-0000NN.log` + `geekdb.lock`（第 4 节），**没有"单个 .db 文件"**
+可以打开。不存在的路径由 `Database::open_with_config` 直接创建，多级父目录同样创建：
+本轮实测 `$BIN shell $D/a/nested/db`（`$D/a` 原本不存在）exit 0，随后
+`data.gdb` 12,288 B、`wal/wal-000001.log` 16,480 B、`geekdb.lock` 0 B。三类路径本轮
+实测均 exit 1 且**不破坏既有内容**：已存在的普通文件（`geekdb shell` 在打开前拒绝、
+md5 前后一致；`geekdb v1 -i` 只有 `I/O error: File exists (os error 17)`）、
+v0.1 目录（`legacy v0.1 format …`，`geekdb.wal` 字节不变、新增 0 字节 `geekdb.lock`，
+第 4.3 节）、被第二进程占用（`database busy: another process holds the exclusive lock`）。
+`--config` 的取值非法在打开前判定，**连目录都不建**（实测 `buffer_pool_bytes=1024`
+→ exit 1、`$D/cfg*` 目录数 0）；未知键 exit 2。
 
 ```text
-$ ./target/release/geekdb v1 ./newdir --shell    # ./newdir 不存在 → 直接创建
-geekdb> CREATE TABLE orders (id BIGINT PRIMARY KEY, customer TEXT NOT NULL);
+$ printf '.help\n.read %s/load.sql\n.tables\n' "$D" | $BIN shell $D/dotdb   # $D/dotdb 原本不存在 → 直建（本轮 step 6 逐字）
+dot commands:
+  .help                show this summary
+  .tables              list table names, sorted, one per line
+  .read FILE           execute a ';' separated SQL script from FILE
+  .quit / .exit        leave the shell (EOF/Ctrl-D does the same)
+SQL statements are accumulated line by line and execute at the ';' that ends
+the statement outside single-quoted strings ('it''s' escapes a quote) and
+'--' comments; an error is reported and the shell stays usable.
 table created
-geekdb> CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT UNIQUE);
-table created
-geekdb> .tables
-customers
-orders
-geekdb> SELECT id FROM customers;
-+----+
-| id |
-+----+
-(0 rows)
-geekdb> .checkpoint
-checkpoint complete
-geekdb> .quit
+1 row(s) affected
++-----------+
+| count(id) |
++-----------+
+| 1         |
++-----------+
+(1 row)
+loaded
 exit=0
 ```
 
-独立入口 `geekdb shell <data_dir> [--config k=v] [--stats]` 提供同样的 sqlite 风格
-会话（实现 `src/cli/shell.rs`）：点命令为 `.help`、`.tables`、`.read FILE`、
-`.quit`/`.exit`；管道输入不打印横幅/提示符，TTY 才显示；一行内多个顶层 `;` 逐条
-执行；任一语句或点命令报错后继续、进程最终 exit 1，全成功 exit 0，用法错误 exit 2；
-EOF 与 `.quit`/`.exit` 都正常退出并回滚未提交事务。普通文件路径（拒绝覆盖）、
-v0.1 目录（`LegacyFormat`）与第二进程占用（`DatabaseBusy`）均 exit 1。release
-逐字转录见 [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 13 节。
+**多行 / 分号规则（两入口同一套规则、两份实现）**：条目逐行累积，只在字符串字面量
+（`'…'`，`''` 是转义引号、可跨行）与 `--` 注释**之外**的顶层 `;` 处结束执行
+（与内核 tokenizer `src/v1/parser.rs` 同规则；判定函数
+`src/cli/v1.rs::statement_terminator` / `src/cli/shell.rs::next_statement_terminator`）。
+值内的 `;` 不截断条目（实测 `INSERT INTO notes VALUES (1, 'line one;\nline two');`
+跨三行一次录入、一次插入）；续行提示 `   ...> `，续行按原样入缓冲（多行 TEXT 值里的
+空行与缩进保真）；`SELECT 1; -- done` 的尾随注释不会挂起条目；裸 `;` 是 no-op；
+EOF 时未完成的条目（未闭合字面量）丢弃且不报错（实测 exit 0、表内 0 行）。
 
-上面两个入口目前是**两份**行循环实现（`src/cli/v1.rs::interactive` 与
-`src/cli/shell.rs::read_eval_loop`），点命令集合、提示符条件与「语句报错后的退出码」
-逐项不同（第 12 节 exit 0、第 13 节 exit 1）；将其去重为同一循环属
-`spec/v1/api.md` §3 契约变更，**尚待协调者确认**，当前代码零改动，差异实测与
-附录草案见 [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 14 节与
-[docs/progress.md](docs/progress.md) 第 1.14 节。
+**退出码约定（实测）**：`0` 全部成功——含 EOF / `.quit` / `.exit`，且未提交事务在退出时
+回滚（实测 `BEGIN;` + `INSERT` 后 EOF，重开 `SELECT COUNT(id)` 为 0，两个入口一致）；
+`1` 任一语句或点命令报错（**只有 `geekdb shell`**：`error:` + `note:` 打到 stderr 后会话
+继续、进程最终 exit 1；`geekdb v1 -i` 同样继续但 exit 0），以及打开/恢复失败
+（普通文件、v0.1 目录、锁占用、非法 `--config` 值）；`2` 用法错误（缺 `<data_dir>`、
+未知选项、`--config` 未知键、`--explain` 与 `-c/--file/-i` 冲突）。
 
-真实 tty 自动进入（`script` 伪终端验证）、多行 TEXT 值与 `--` 注释内 `;` 的条目
-判定等全部断言见 `tests/v1_shell.rs`（15 例子进程，其中 8 例覆盖独立 `shell` 入口；
-`src/cli/shell.rs` 5 例单测 + `src/cli/v1.rs` 3 例词法单测，`cargo test --bin geekdb`）；
-`tests/cli.rs`（v0.1）21 例不受影响。
+真实终端用 `script -qec … /dev/null` 伪终端核对（两条均 exit 0）：`geekdb shell`
+显示横幅 + `geekdb> ` + 续行 `   ...> `；`geekdb v1 <不存在的目录>` 无输入源时自动进入
+shell（出现提示符，不是 exit 2 用法错误）并直接建出 `data.gdb`/`geekdb.lock`/`wal`。
+
+**R17 限制清单（如实）**：
+
+1. **没有行编辑、没有历史、没有补全**：输入是 `BufRead::read_line`，方向键 / Tab /
+   Ctrl-R 的原始转义字节会当作语句内容——实测
+   `printf 'SELECT\x1b[C 1;\n.quit\n' | $BIN shell $D/esc` 报
+   `syntax error: illegal character: '\u{1b}'`（exit 1）。
+2. **没有交互参数绑定**：`?` 占位符实测报
+   `error: statement: parameter count mismatch: expected 1, found 0`（两个 shell 入口与
+   `-c` 批式路径同样），`prepare`/`bind` 只在 Rust API 侧（第 1.5 节）。
+3. **单会话**：每个 shell 进程只有一个 `Database` + 一个 `Session`
+   （`src/cli/shell.rs::run`、`src/cli/v1.rs::run`），会话内不能再开会话、没有
+   `.sessions` 之类的点命令；同目录第二进程被 `geekdb.lock` 拒绝（实测 exit 1）。
+   多会话/多线程并发请走库 API（第 3 节）。
+4. **TTY 外观只有人工验证**：横幅与提示符分支只在 `script` 伪终端下人工核对并记录
+   转录；`tests/v1_shell.rs` 的 15 例全部走管道（CI 无 pty），**真机终端
+   （各 TERM、窗口 resize、Ctrl-C/SIGINT）未验证**。
+5. **`.tables` / `Database::table_names()` 不参与闩与快照**：实测显式事务内尚未提交的
+   `CREATE TABLE` 会立刻出现在 `.tables` 里、`ROLLBACK` 后消失；库侧探针同样观测到
+   事务期间 `table_names()` 含未提交表而另一会话的 SQL 读取因持锁写者报
+   `lock timeout: bounded wait exceeded`（[docs/v1/api-examples.md](docs/v1/api-examples.md)
+   第 15 节）。因此 `.tables` 不是隔离一致性读取，且只列表名（索引不出现）。
+6. **两份循环未去重，且 `spec/v1/api.md` 一字未改**：上述差异（点命令集合、提示符
+   条件、一行多语句、报错后的退出码）是当前实现的事实。把两入口统一为同一循环属
+   `spec/v1/api.md` §3 的契约变更，而 `grep -rn "协调者" --include="*.md" .` 与提交
+   `aef1274` 的说明都显示**没有任何批准记录**（只有
+   [docs/progress.md](docs/progress.md) 第 1.12.1 / 1.14.3 的**待批附录草案**）；
+   按派单「仅按协调者已确认结果落文字」，已确认集合为空 → 本任务**未改动 `spec/`**
+   （`git diff --name-only -- spec/` 为空），现状只写进用户文档：本节、第 6.5 节、
+   [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 14 / 15 节、
+   [docs/v1/api-examples.md](docs/v1/api-examples.md) 第 15 节、
+   [docs/v1/spec-matrix.md](docs/v1/spec-matrix.md) 第 20 节。
+7. **R17 没有独立 QA 入口**：`spec/v1/acceptance-map.md` 无 R17 行（冻结名单只有
+   R01–R16，本任务未改动），现有断言全部是实现岗自测：`tests/v1_shell.rs` 15 例
+   子进程 + `src/cli/shell.rs` 5 例 + `src/cli/v1.rs` 3 例词法单测（`cargo test --bin geekdb`）。
+   `tests/cli.rs`（v0.1）21 例不受影响。第 6.5 节是本任务的复跑记录，**不等于验收**。
 
 ### 1.3 v0.1 → v1 迁移（本轮实跑，往返一致）
 
@@ -350,6 +409,14 @@ wal_checkpoint_threshold_bytes=67108864`）。
   的失效引用已由子任务 3 从 api-examples 删除（`examples/` 实际只有
   `orders_inventory.rs` 与薄壳别名 `order_inventory.rs`）。**仍缺**的是
   `v1_cli`/`v1_release` 等 13 个冻结 QA 目标与 `src/bin/v1_load.rs`（第 2、8 节）。
+- **R17 交互式 shell 的能力边界（本轮实测）**：两个入口都是**行编辑无关**的
+  `read_line` 循环——无行编辑 / 无历史 / 无补全（转义字节按原文进入语句）、
+  无交互参数绑定（`?` 报 `parameter count mismatch`）、单进程单会话（第二进程
+  `DatabaseBusy`）、`.tables` 不参与闩与快照（事务内未提交 DDL 立即可见）；
+  真机终端外观（TERM / resize / Ctrl-C）**未验证**，只有 `script` 伪终端人工核对。
+  逐条与触发条件见第 1.2 节「R17 限制清单」与
+  [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 15 节；R17 不在冻结验收名单内，
+  无独立 QA 入口 → 状态未验证。
 - **完整测试矩阵未在本轮运行**：dev profile 下重负载验收目标耗时很长（已提交记录
   `cargo test --test v1_storage_acceptance --features failpoints` 实测 2641 s，
   [docs/final-validation.md](docs/final-validation.md) 第 11.5 节）；按
@@ -438,6 +505,57 @@ cargo test --test v1_release --test v1_cli   # R16 字面命令，exit 101
 `src/bin/`（含冻结名单要求的 `v1_load.rs`）不存在。CLI/迁移/样例冒烟见第 1 节
 （各条 exit 0；跨版本缺陷复测见第 4.4 节）。
 
+### 6.5 R17 交互式 shell（本任务于 HEAD `10f4ff9` 实跑，2026-12-04）
+
+环境：Linux x86_64（内核 `6.14.0-37-generic`）、rustc / cargo 1.100.1、28 逻辑 CPU；
+`cargo build --release` → exit 0，`target/release/geekdb` 1,986,048 字节。
+下列命令均在仓库外临时目录执行（逐字转写 `/tmp/opencode/r17-docs-8d0bae643977/verify.log`，
+不进 Git），`BIN=./target/release/geekdb`：
+
+```sh
+# 回归入口（均为实现岗自测，**不是**独立 QA）
+cargo test --test v1_shell      # exit 0，15 passed / 0 failed（0.08 s）
+cargo test --bin geekdb         # exit 0，8 passed（src/cli/shell.rs 5 + src/cli/v1.rs 3 词法单测）
+cargo test --test cli           # exit 0，21 passed（v0.1 历史回归无退化）
+cargo test --test v1_public_api # exit 0，35 passed（含 2 例 table_names；第 6.2 节的 33 是历史基线）
+
+# 行为实测（每行标注对应 docs/v1/quickstart.md 第 15.7 节的 step 编号；
+# 命令形态取自本轮真实调用，省略号“…”处是省掉的 SQL/点命令，完整行见
+# verify.log 与 15.4 / 15.7）
+printf '.quit\n' | $BIN shell $D/a/nested/db       # step 1 exit 0：不存在的多级目录直建（data.gdb 12,288 B / wal-000001.log 16,480 B / geekdb.lock 0 B）
+printf '.quit\n' | $BIN v1 $D/v1auto -i            # step 2 exit 0：同上，且管道模式仍打印 geekdb> 提示符
+printf '.quit\n' | $BIN shell $D/afile             # step 3 exit 1：普通文件拒开、拒覆盖（md5 前后一致）；同输入 $BIN v1 $D/afile -i 也 exit 1，但文案是 I/O error: File exists
+printf '.quit\n' | $BIN shell $D/legacy            # step 4 exit 1：legacy v0.1 format（geekdb.wal 字节不变，目录多出 0 字节 geekdb.lock）
+printf '.quit\n' | $BIN shell $D/busydb            # step 5 exit 1：第二进程持锁 → database busy（$BIN v1 … -i 同样 exit 1）
+printf '.help\n.read %s/load.sql\n.tables\n' "$D" | $BIN shell $D/dotdb   # step 6 exit 0：仅此入口支持 .read
+printf '.stats\n.checkpoint\n.read %s/load.sql\n.quit\n' "$D" | $BIN shell $D/dotcross  # step 8 exit 1：此入口不认 .stats / .checkpoint
+printf '.read %s/load.sql\n.quit\n' "$D" | $BIN v1 $D/v1cross -i          # step 8 exit 0：此入口不认 .read，但报错不改变终态
+printf "INSERT INTO notes VALUES (1, 'line one;\nline two');\n…\n" | $BIN shell $D/semi   # step 9 exit 0：值内 ; 与 -- 注释内 ; 不结束条目
+printf 'SELECT 1; SELECT 2;\n.quit\n' | $BIN shell $D/multi   # step 10 exit 1：一行多语句逐条执行（2 条错误）
+printf 'SELECT 1; SELECT 2;\n.quit\n' | $BIN v1 $D/multi2 -i  # step 10 exit 0：整行作一条提交（1 条错误）
+printf 'CREATE TABLE keep (…);\nSELECT * FROM nope;\nINSERT INTO keep VALUES (1);\n.quit\n' | $BIN shell $D/err   # step 12 exit 1：报错后会话继续（INSERT 仍生效）
+printf 'CREATE TABLE keep2 (…);\nSELECT * FROM nope;\n.quit\n' | $BIN v1 $D/err2 -i  # step 12 exit 0：同样报错，但该入口不置 1
+printf 'BEGIN;\nINSERT INTO keep VALUES (99);\n' | $BIN shell $D/err    # step 13 exit 0：EOF 回滚未提交事务（重开 COUNT(id) 仍是已提交的 1 行）
+printf 'BEGIN;\nINSERT INTO k VALUES (5);\n' | $BIN v1 $D/vv -i         # exit 0：同口径（重开 SELECT COUNT(id) FROM k = 0，本轮复验）
+$BIN shell                                            # step 15 exit 2：缺 <data_dir>
+$BIN v1                                               # step 15 exit 2：缺目录
+printf '.quit\n' | $BIN v1 $D/exp --explain "SELECT 1" -i   # step 15 exit 2：--explain 与 -i 冲突
+printf '.quit\n' | $BIN shell $D/cfgk --config bogus=1       # step 15 exit 2：未知 --config 键
+printf '.quit\n' | $BIN shell $D/cfgv --config buffer_pool_bytes=1024  # step 15 exit 1：取值非法，且 ls -d $D/cfg* | wc -l = 0（不建目录）
+printf 'SELECT\x1b[C 1;\n.quit\n' | $BIN shell $D/esc       # step 17 exit 1：无行编辑（转义字节按非法字符）
+printf 'SELECT id FROM q WHERE id = ?;\n.quit\n' | $BIN shell $D/quote  # step 18 exit 1：无交互参数绑定
+printf 'CREATE TABLE tty1 (id BIGINT PRIMARY KEY);\n…\n.quit\n' | script -qec "$BIN shell $D/tty1" /dev/null   # step 19 exit 0：伪终端有横幅 + geekdb> + `   ...> `
+printf 'CREATE TABLE tty2 (id BIGINT PRIMARY KEY);\n…\n.quit\n' | script -qec "$BIN v1 $D/tty2" /dev/null      # step 20 exit 0：TTY 无输入源自动进入 shell（仅提示符、无横幅）
+```
+
+结论：第 1.2 节表格与限制清单的每条行为都是本轮实跑所得，无推断项。
+仍存的两项已知现状（本轮不改代码）：真机终端（各 TERM / resize / Ctrl-C）
+**未验证**；`geekdb v1 <普通文件> -i` 的报错文本不够精确（只报
+`I/O error: File exists (os error 17)`，`geekdb shell` 则明确拒覆盖）。
+R17 无独立 QA 入口 → 状态仍为未验证，第 6.4 节的冻结入口缺口不因此改变。
+库侧 `Database::table_names()` 与 `.tables` 的事务内可见性探针见
+[docs/v1/api-examples.md](docs/v1/api-examples.md) 第 15 节。
+
 ## 7. 文档索引（按时效标注）
 
 | 文件 | 内容 | 时效 |
@@ -447,14 +565,14 @@ cargo test --test v1_release --test v1_cli   # R16 字面命令，exit 101
 | [spec/v1/](spec/v1/) | 冻结架构契约 + [acceptance-map.md](spec/v1/acceptance-map.md)（状态列全「未验证」）+ [independent-acceptance.md](spec/v1/independent-acceptance.md) | 现行（冻结） |
 | [docs/v1/perf-baseline.md](docs/v1/perf-baseline.md) | R15 release 实测记录（机器/SHA/p50/p95/吞吐/RSS/字节）+ R01/R02/R03 硬门槛 | 测量记录（子任务 6 本轮 `9b383a7`，第 1–6 节；历史 `cbde6d8`/`f295040`/`1dc529f` 第 7 节），非验收标记 |
 | [docs/final-validation.md](docs/final-validation.md) | v0.1 最终规定验证（第 1–9 节）+ v1 存储/恢复冻结命令多轮重跑（第 10–13 节） | 逐节标注基线 |
-| [docs/progress.md](docs/progress.md) | v1 轮进度与逐条实测（第一部分）+ v0.1 历史（第二部分） | **混合时效**：第一部分头部基线 `56dc809` 是历史记录；第 1.7 节（R01 入口偏差）、**第 1.11 节（子任务 7 最终文档验收与命令复现）** 为后补。当前状态以本 README 与第 1.11 节为准 |
+| [docs/progress.md](docs/progress.md) | v1 轮进度与逐条实测（第一部分）+ v0.1 历史（第二部分） | **混合时效**：第一部分头部基线 `56dc809` 是历史记录；第 1.7 节（R01 入口偏差）、**第 1.11 节（子任务 7 最终文档验收与命令复现）**、**第 1.15 节（R17 shell 文档与复跑）** 为后补。当前状态以本 README 与第 1.15 节为准 |
 | [docs/v1-storage.md](docs/v1-storage.md) | v1 存储层导读（M1 基线 `53760ed` 历史）+ 第 11 节 R01 入口偏差登记（`1e6c58f`） | 历史 + 偏差登记 |
 | [docs/v1-storage-core-qa.md](docs/v1-storage-core-qa.md) | M1 组件组合独立 QA（含 F-1 缺陷证据，修复 `123fb06`） | 历史 |
-| [docs/v1/spec-matrix.md](docs/v1/spec-matrix.md) | R01–R16 真实入口/证据/缺口/状态矩阵 + §18 入口偏差登记 | 子任务 2 补建（`1ca9d14`），子任务 7 统一口径；状态全「未验证」 |
-| [docs/v1/quickstart.md](docs/v1/quickstart.md) | v1 CLI 快速上手（构建/目录/事务/索引/检查点/迁移/备份/配置） | 子任务 3 修订（`1340fa4`），命令本轮可复现；备份链接指向 backup-recovery.md |
-| [docs/v1/api-examples.md](docs/v1/api-examples.md) | v1 公开 API 可编译示例与错误分类 | 子任务 3 修订（`1340fa4`）；失效的 alias_relations/sql_cli_demo 引用已删除 |
+| [docs/v1/spec-matrix.md](docs/v1/spec-matrix.md) | R01–R16 真实入口/证据/缺口/状态矩阵 + §18 入口偏差登记 + **§20 R17（轮内新增需求，不在冻结名单）** | 子任务 2 补建（`1ca9d14`），子任务 7 统一口径；R01–R16 状态全「未验证」，R17 见 §20 |
+| [docs/v1/quickstart.md](docs/v1/quickstart.md) | v1 CLI 快速上手（构建/目录/事务/索引/检查点/迁移/备份/配置）；第 12–13 节两个 R17 shell 入口逐字转录、第 14 节差异实测（待裁决）、**第 15 节 R17 shell 参考（入口/点命令/分号规则/退出码/目录语义/限制清单/验证记录）** | 子任务 3 修订（`1340fa4`），命令本轮可复现；shell 章节 2026-12-04 复跑（HEAD `10f4ff9`） |
+| [docs/v1/api-examples.md](docs/v1/api-examples.md) | v1 公开 API 可编译示例与错误分类；**第 15 节 `Database::table_names()`（R17）** | 子任务 3 修订（`1340fa4`）；失效的 alias_relations/sql_cli_demo 引用已删除；第 15 节 2026-12-04 探针实测 |
 | [docs/v1/format-and-migration.md](docs/v1/format-and-migration.md) | 格式版本 ↔ 实现 ↔ 实测字节对照、迁移政策 | 子任务 4 修订（`761c31a`），字节/迁移本轮可复现 |
-| [docs/v1/isolation-and-limits.md](docs/v1/isolation-and-limits.md) | 隔离声明、会话模型、单进程独占、配置与 SQL 边界 | 子任务 5 修订（`9b383a7`），探针/CLI 本轮可复现 |
+| [docs/v1/isolation-and-limits.md](docs/v1/isolation-and-limits.md) | 隔离声明、会话模型、单进程独占、配置与 SQL 边界 | 子任务 5 修订（`9b383a7`），探针/CLI 本轮可复现；§8 补 R17 shell 会话边界（2026-12-04） |
 | [docs/v1/backup-recovery.md](docs/v1/backup-recovery.md) | 备份恢复流程、完整性边界（只拷 data.gdb 丢提交警告）、崩溃边界 | 子任务 5 补建并实测（`9b383a7`），本轮可复现 |
 | [docs/quickstart.md](docs/quickstart.md) | v0.1 legacy CLI 快速上手 | v0.1 历史 |
 | [docs/release-v0.1.md](docs/release-v0.1.md) | v0.1 版本说明与限制实测（内存/日志增长/提交结果未知） | v0.1 历史 |
@@ -481,5 +599,14 @@ cargo test --test v1_release --test v1_cli   # R16 字面命令，exit 101
    `Cargo.toml` 未改动（与 `a502bad` 逐字节一致）。子任务 1–6 已依次修订
    README/spec-matrix/quickstart/api-examples/format-and-migration/
    isolation-and-limits/backup-recovery/perf-baseline。**R01–R16 未验收**。
+5. **R17（轮内新增）待裁决项**：（a）`spec/v1/api.md` §1/§3 的 shell 与
+   `Database::table_names()` 附录**未落稿**——派单口径是「仅按协调者已确认结果落文字」，
+   而核对结果是**没有任何批准记录**（草案仍在
+   [docs/progress.md](docs/progress.md) 第 1.12.1 / 1.14.3），故 `spec/` 一字未改；
+   是否批准附录、或派实现任务去重 `src/cli/v1.rs::interactive` 与
+   `src/cli/shell.rs::read_eval_loop`，由协调者决定；（b）R17 本身是否入册
+   `spec/PRODUCT_REQUIREMENTS_V1.md` / `spec/v1/acceptance-map.md`，以及独立 QA
+   入口（现只有实现岗自测 `tests/v1_shell.rs`）由协调者/控制器安排；（c）本任务
+   未改 `src/`、`tests/`、R01–R16 与冻结验收名单，也不得由本任务标记验收。
 
 采用 MIT 许可证（见 `LICENSE`）。团队监控控制台由独立私有仓库管理。

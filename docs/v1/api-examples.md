@@ -7,6 +7,10 @@
   （`v1_api`/`v1_cli` exit 101）已重跑确认，见 [progress.md](../progress.md) 第 1.11 节。
   本文 SNIP/RL 探针输出为子任务 3 实测；其锁超时/资源上限结论另由子任务 7 实跑的
   `v1_concurrency_acceptance`（16 passed）与 isolation-and-limits 探针佐证。
+- 第 15 节（R17 追加的 `Database::table_names()`）于 **2026-12-04 在 HEAD `10f4ff9`**
+  用同类一次性探针实跑（`/tmp/opencode/r17-docs-8d0bae643977/apiprobe`，path 依赖本仓库，
+  `cargo run --release --bin apiprobe` / `--bin latchprobe` 均 exit 0），输出逐字贴在
+  第 15 节；第 0–14 节未改动。
 - **本文代码片段都于 2026-12-03 在仓库外的一次性探针程序里编译并运行过**
   （`/tmp/opencode/docverify-e6b2cdf97e08/apiprobe`，path 依赖本仓库，
   `cargo run --release --bin apiprobe` 退出码 0；片段被包进探针的 main 流程，
@@ -434,3 +438,82 @@ between threads safely``）。一个 session 同一时刻只有一个活动游�
 探针与原始转录在仓库外 `/tmp/opencode/docverify-e6b2cdf97e08/`，不进 Git。
 R01–R16 的最终验收状态以 [spec-matrix.md](spec-matrix.md) 与
 `spec/v1/acceptance-map.md` 为准。
+
+## 15. `Database::table_names()`（R17 追加的公开 API，2026-12-04 探针实测）
+
+第 0–14 节写于 R17 之前，未覆盖这个方法；本节按同一口径补一节。实现
+`src/v1/mod.rs:144`（文档注释 `src/v1/mod.rs:138-143`），签名：
+
+```rust
+pub fn table_names(&self) -> Result<Vec<String>>   // Vec<String>，字典序，只列表名
+```
+
+口径（本轮实测，不引入推测）：
+
+- 返回**字典序**表名 `Vec<String>`；空库（含刚直建出来的缺失目录）返回 `Vec::new()`。
+- **只列表名**：`CREATE INDEX beta_i ON beta(id)` 之后仍只有 `["alpha", "beta"]`，
+  索引名不出现；`DROP TABLE beta` 后消失，重开进程结果一致（持久化在 catalog 里）。
+- 只持 `shared.catalog` 锁，**不参与 DB 闩、不产生快照**：显式事务内**尚未提交**的
+  `CREATE TABLE` 会立即出现在返回值里，`ROLLBACK` 后又消失。同线程/跨线程都可调用
+  （`Session` 本身 `!Sync`，见第 12 节；`Database` 是 `Send`，方法只取互斥锁）。
+- 因此它适合 CLI `.tables`（`src/cli/shell.rs`、`src/cli/v1.rs` 都走这个方法）与
+  "看目录里有什么表"，**不适合**当作隔离一致性检查；要确认已提交可见性请重开进程
+  或先 `checkpoint`（本文第 8 节 / [quickstart.md](quickstart.md) 第 5 节）。
+
+探针（仓库外临时 crate `/tmp/opencode/r17-docs-8d0bae643977/apiprobe`，`path` 依赖本仓库，
+`cargo run --release --bin apiprobe -- $D/probe-db` → exit 0，逐字输出；探针不进 Git）：
+
+```rust
+let db = Database::open(&dir)?;                     // 缺失目录 → 直接创建（R17）
+println!("empty: {:?}", db.table_names()?);
+let mut s = db.session()?;
+s.execute("CREATE TABLE beta (id BIGINT PRIMARY KEY)")?;
+s.execute("CREATE TABLE alpha (id BIGINT PRIMARY KEY)")?;
+s.execute("CREATE INDEX beta_i ON beta(id)")?;
+println!("after ddl: {:?}", db.table_names()?);
+let mut s2 = db.session()?;
+s2.execute("BEGIN")?;
+s2.execute("CREATE TABLE gamma (id BIGINT PRIMARY KEY)")?;
+println!("inside open txn (other session): {:?}", db.table_names()?);
+s2.execute("ROLLBACK")?;
+println!("after rollback: {:?}", db.table_names()?);
+s.execute("DROP TABLE beta")?;
+println!("after drop: {:?}", db.table_names()?);
+drop((s2, s, db));
+let db2 = Database::open(&dir)?;
+println!("reopened: {:?}", db2.table_names()?);
+```
+
+```text
+empty: []
+after ddl: ["alpha", "beta"]
+inside open txn (other session): ["alpha", "beta", "gamma"]
+after rollback: ["alpha", "beta"]
+after drop: ["alpha"]
+reopened: ["alpha"]
+dir entries: ["geekdb.lock", "wal", "data.gdb"]
+```
+
+最后一行同时是 R17 的目录语义证据：一次 `Database::open(不存在的目录)` 之后，
+目录里出现 `data.gdb` + `wal/` + `geekdb.lock`（数据库是目录，不是单文件）。
+
+同一事务窗口内的对照探针（同 crate 的 `src/bin/latchprobe.rs`，`Config.lock_timeout = 200 ms`，
+`cargo run --release --bin latchprobe -- $D/latch-db` → exit 0）证明"闩仍然生效、只是 `table_names()` 不等闩"：
+
+```text
+table_names during open txn: ["base", "pending"]
+other session SQL read: Some("lock timeout: bounded wait exceeded")
+table_names after rollback: ["base"]
+```
+
+CLI 侧同口径实测（`geekdb shell`，exit 0）：`BEGIN;` + `CREATE TABLE pending_t(…)` 后
+`.tables` 输出 `committed_t` 与 `pending_t`，`ROLLBACK;` 后只剩 `committed_t`
+（[quickstart.md](quickstart.md) 第 15.6 节）。
+
+测试与状态：`cargo test --test v1_public_api` 本轮 35 passed（含
+`table_names_starts_empty_on_a_missing_directory_and_tracks_ddl` 与
+`table_names_is_visible_from_other_threads_and_consistent_with_sql` 两例）、
+`cargo test --test v1_shell` 15 passed（`.tables` 端到端）。两例均是实现岗自测，
+**没有独立 QA 入口**；该方法的公开契约**尚未进入 `spec/v1/api.md` §1**——§1 附录目前
+只是待批草案（[progress.md](../progress.md) 第 1.12.1 节），冻结契约文件未被本任务改动
+（`git diff --name-only -- spec/` 为空，见第 1.15.1 节）。
