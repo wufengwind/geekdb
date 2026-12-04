@@ -17,8 +17,9 @@
 //!   cargo test --release --test product_acceptance --features failpoints -- --test-threads=1
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use geekdb::{DbError, Value};
 use geekdb::v1::{Config, Database};
@@ -921,4 +922,227 @@ fn req_r16_release_migration_backup_and_format() {
     backup_and_restore();
     format_and_wal_version_rejection();
     cli_round_trip();
+}
+
+// ---------------------------------------------------------------------------
+// R17 - a missing path is created directly and opens a sqlite-style shell
+// ---------------------------------------------------------------------------
+
+fn run_cli_with_stdin(args: &[&str], stdin_text: &str, cwd: &Path) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_geekdb"))
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("R17: cannot spawn geekdb {args:?}: {error}"));
+    {
+        let mut pipe = child.stdin.take().expect("R17: piped stdin");
+        pipe.write_all(stdin_text.as_bytes())
+            .expect("R17: write scripted shell input");
+    }
+    child
+        .wait_with_output()
+        .unwrap_or_else(|error| panic!("R17: cannot wait for geekdb {args:?}: {error}"))
+}
+
+fn shell_quote(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\\''"))
+}
+
+/// Run the binary under a real pseudo-terminal via `script(1)`. This is the
+/// only way to exercise the automatic shell start (stdin is a TTY and no
+/// `-c`/`--file` input source was given); a pipe would take the frozen batch
+/// path instead.
+fn run_cli_under_pty(args: &[&str], stdin_text: &str, cwd: &Path) -> Output {
+    let mut command_line = shell_quote(env!("CARGO_BIN_EXE_geekdb"));
+    for argument in args {
+        command_line.push(' ');
+        command_line.push_str(&shell_quote(argument));
+    }
+    let mut child = Command::new("script")
+        .current_dir(cwd)
+        .args(["-qec", &command_line, "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| {
+            panic!(
+                "R17: `script` is required to test the interactive TTY shell \
+                 (util-linux script): {error}"
+            )
+        });
+    {
+        let mut pipe = child.stdin.take().expect("R17: piped pty stdin");
+        pipe.write_all(stdin_text.as_bytes())
+            .expect("R17: write scripted pty input");
+    }
+    child
+        .wait_with_output()
+        .unwrap_or_else(|error| panic!("R17: cannot wait for script: {error}"))
+}
+
+fn assert_r17_layout(dir: &Path) {
+    assert!(
+        dir.is_dir(),
+        "R17: the missing database path was not created as a directory: {}",
+        dir.display()
+    );
+    assert!(
+        dir.join("data.gdb").is_file(),
+        "R17: missing data.gdb in {}",
+        dir.display()
+    );
+    assert!(
+        dir.join("wal").is_dir(),
+        "R17: missing wal/ in {}",
+        dir.display()
+    );
+}
+
+fn has_exact_line(text: &str, wanted: &str) -> bool {
+    text.lines().any(|line| line.trim() == wanted)
+}
+
+#[test]
+fn req_r17_missing_database_created_and_shell_session_persists() {
+    // Drive both real shell entries through a pipe (their sqlite-style loop is
+    // the same one a terminal uses): `geekdb shell DIR` and `geekdb v1 DIR -i`.
+    // The path below does not exist before the first command, and the first
+    // entry spans multiple lines and contains `;` inside a TEXT literal, so a
+    // naive line splitter would fail the INSERT.
+    let tree = TempTree::new("r17-missing");
+    let db_dir = tree.path().join("nested/brand/newdb");
+    let db_arg = db_dir.to_str().expect("R17 db path");
+    assert!(!db_dir.exists(), "R17 fixture path must not exist yet");
+
+    let create = run_cli_with_stdin(
+        &["shell", db_arg],
+        "CREATE TABLE items (\n\
+           id BIGINT PRIMARY KEY,\n\
+           name TEXT NOT NULL\n\
+         );\n\
+         INSERT INTO items VALUES (1, 'alpha;one'), (2, 'beta');\n\
+         SELECT id, name FROM items ORDER BY id;\n\
+         .tables\n\
+         .quit\n",
+        tree.path(),
+    );
+    let stdout = String::from_utf8_lossy(&create.stdout);
+    let stderr = String::from_utf8_lossy(&create.stderr);
+    assert!(
+        create.status.success(),
+        "R17: `geekdb shell` on a missing path failed: {stderr}"
+    );
+    assert_r17_layout(&db_dir);
+    assert!(
+        stdout.contains("table created") && stdout.contains("2 row(s) affected"),
+        "R17: shell did not execute the multi-line CREATE/INSERT: {stdout}"
+    );
+    assert!(
+        stdout.contains("(2 rows)")
+            && stdout.contains("alpha;one")
+            && stdout.contains("beta"),
+        "R17: shell did not execute the quoted-semicolon SELECT correctly: {stdout}"
+    );
+    assert!(
+        has_exact_line(&stdout, "items"),
+        "R17: .tables did not list the new table: {stdout}"
+    );
+
+    // A second process reopens the same path and sees the committed data: the
+    // missing path was created as a durable database, not a transient shell.
+    let reopen = run_cli_with_stdin(
+        &["shell", db_arg],
+        "SELECT id, name FROM items ORDER BY id;\n.tables\n.quit\n",
+        tree.path(),
+    );
+    let stdout = String::from_utf8_lossy(&reopen.stdout);
+    let stderr = String::from_utf8_lossy(&reopen.stderr);
+    assert!(
+        reopen.status.success(),
+        "R17: reopening the created database failed: {stderr}"
+    );
+    assert!(
+        stdout.contains("(2 rows)")
+            && stdout.contains("alpha;one")
+            && stdout.contains("beta")
+            && has_exact_line(&stdout, "items"),
+        "R17: committed rows/table did not survive the shell restart: {stdout}"
+    );
+
+    // The v1 subcommand's shell mode is the second documented R17 entry point.
+    let v1_shell = run_cli_with_stdin(
+        &["v1", db_arg, "-i"],
+        "SELECT name FROM items WHERE id = 1;\n.quit\n",
+        tree.path(),
+    );
+    let stdout = String::from_utf8_lossy(&v1_shell.stdout);
+    let stderr = String::from_utf8_lossy(&v1_shell.stderr);
+    assert!(
+        v1_shell.status.success(),
+        "R17: `geekdb v1 ... -i` failed on the created database: {stderr}"
+    );
+    assert!(
+        stdout.contains("geekdb> ") && stdout.contains("alpha;one"),
+        "R17: the v1 interactive entry did not run the statement: {stdout}"
+    );
+}
+
+#[test]
+fn req_r17_terminal_autostart_opens_interactive_shell() {
+    // R17's "pops up" behaviour is the automatic shell when stdin is a real
+    // terminal and no input source was given. A PTY is mandatory here: piping
+    // stdin intentionally keeps the historical batch-script contract.
+    let tree = TempTree::new("r17-tty");
+
+    let v1_dir = tree.path().join("tty/v1db");
+    let v1_arg = v1_dir.to_str().expect("R17 v1 tty path");
+    assert!(!v1_dir.exists(), "R17 v1 tty fixture path must not exist");
+    let auto = run_cli_under_pty(
+        &["v1", v1_arg],
+        "CREATE TABLE tty_probe (id BIGINT PRIMARY KEY);\n.tables\n.quit\n",
+        tree.path(),
+    );
+    let stdout = String::from_utf8_lossy(&auto.stdout);
+    let stderr = String::from_utf8_lossy(&auto.stderr);
+    assert!(
+        auto.status.success(),
+        "R17: the terminal `geekdb v1` shell failed: {stderr}"
+    );
+    assert_r17_layout(&v1_dir);
+    assert!(
+        stdout.contains("geekdb> ") && stdout.contains("table created"),
+        "R17: terminal auto-start printed no prompt or did not execute SQL: {stdout}"
+    );
+    assert!(
+        stdout.contains("geekdb> tty_probe"),
+        "R17: terminal .tables did not list the created table: {stdout}"
+    );
+
+    let standalone_dir = tree.path().join("tty/standalone");
+    let standalone_arg = standalone_dir.to_str().expect("R17 standalone tty path");
+    assert!(
+        !standalone_dir.exists(),
+        "R17 standalone tty fixture path must not exist"
+    );
+    let standalone = run_cli_under_pty(
+        &["shell", standalone_arg],
+        ".tables\n.quit\n",
+        tree.path(),
+    );
+    let stdout = String::from_utf8_lossy(&standalone.stdout);
+    let stderr = String::from_utf8_lossy(&standalone.stderr);
+    assert!(
+        standalone.status.success(),
+        "R17: the terminal `geekdb shell` failed: {stderr}"
+    );
+    assert_r17_layout(&standalone_dir);
+    assert!(
+        stdout.contains("GeekDB v1 interactive shell (R17)")
+            && stdout.contains("geekdb> "),
+        "R17: the standalone terminal shell printed no banner/prompt: {stdout}"
+    );
 }
