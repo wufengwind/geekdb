@@ -771,6 +771,118 @@ pub fn table_names(&self) -> Result<Vec<String>>;
 3. 独立 shell 仍是单进程调试入口：单进程独占 flock、无网络/跨进程多写者；完整
    产品验收状态仍以 `spec/v1/acceptance-map.md` 为准，本记录不是 R01–R16 验收。
 
+### 1.14 R17 派单核对：`geekdb v1` tty 分支接入「同一 shell 循环」（任务分支 `task/e42a61791d41`，2026-12-04，未获批 → 按派单取消实现）
+
+派单内容：把 `src/cli/v1.rs`「无输入源且 stdin 为终端」分支由
+`CliError::usage`（exit 2）改为调用任务 2（`src/cli/shell.rs`）的同一 shell 循环；
+`-c`/`--file`/`--explain`/管道 stdin/空 stdin no-op 的行为与退出码完全不变；同步
+`V1_USAGE`；起草 `spec/v1/api.md` §3 附录提交协调者确认；**仅在确认获批后实施**，
+「未获批则取消本任务，不影响任务 2 交付」。
+
+核对结论（两条，均在本工作区实测，见 1.14.4）：
+
+1. **派单前提已过时。** 该分支在 main 上（`ddfd222`，记录见 1.12）早已不是 usage
+   exit 2：`src/cli/v1.rs:147-153` 在 `inputs.is_empty() && explain.is_none() &&
+   !shell` 且 `io::stdin().is_terminal()` 时置 `opts.shell = true`，落到
+   `src/cli/v1.rs::interactive()`，正常退出 exit 0。伪终端实测（无输入源、stdin 为
+   tty）显示 `geekdb> ` 提示符、缺目录直接创建（`data.gdb`/`geekdb.lock`/`wal`）、
+   exit 0。`grep -n "CliError::usage" src/cli/v1.rs` 的 12 处命中全在参数解析阶段
+   （1.14.1），与 tty 分支无关。因此 R17「不存在的文件可直接创建 + 弹出类似 sqlite
+   的交互式 shell」在 tty 与 `-i/--shell` 两条路径上当前均已成立、且有用例覆盖。
+2. **派单剩下的增量只是「同一循环」这一条去重**，而它改变已文档化的 CLI 行为：
+   当前 `geekdb v1 -i/--shell`（`v1.rs::interactive`）与 `geekdb shell`
+   （`shell.rs::read_eval_loop`）是两份行循环实现，实测差异见 1.14.2（横幅、提示符
+   条件、一行多语句、点命令集合、语句报错后的退出码 0 → 1）。把 v1 的 tty 分支改接
+   到任务 2 的循环属于 `spec/v1/api.md` §3 冻结契约的用户可见变更，按 DEVELOPMENT_PLAN
+   交付规则 2 与 `spec/v1/README.md`「先经协调者确认并改契约，再改实现」必须**先获批**；
+   本工作区、`spec/`、`docs/` 与 git 历史中找不到任何批准记录（1.12.1 的
+   `Database::table_names` §1 附录草案同样仍标注「待协调者批准」）。
+
+**处置**：按派单「未获批则取消本任务」执行 —— `src/`、`spec/`、`tests/`
+**零改动**（`git diff --name-only main` 为空），任务 2 的 `geekdb shell` 交付与
+既有 15 例 `tests/v1_shell.rs` 用例不受影响；本节只留核对记录与 §3 附录草案
+（1.14.3）供协调者裁决。派单要求的 `tests/v1_shell.rs` 追加管道回归用例随实现一并
+延后（未动 tests/）；非 TTY 路径当前的不变性由既有
+`piped_stdin_without_shell_keeps_the_batch_contract`、
+`inputs_run_before_the_shell_and_explain_conflicts_exit_two` 与 1.14.4 的管道实测
+共同证明。
+
+#### 1.14.1 `src/cli/v1.rs` 现有 exit 2 分支（与 tty 分支无关）
+
+`-c/--command/--execute` 空 SQL、`-f/--file` 空路径、`--stats` 带值、
+`-i/--shell/--interactive` 带值、`--explain` 空 SQL、`--explain` 重复、未知选项、
+`<data_dir>` 含 `=`、空 `<data_dir>`、`<data_dir>` 重复、缺 `<data_dir>`、
+`--explain` 与 `-c`/`--file`/`-i`/stdin 冲突（`--explain cannot be combined`）。
+
+#### 1.14.2 两份循环的实测差异（release 二进制，同一输入，1.14.4 转录）
+
+| 观察点 | `geekdb v1 … -i/--shell`（`v1.rs::interactive`） | `geekdb shell`（`shell.rs::read_eval_loop`） |
+|---|---|---|
+| 横幅 | 无 | TTY 显示 `GeekDB v1 interactive shell (R17)`，管道不显示 |
+| 提示符 | 一律显示（管道也显示） | 仅 TTY 显示 |
+| 一行多个顶层 `;` | 整段作一条提交 → 1 条 `expected keyword FROM` | 逐条执行 → 2 条错误 |
+| 语句报错后的退出码 | 0（`V1_USAGE`：shell 会话报完错仍 exit 0） | 1（`CliError::reported(1)`） |
+| `.stats [on\|off]`、`.checkpoint` | 支持（`stats: off`、`checkpoint complete`） | `error: unknown dot command` |
+| `.read FILE` | `error: unknown dot command` | 支持（走 `Session::execute_script`） |
+| `Database::table_names` 出错 | `CliError::io` 中止会话并 exit 1 | 打印 `error:` 后继续，最终 exit 1 |
+| 条目完成判定 | `v1.rs::statement_terminator`（取**最后一个**顶层 `;`，1.12.4 词法版） | `shell.rs::next_statement_terminator`（取**第一个**顶层 `;` 后循环，同一词法规则但允许一行多语句） |
+| EOF 时未提交事务 | 依赖 `Session::drop` 回滚（`src/v1/session.rs:552-559`） | `read_eval_loop` 显式 `session.rollback()`（回滚失败计入 exit 1）；**净效果实测一致**：两边重开后 `COUNT(id)` 都是 0 |
+
+> 若协调者批准统一，取向建议（本次**不**实现）：以 `read_eval_loop` 为唯一循环，
+> 把「横幅/提示符开关、点命令集合、报错后退出码」作参数传入，使 v1 的 `-i/--shell`
+> 逐项保持 1.12/1.12.4 已验收的行为（含 `.stats`/`.checkpoint` 与 exit 0），否则会与
+> `docs/v1/quickstart.md` 第 12 节已记录的 exit 0 语义冲突。
+
+#### 1.14.3 `spec/v1/api.md` §3 附录草案（提交协调者确认，本任务未改 `spec/`）
+
+拟追加到 §3「CLI 与工具」末尾：
+
+```text
+- R17（交互式 shell）：`geekdb v1 <data_dir>` 无输入源且 stdin 为终端时直接进入
+  sqlite 风格 shell，`-i/--shell` 在管道上强制进入；`geekdb shell <data_dir>` 是
+  同一 shell 循环的独立入口。`<data_dir>` 缺失时由 `Database::open_with_config`
+  直接创建（已存在的普通文件先拒绝、不覆盖；v0.1 目录 `LegacyFormat`；第二进程
+  `DatabaseBusy`，均 exit 1）。
+- 循环语义（两入口一致）：条目在字符串字面量（`''` 转义）与 `--` 注释之外的顶层
+  `;` 处结束；顶层 `;` 之后的非注释文本按「一条语句」规则报语法错误；点命令
+  `.help`、`.tables`、`.read FILE`、`.stats [on|off]`、`.checkpoint`、
+  `.quit`/`.exit`；错误即时以 `error:` + 可选 `note:` 打到 stderr，会话继续。
+- 退出码：全部成功 0；任一语句/点命令报错 1；EOF/`.quit` 且无错误 0，未提交事务
+  回滚；用法错误 2。`-c`/`--file`/`--explain`/管道 stdin/空 stdin no-op 的既有行为
+  与退出码不变（`tests/v1_shell.rs` 有回归用例）。
+- 仅终端（`IsTerminal`）显示横幅与 `geekdb> `/`   ...> ` 提示符；管道输入无横幅
+  无提示符，语句、点命令与退出码一致。
+```
+
+若协调者取向「保留两份循环」，则附录只保留第 1 条第一句与第 4 条，并在 1.14.2
+表上注明差异为契约内容本身。
+
+#### 1.14.4 真实验证命令与结果（2026-12-04，Linux x86_64，rustc/cargo 1.100.1，本工作区）
+
+| 命令 | 退出码 | 结果 |
+| --- | --- | --- |
+| `cargo build` / `cargo build --release` | 0 / 0 | Finished，无新告警 |
+| `cargo test --test v1_shell`（派单定向验证） | 0 | 15 passed，0 failed（未增删用例） |
+| `cargo test --bin geekdb` | 0 | 8 passed（`cli::shell` 5 + `cli::v1` 词法 3） |
+| `cargo test --test cli`（v0.1 回归） | 0 | 21 passed，0 failed，断言未改 |
+| `cargo test --test v1_public_api` | 0 | 35 passed，0 failed |
+| `cargo check --all-targets` | 0 | 仅 `v1_storage_acceptance`/`v1_recovery` 既有告警 |
+| `T=$(mktemp -d); printf 'CREATE TABLE keep …;\n.quit\n' \| script -qec "./target/release/geekdb v1 $T/a" /dev/null`（stdin 为伪终端、无输入源） | 0 | 出现 `geekdb> `，`$T/a` 直接创建出 `data.gdb`/`geekdb.lock`/`wal`；语句报错后仍 exit 0，`.read` 报 unknown dot command，`.stats`/`.checkpoint` 可用 |
+| `./target/release/geekdb v1 $T/null </dev/null` | 0 | 无输出（空 stdin no-op 不变），目录直建 |
+| 同输入管道 `… geekdb v1 $T/b --shell` | 0 | 有提示符（非 TTY 也打印），一行多 `;` 只报 1 条语法错误 |
+| 同输入管道 `… geekdb shell $T/c` | 1 | 无提示符，一行多 `;` 报 2 条语法错误，`.stats` 为 unknown dot command |
+| `printf 'CREATE TABLE t (id BIGINT PRIMARY KEY);\n' \| … geekdb v1 $T/piped` | 0 | 输出 `table created`、无 `geekdb> `（非 TTY 批式路径不变） |
+| `git diff --name-only main` | 0 | 空（实现取消，仅本文档与 quickstart 第 14 节） |
+
+剩余限制（如实）：
+
+1. 「同一 shell 循环」仍未获批，本任务未提交任何代码改动；`V1_USAGE` 与
+   `docs/v1/quickstart.md` 第 12/13 节按现状描述，未改写。
+2. tty 分支在 CI 内无 pty 自动化（沿用 1.12.3 限制 1），本次仍以 `script` 伪终端
+   人工核对外观并如实记录，不等于真机终端验收。
+3. 1.12.1 的 api.md §1 `table_names` 附录草案与本节 §3 附录草案都还等协调者裁决；
+   批准前 `spec/v1/api.md` 与实现之间存在已声明的未批增量。
+
 ---
 
 ## 第二部分：v0.1 历史进度记录（原样保留）

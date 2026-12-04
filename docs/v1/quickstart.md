@@ -629,3 +629,43 @@ exit=1
 - 自动化断言：`cargo test --test v1_shell`（15 例，其中 8 例覆盖本独立入口）、
   `cargo test --bin geekdb`（8 例：本入口 5 + v1 词法 3）；v0.1 `tests/cli.rs` 21 例
   未改动并通过。
+
+## 14. `geekdb v1` 的 tty 分支与独立 shell 的关系（R17 核对，2026-12-04 本工作区实测）
+
+第 12 节（`geekdb v1 … -i/--shell`，`src/cli/v1.rs::interactive`）与第 13 节
+（`geekdb shell`，`src/cli/shell.rs::read_eval_loop`）目前是**两份**行循环实现。
+有派发要求把「无输入源且 stdin 为终端」分支从用法错误（exit 2）改为复用第 13 节的
+同一循环；核对结果是**该分支早已不是用法错误**（`src/cli/v1.rs:147-153` 置
+`opts.shell = true` 后进入 `interactive()`），R17 的两点在 tty 与管道上均已成立，
+所以剩下的差异只是「两份循环去重」。
+
+去重会改变已文档化的 CLI 行为，故属 `spec/v1/api.md` §3 的契约变更，须先经协调者
+确认（见 [docs/progress.md](../progress.md) 第 1.14 节，含 §3 附录草案）。当前未获批，
+因此**代码零改动**，本文只如实记录可观察差异（release 二进制，同一输入
+`CREATE TABLE keep (id BIGINT PRIMARY KEY);` / `THIS IS NOT SQL;` /
+`SELECT 1; SELECT 2;` / `.stats` / `.read /dev/null` / `.quit`）：
+
+| 观察点 | `geekdb v1 … -i/--shell` | `geekdb shell` |
+|---|---|---|
+| 提示符 | 一律显示（管道也显示） | 仅终端显示 |
+| 一行多个顶层 `;` | 整段作一条提交 → 1 条语法错误 | 逐条执行 → 2 条错误 |
+| 语句报错后退出码 | 0 | 1 |
+| `.stats` / `.checkpoint` | 支持 | unknown dot command |
+| `.read FILE` | unknown dot command | 支持 |
+
+验证命令与结果（2026-12-04，rustc/cargo 1.100.1，仓库外临时目录）：
+
+```sh
+cargo test --test v1_shell            # exit 0，15 passed（未增删用例）
+cargo test --bin geekdb               # exit 0，8 passed
+cargo test --test cli                 # exit 0，21 passed（v0.1 回归未动）
+T=$(mktemp -d)
+printf 'CREATE TABLE t (id BIGINT PRIMARY KEY);\n' | ./target/release/geekdb v1 $T/piped
+# exit 0，输出 table created，无 geekdb> —— 非 TTY 批式路径不变
+./target/release/geekdb v1 $T/null </dev/null
+# exit 0，无输出 —— 空 stdin 仍是 no-op（并直建目录）
+printf '.quit\n' | script -qec "./target/release/geekdb v1 $T/tty" /dev/null
+# stdin 是伪终端且无输入源：出现 geekdb> 提示符，$T/tty 直接创建出
+# data.gdb / geekdb.lock / wal，exit 0（不是 exit 2 用法错误）
+rm -rf $T
+```
