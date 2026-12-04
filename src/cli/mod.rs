@@ -1,20 +1,23 @@
 //! Shared command line plumbing for the `geekdb` binary.
 //!
-//! The binary exposes four entry points (`spec/v1/api.md` §3):
+//! The binary exposes five entry points (`spec/v1/api.md` §3):
 //!
 //! * no subcommand (default) — the v0.1 teaching prototype engine; this is the
 //!   frozen historical regression and its behaviour/exit codes are unchanged.
 //! * `geekdb v1 <data_dir> …` — debug entry point for the real v1 kernel.
+//! * `geekdb shell <data_dir> …` — standalone sqlite-style v1 shell (R17).
 //! * `geekdb migrate <v0_dir> <v1_dir>` — replay a v0.1 catalog into a new v1
 //!   database without touching the source directory.
 //! * `geekdb checkpoint <data_dir>` — open, run an explicit checkpoint, close
 //!   (the documented backup step).
 //!
-//! `legacy.rs` holds the v0.1 front end, `v1.rs` the v1 front end and
-//! `tools.rs` the migrate/checkpoint utilities. Output formatting (grid
-//! rendering, value rendering) and the error type are shared and live here.
+//! `legacy.rs` holds the v0.1 front end, `v1.rs` the v1 front end, `shell.rs`
+//! the standalone interactive shell and `tools.rs` the migrate/checkpoint
+//! utilities. Output formatting (grid rendering, value rendering) and the
+//! error type are shared and live here.
 
 pub mod legacy;
+pub mod shell;
 pub mod tools;
 pub mod v1;
 
@@ -48,6 +51,13 @@ impl CliError {
 
     pub fn usage(message: impl Into<String>) -> Self {
         CliError { code: 2, message: message.into(), note: None }
+    }
+
+    /// Exit with `code` without an extra stderr line. The failure has already
+    /// been reported where it happened (the shell prints each statement error
+    /// and then returns exit code 1).
+    pub fn reported(code: u8) -> Self {
+        CliError { code, message: String::new(), note: None }
     }
 }
 

@@ -321,7 +321,7 @@ fn semicolon_inside_literal_or_comment_does_not_split_the_entry() {
         "\n",
         "  b''');\n",
         "SELECT id, note FROM t; -- trailing; comment\n",
-        "SELECT id -- pick;\n",
+        "SELECT id, note -- pick;\n",
         "FROM t;\n",
         ".quit\n",
     );
@@ -441,4 +441,341 @@ fn piped_stdin_without_shell_keeps_the_batch_contract() {
         "",
     );
     assert_eq!(code, 1, "rejected script must not have created `good`: {stdout}");
+}
+
+// ---------------------------------------------------------------------------
+// `geekdb shell <data_dir>` — standalone R17 entry point (`src/cli/shell.rs`).
+// These cases pipe stdin, so the absence of prompts/banner is asserted too.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn standalone_shell_creates_missing_dir_and_persists_across_processes() {
+    let root = TempDir::new("standalone-create");
+    let db_dir = root.path().join("brand/new/nested");
+    assert!(!db_dir.exists());
+    let (code, stdout, stderr) = run_with_stdin(
+        &["shell", db_dir.to_str().unwrap(), "--stats"],
+        "CREATE TABLE probe (id BIGINT PRIMARY KEY, tag TEXT NOT NULL);\n\
+         INSERT INTO probe VALUES (1, 'first');\n",
+    );
+    assert_eq!(code, 0, "all statements succeeded; stderr: {stderr}");
+    assert_v1_layout(&db_dir);
+    assert!(
+        !stdout.contains("geekdb> ") && !stdout.contains("   ...> "),
+        "piped shell must not print prompts: {stdout}"
+    );
+    assert!(stdout.contains("table created"), "DDL ack missing: {stdout}");
+    assert!(stdout.contains("1 row(s) affected"), "INSERT ack missing: {stdout}");
+    assert!(stdout.contains("config: buffer_pool_bytes="), "--stats config missing: {stdout}");
+    assert!(stdout.contains("stats: pages_read="), "--stats trailer missing: {stdout}");
+
+    // A second process reopens the directory and sees the committed row and
+    // table; `.quit` exits 0.
+    let (code, stdout, stderr) = run_with_stdin(
+        &["shell", db_dir.to_str().unwrap()],
+        "SELECT id, tag FROM probe;\n.tables\n.quit\n",
+    );
+    assert_eq!(code, 0, "reopen failed: {stderr}");
+    assert!(
+        stdout.contains("(1 row)") && stdout.contains("| 1  | first |"),
+        "persisted row missing: {stdout}"
+    );
+    assert_eq!(
+        name_runs(&stdout, &["probe"]),
+        vec![vec!["probe".to_string()]],
+        ".tables after reopen must list probe: {stdout}"
+    );
+}
+
+#[test]
+fn standalone_shell_multiline_and_quoted_or_commented_semicolons() {
+    let root = TempDir::new("standalone-lexical");
+    let db_dir = root.path().join("lex");
+    // Multi-line DDL; a TEXT literal spanning lines with a ';' at the end of
+    // its first line, a blank line and an escaped quote; and a ';' inside a
+    // `--` comment in the middle of a SELECT.
+    let script = concat!(
+        "CREATE TABLE t (\n",
+        "  id BIGINT PRIMARY KEY,\n",
+        "  note TEXT\n",
+        ");\n",
+        "INSERT INTO t VALUES (1, 'a;\n",
+        "\n",
+        "  b''');\n",
+        "SELECT id, note -- pick;\n",
+        "FROM t;\n",
+        ".quit\n",
+    );
+    let (code, stdout, stderr) =
+        run_with_stdin(&["shell", db_dir.to_str().unwrap()], script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(
+        !stderr.contains("error:"),
+        "lexical completion split a valid statement: {stderr}"
+    );
+    assert_eq!(
+        stdout.matches("1 row(s) affected").count(),
+        1,
+        "the multi-line INSERT must run exactly once: {stdout}"
+    );
+    assert!(
+        stdout.contains("| a;\n\n  b' |"),
+        "multi-line TEXT value mangled: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("(1 row)").count(),
+        1,
+        "commented SELECT must execute once: {stdout}"
+    );
+    assert!(
+        !stdout.contains("geekdb> ") && !stdout.contains("   ...> "),
+        "piped shell must not print prompts: {stdout}"
+    );
+}
+
+#[test]
+fn standalone_shell_dot_commands_help_tables_read_and_exit() {
+    let root = TempDir::new("standalone-dots");
+    let db_dir = root.path().join("dots");
+    let script_path = root.path().join("load.sql");
+    fs::write(
+        &script_path,
+        "CREATE TABLE loaded (id BIGINT PRIMARY KEY);\n\
+         INSERT INTO loaded VALUES (7);\n\
+         SELECT id FROM loaded;\n",
+    )
+    .expect("write .read script");
+    let read_command = format!(".read {}\n", script_path.display());
+    let input = format!(
+        ".help\n\
+         .tables\n\
+         {read_command}\
+         .tables\n\
+         .exit\n"
+    );
+    let (code, stdout, stderr) =
+        run_with_stdin(&["shell", db_dir.to_str().unwrap()], &input);
+    assert_eq!(code, 0, "dot commands succeeded; stderr: {stderr}");
+    assert!(
+        stdout.contains(".read FILE") && stdout.contains(".quit / .exit"),
+        ".help text missing commands: {stdout}"
+    );
+    // `.read` goes through execute_script and renders every outcome.
+    assert!(stdout.contains("table created"), ".read DDL output missing: {stdout}");
+    assert!(stdout.contains("1 row(s) affected"), ".read INSERT output missing: {stdout}");
+    assert!(
+        stdout.contains("(1 row)") && stdout.contains("| 7  |"),
+        ".read SELECT output missing: {stdout}"
+    );
+    // The first `.tables` is empty, the second lists the table created by
+    // `.read`; `.exit` left the shell normally.
+    assert_eq!(
+        name_runs(&stdout, &["loaded"]),
+        vec![vec!["loaded".to_string()]],
+        ".tables mismatch: {stdout}"
+    );
+    // A missing .read file is reported but does not abort the shell; the run
+    // still exits 1 because a dot command failed.
+    let missing = root.path().join("missing.sql");
+    let input = format!(".read {}\n.tables\n.quit\n", missing.display());
+    let (code, stdout, stderr) =
+        run_with_stdin(&["shell", db_dir.to_str().unwrap()], &input);
+    assert_eq!(code, 1, "failed .read must exit 1; stderr: {stderr}");
+    assert!(
+        stderr.contains("error: .read: cannot read"),
+        "missing .read error absent: {stderr}"
+    );
+    assert!(
+        stdout.contains("loaded"),
+        "shell must continue after a failed .read: {stdout}"
+    );
+}
+
+#[test]
+fn standalone_shell_reports_statement_errors_and_exit_codes() {
+    let root = TempDir::new("standalone-errors");
+    let db_dir = root.path().join("errors");
+    let (code, stdout, stderr) = run_with_stdin(
+        &["shell", db_dir.to_str().unwrap()],
+        "CREATE TABLE keep (id BIGINT PRIMARY KEY);\n\
+         SELECT * FROM nope;\n\
+         INSERT INTO keep VALUES (1);\n\
+         .frobnicate\n",
+    );
+    assert_eq!(code, 1, "any failed statement/dot command means exit 1: {stderr}");
+    assert!(
+        stderr.contains("error: statement: unknown table: nope"),
+        "statement error missing: {stderr}"
+    );
+    assert!(
+        stderr.contains("note:"),
+        "statement error note missing: {stderr}"
+    );
+    assert!(
+        stderr.contains("unknown dot command: .frobnicate"),
+        "dot command error missing: {stderr}"
+    );
+    assert!(stdout.contains("table created"), "DDL before the error missing: {stdout}");
+    assert!(
+        stdout.contains("1 row(s) affected"),
+        "shell did not continue after the error: {stdout}"
+    );
+
+    // An all-success session exits 0 and sees the row inserted after the error.
+    let (code, stdout, stderr) = run_with_stdin(
+        &["shell", db_dir.to_str().unwrap()],
+        "SELECT id FROM keep;\n",
+    );
+    assert_eq!(code, 0, "successful session must exit 0: {stderr}");
+    assert!(
+        stdout.contains("(1 row)") && stdout.contains("| 1  |"),
+        "row inserted after the reported error is missing: {stdout}"
+    );
+
+    // Usage errors exit 2.
+    let (code, _, stderr) = run_null_stdin(&["shell"]);
+    assert_eq!(code, 2, "missing data_dir must be a usage error: {stderr}");
+    assert!(
+        stderr.contains("requires a <data_dir>"),
+        "missing data_dir message absent: {stderr}"
+    );
+    let (code, _, stderr) =
+        run_null_stdin(&["shell", db_dir.to_str().unwrap(), "--bogus"]);
+    assert_eq!(code, 2, "unknown option must be a usage error: {stderr}");
+    assert!(stderr.contains("unknown option"), "unknown option message absent: {stderr}");
+}
+
+#[test]
+fn standalone_shell_eof_rolls_back_an_uncommitted_transaction() {
+    let root = TempDir::new("standalone-eof");
+    let db_dir = root.path().join("eof");
+    // All three statements succeed, then EOF arrives before COMMIT.
+    let (code, stdout, stderr) = run_with_stdin(
+        &["shell", db_dir.to_str().unwrap()],
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, tag TEXT);\n\
+         BEGIN;\n\
+         INSERT INTO t VALUES (1, 'uncommitted');\n",
+    );
+    assert_eq!(code, 0, "EOF itself is a normal exit: {stderr}");
+    assert!(stdout.contains("transaction started"), "BEGIN ack missing: {stdout}");
+    assert!(stdout.contains("1 row(s) affected"), "INSERT ack missing: {stdout}");
+
+    // Reopen: the table is committed, the uncommitted row is gone.
+    let (code, stdout, stderr) = run_with_stdin(
+        &["shell", db_dir.to_str().unwrap()],
+        "SELECT id, tag FROM t;\n.tables\n.quit\n",
+    );
+    assert_eq!(code, 0, "reopen failed: {stderr}");
+    assert!(
+        stdout.contains("(0 rows)") && !stdout.contains("uncommitted"),
+        "uncommitted transaction was not rolled back: {stdout}"
+    );
+    assert_eq!(
+        name_runs(&stdout, &["t"]),
+        vec![vec!["t".to_string()]],
+        "committed DDL must survive the rollback: {stdout}"
+    );
+}
+
+#[test]
+fn standalone_shell_refuses_plain_files_legacy_dirs_and_busy_locks() {
+    let root = TempDir::new("standalone-refuse");
+
+    // 1. A plain file is rejected without being overwritten.
+    let plain = root.path().join("plain.db");
+    fs::write(&plain, b"do not overwrite me").expect("write plain file");
+    let (code, _, stderr) = run_null_stdin(&["shell", plain.to_str().unwrap()]);
+    assert_eq!(code, 1, "plain file must be refused: {stderr}");
+    assert!(
+        stderr.contains("not a directory") && stderr.contains("refusing to overwrite"),
+        "plain-file message missing: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&plain).expect("plain file still readable"),
+        b"do not overwrite me",
+        "plain file was modified"
+    );
+
+    // 2. A v0.1 directory (geekdb.wal, no data.gdb) is refused as legacy.
+    let legacy = root.path().join("legacy");
+    fs::create_dir_all(&legacy).expect("create legacy dir");
+    fs::write(legacy.join("geekdb.wal"), b"").expect("write legacy WAL");
+    let (code, _, stderr) = run_null_stdin(&["shell", legacy.to_str().unwrap()]);
+    assert_eq!(code, 1, "v0.1 directory must be refused: {stderr}");
+    assert!(
+        stderr.contains("legacy v0.1 format"),
+        "LegacyFormat message missing: {stderr}"
+    );
+    assert!(!legacy.join("data.gdb").exists(), "legacy dir must not become v1");
+
+    // 3. A second process is refused with DatabaseBusy while the test process
+    // holds the exclusive lock.
+    let busy = root.path().join("busy");
+    let held = geekdb::v1::Database::open(&busy).expect("hold v1 lock");
+    let (code, _, stderr) = run_null_stdin(&["shell", busy.to_str().unwrap()]);
+    assert_eq!(code, 1, "busy database must be refused: {stderr}");
+    assert!(
+        stderr.contains("database busy"),
+        "DatabaseBusy message missing: {stderr}"
+    );
+    drop(held);
+    let (code, _, stderr) = run_with_stdin(
+        &["shell", busy.to_str().unwrap()],
+        ".tables\n.quit\n",
+    );
+    assert_eq!(code, 0, "lock must be available after the holder closes: {stderr}");
+}
+
+#[test]
+fn standalone_shell_help_is_documented_in_both_usage_texts() {
+    // The shared `geekdb --help` and the v1 help append the shell entry.
+    for args in [&["--help"][..], &["v1", "--help"][..]] {
+        let (code, stdout, stderr) = run_null_stdin(args);
+        assert_eq!(code, 0, "help must exit 0 for {args:?}: {stderr}");
+        assert!(
+            stdout.contains("geekdb shell <data_dir>"),
+            "shell entry missing from {args:?} help: {stdout}"
+        );
+    }
+    // The shell's own help documents its options and dot commands.
+    let (code, stdout, stderr) = run_null_stdin(&["shell", "--help"]);
+    assert_eq!(code, 0, "shell --help must exit 0: {stderr}");
+    for expected in ["Usage:", "--config", "--stats", ".read FILE", ".tables", "Exit codes:"] {
+        assert!(
+            stdout.contains(expected),
+            "shell --help must document {expected:?}: {stdout}"
+        );
+    }
+    // Unknown subcommands point at the new entry.
+    let (code, _, stderr) = run_null_stdin(&["nonesuch"]);
+    assert_eq!(code, 2, "unknown subcommand must exit 2: {stderr}");
+    assert!(
+        stderr.contains("expected v1, shell"),
+        "unknown subcommand hint missing shell: {stderr}"
+    );
+}
+
+#[test]
+fn standalone_shell_executes_several_statements_on_one_line() {
+    let root = TempDir::new("standalone-one-line");
+    let db_dir = root.path().join("one-line");
+    // sqlite3 executes each top-level ';' as it is seen; the standalone shell
+    // does the same instead of rejecting the rest of the line.
+    let (code, stdout, stderr) = run_with_stdin(
+        &["shell", db_dir.to_str().unwrap()],
+        "CREATE TABLE one (id BIGINT PRIMARY KEY); \
+         INSERT INTO one VALUES (1); \
+         SELECT id FROM one;\n",
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("table created"), "first statement missing: {stdout}");
+    assert!(
+        stdout.contains("1 row(s) affected"),
+        "second statement missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("(1 row)") && stdout.contains("| 1  |"),
+        "third statement missing: {stdout}"
+    );
+    assert!(!stderr.contains("error:"), "unexpected error: {stderr}");
 }

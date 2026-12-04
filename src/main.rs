@@ -11,6 +11,7 @@
 //!                                                        v1 kernel: pager, B+Tree, WAL,
 //!                                                        buffer pool, executor; -i or a
 //!                                                        bare terminal opens the shell
+//! geekdb shell <data_dir> [--config k=v] [--stats]      standalone v1 interactive shell
 //! geekdb migrate <v0_dir> <v1_dir>                      v0.1 catalog -> new v1 database
 //! geekdb checkpoint <data_dir>                          explicit v1 checkpoint
 //! ```
@@ -25,9 +26,13 @@ fn main() {
     let code = match dispatch(&args) {
         Ok(()) => 0,
         Err(err) => {
-            eprintln!("error: {}", err.message);
-            if let Some(note) = &err.note {
-                eprintln!("note: {note}");
+            // `CliError::reported` carries only an exit code: the shell has
+            // already printed every statement error where it happened.
+            if !err.message.is_empty() {
+                eprintln!("error: {}", err.message);
+                if let Some(note) = &err.note {
+                    eprintln!("note: {note}");
+                }
             }
             // Historical behaviour: usage failures point at the help text.
             if err.code == 2 {
@@ -51,6 +56,7 @@ fn dispatch(args: &[String]) -> Result<(), cli::CliError> {
     };
     match first.as_str() {
         "v1" => cli::v1::run(&args[1..]),
+        "shell" => cli::shell::run(&args[1..]),
         "migrate" => cli::tools::migrate(&args[1..]),
         "checkpoint" => cli::tools::checkpoint(&args[1..]),
         "help" => cli::legacy::run(&["--help".to_string()]),
@@ -59,8 +65,8 @@ fn dispatch(args: &[String]) -> Result<(), cli::CliError> {
         other if other.starts_with('-') => cli::legacy::run(args),
         unknown => Err(cli::CliError::usage(format!(
             "unknown subcommand: {unknown} \
-             (expected v1, migrate, checkpoint, or a v0.1 option such as --data-dir; \
-             see `geekdb --help`)"
+             (expected v1, shell, migrate, checkpoint, or a v0.1 option such as \
+             --data-dir; see `geekdb --help`)"
         ))),
     }
 }

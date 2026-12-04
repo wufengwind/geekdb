@@ -26,6 +26,7 @@ Usage:
   geekdb [OPTIONS] --file PATH [--file PATH ...]
   geekdb [OPTIONS] < script.sql
   geekdb v1 <data_dir> [V1 OPTIONS]                   v1 kernel (product engine)
+  geekdb shell <data_dir> [--config k=v] [--stats]   standalone v1 interactive shell (R17)
   geekdb migrate <v0_dir> <v1_dir>                   v0.1 catalog -> new v1 database
   geekdb checkpoint <data_dir>                       explicit v1 checkpoint
   geekdb v1 --help                                   v1 kernel options

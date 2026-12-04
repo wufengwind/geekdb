@@ -539,3 +539,93 @@ geekdb> exit=0
 | `cargo check --all-targets` | 0 | 仅 `tests/v1_storage_acceptance.rs`、`tests/v1_recovery.rs` 既有告警；本次改动文件 0 告警 |
 
 原始转录在仓库外 `/tmp/opencode/r17-fix-*`，不进 Git。
+
+## 13. 独立 `geekdb shell` 入口（R17，2026-12-04 本工作区实测）
+
+第 12 节记录的是 `geekdb v1 ... -i/--shell`。R17 另有独立入口
+`geekdb shell <data_dir> [--config k=v] [--stats]`（实现 `src/cli/shell.rs`），
+同样打开 v1 库；缺目录直接创建，普通文件路径拒绝且不覆盖，v0.1 目录报
+`LegacyFormat`，第二进程报 `DatabaseBusy`（均 exit 1）。
+
+```text
+$ printf 'CREATE TABLE notes (id BIGINT PRIMARY KEY, body TEXT NOT NULL);\nINSERT INTO notes VALUES (1, '"'"'line one; line two'"'"');\nSELECT id, body FROM notes;\n.tables\n.quit\n' | ./target/release/geekdb shell $D/newdb --stats
+config: buffer_pool_bytes=8388608 lock_timeout_ms=5000 wal_segment_bytes=16777216 wal_checkpoint_threshold_bytes=67108864
+table created
+stats: pages_read=0 rows_visited=0 rows_returned=0
+1 row(s) affected
+stats: pages_read=0 rows_visited=0 rows_returned=0
++----+--------------------+
+| id | body               |
++----+--------------------+
+| 1  | line one; line two |
++----+--------------------+
+(1 row)
+stats: pages_read=1 rows_visited=1 rows_returned=1
+notes
+exit=0
+$ ls $D/newdb          # $D/newdb 此前不存在 → 直接创建
+data.gdb  geekdb.lock  wal
+exit=0
+```
+
+管道输入没有横幅/提示符（上面是逐字 stdout）；真实终端（`script` 伪终端）会显示
+横幅和 `geekdb> ` 提示符：
+
+```text
+$ printf 'CREATE TABLE tty_probe (id BIGINT PRIMARY KEY);\n.tables\n.quit\n' | script -qec "./target/release/geekdb shell $D/ttydb" /dev/null
+CREATE TABLE tty_probe (id BIGINT PRIMARY KEY);
+.tables
+.quit
+GeekDB v1 interactive shell (R17)
+Type .help for dot commands; end SQL statements with ';', .quit to exit.
+geekdb> table created
+geekdb> tty_probe
+geekdb> exit=0
+```
+
+点命令与 `.read`（真实 release 转录）：
+
+```text
+$ cat $D/load.sql
+CREATE TABLE loaded (id BIGINT PRIMARY KEY);
+INSERT INTO loaded VALUES (7);
+SELECT COUNT(id) FROM loaded;
+$ printf '.help\n.read %s/load.sql\n.tables\n' "$D" | ./target/release/geekdb shell $D/db
+dot commands:
+  .help                show this summary
+  .tables              list table names, sorted, one per line
+  .read FILE           execute a ';' separated SQL script from FILE
+  .quit / .exit        leave the shell (EOF/Ctrl-D does the same)
+SQL statements are accumulated line by line and execute at the ';' that ends
+the statement outside single-quoted strings ('it''s' escapes a quote) and
+'--' comments; an error is reported and the shell stays usable.
+table created
+1 row(s) affected
++-----------+
+| count(id) |
++-----------+
+| 1         |
++-----------+
+(1 row)
+loaded
+exit=0
+```
+
+错误继续与退出码（同一 release，`error:` 在 stderr）：
+
+```text
+$ printf 'CREATE TABLE keep (id BIGINT PRIMARY KEY);\nSELECT * FROM nope;\nINSERT INTO keep VALUES (1);\n.quit\n' | ./target/release/geekdb shell $D/err
+# stdout: table created / 1 row(s) affected
+# stderr: error: statement: unknown table: nope
+#         note: the failed statement was fully rolled back; earlier statements in this session stay applied
+exit=1
+```
+
+- 语句在顶层 `;` 处逐条执行；字符串 `'…'`（`''` 转义）与 `--` 注释内的 `;`
+  不结束语句。多行语句在 TTY 上显示 `   ...> ` 续行提示。
+- 任一语句/点命令失败 → exit 1（继续执行后续输入）；全部成功 → exit 0；用法
+  错误（缺 `<data_dir>`、未知选项）→ exit 2。EOF / `.quit` / `.exit` 正常退出，
+  未提交事务回滚。
+- 自动化断言：`cargo test --test v1_shell`（15 例，其中 8 例覆盖本独立入口）、
+  `cargo test --bin geekdb`（8 例：本入口 5 + v1 词法 3）；v0.1 `tests/cli.rs` 21 例
+  未改动并通过。
