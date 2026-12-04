@@ -17,7 +17,8 @@
 //!   * `spec/PRODUCT_REQUIREMENTS_V1.md` R05/R06/R07/R12.
 //!
 //! ## Surface actually exercised here
-//! `Database::{open, open_with_config, session, checkpoint, config}`,
+//! `Database::{open, open_with_config, session, checkpoint, config,
+//! table_names}`,
 //! `Session::{begin, begin_read, commit, rollback, in_transaction, execute,
 //! execute_script, query, prepare}`,
 //! `PreparedStatement::{param_count, columns, bind, execute, query}`,
@@ -1851,4 +1852,116 @@ fn session_move_between_threads_proves_send() {
     });
     let count = handle.join().unwrap();
     assert_eq!(count, vec![vec![Value::BigInt(20)]]);
+}
+
+// ---------------------------------------------------------------------------
+// Database::table_names (new surface, R17 appendix draft pending coordinator
+// approval; see docs/progress.md 第 1.12 节 for the drafted api.md §1 text)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn table_names_starts_empty_on_a_missing_directory_and_tracks_ddl() {
+    // R17: a database path that does not exist yet opens directly; the catalog
+    // of such a fresh database is the documented empty Vec.
+    let parent = TempDir::new("names");
+    let dir = parent.path().join("fresh/deeper");
+    assert!(!dir.exists(), "test precondition: path must not exist");
+    let db = Database::open(&dir).unwrap_or_else(|err| panic!("open missing path: {err}"));
+    assert!(dir.is_dir(), "open must create the missing directory");
+    assert_eq!(db.table_names().unwrap(), Vec::<String>::new());
+
+    let mut first = db.session().expect("first session");
+    exec(&mut first, "CREATE TABLE zeta (id BIGINT PRIMARY KEY)");
+    exec(&mut first, "CREATE TABLE alpha (id BIGINT PRIMARY KEY, z BIGINT UNIQUE)");
+    // An index is not a table: it must not appear in table_names.
+    exec(&mut first, "CREATE INDEX alpha_z ON alpha(z)");
+    assert_eq!(
+        db.table_names().unwrap(),
+        vec!["alpha".to_string(), "zeta".to_string()],
+        "names must be sorted and cover every created table"
+    );
+
+    exec(&mut first, "DROP TABLE zeta");
+    assert_eq!(db.table_names().unwrap(), vec!["alpha".to_string()]);
+
+    // Multi-session visibility: another session on the same Database sees the
+    // catalog change immediately after it committed.
+    let mut second = db.session().expect("second session");
+    exec(&mut second, "CREATE TABLE beta (id BIGINT PRIMARY KEY)");
+    assert_eq!(
+        db.table_names().unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    drop(first);
+    drop(second);
+    drop(db);
+
+    // Reopen: table_names must match the persisted catalog, not a fresh one.
+    let reopened = Database::open(&dir).expect("reopen");
+    assert_eq!(
+        reopened.table_names().unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+
+    // Drop every table and the empty Vec comes back.
+    let mut third = reopened.session().expect("third session");
+    for name in reopened.table_names().unwrap() {
+        exec(&mut third, &format!("DROP TABLE {name}"));
+    }
+    assert_eq!(reopened.table_names().unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn table_names_is_visible_from_other_threads_and_consistent_with_sql() {
+    let dir = TempDir::new("names_sql");
+    let db = Arc::new(open(&dir));
+    let mut writer = db.session().expect("writer session");
+
+    // Scripted DDL+DML commits in one call; the catalog reflects both tables.
+    let outcomes = writer
+        .execute_script(
+            "CREATE TABLE a (id BIGINT PRIMARY KEY);
+             CREATE TABLE b (id BIGINT PRIMARY KEY);
+             INSERT INTO a VALUES (1);
+             INSERT INTO b VALUES (2);",
+        )
+        .expect("scripted DDL commits");
+    assert_eq!(outcomes.len(), 4);
+    assert_eq!(db.table_names().unwrap(), vec!["a".to_string(), "b".to_string()]);
+
+    // Consistency in both directions: every listed table is queryable and
+    // reports its rows through SQL.
+    for name in db.table_names().unwrap() {
+        assert_eq!(
+            query_all(&mut writer, &format!("SELECT COUNT(id) FROM {name}")),
+            vec![vec![Value::BigInt(1)]]
+        );
+    }
+
+    // A failing DDL statement (duplicate table name) leaves the set unchanged.
+    if writer.execute("CREATE TABLE a (id BIGINT PRIMARY KEY)").is_ok() {
+        panic!("duplicate CREATE TABLE must fail");
+    }
+    assert_eq!(db.table_names().unwrap(), vec!["a".to_string(), "b".to_string()]);
+
+    // Committed transaction: appears; rolled back transaction: disappears and
+    // SQL agrees with table_names on both outcomes.
+    exec(&mut writer, "BEGIN");
+    exec(&mut writer, "CREATE TABLE committed_t (id BIGINT PRIMARY KEY)");
+    exec(&mut writer, "COMMIT");
+    exec(&mut writer, "BEGIN");
+    exec(&mut writer, "CREATE TABLE rolled_t (id BIGINT PRIMARY KEY)");
+    exec(&mut writer, "ROLLBACK");
+    let names = db.table_names().unwrap();
+    assert!(names.contains(&"committed_t".to_string()), "committed table must be listed: {names:?}");
+    assert!(!names.contains(&"rolled_t".to_string()), "rolled-back table must not be listed: {names:?}");
+    assert!(writer.execute("SELECT id FROM rolled_t").is_err(), "SQL must also reject the rolled-back table");
+
+    // Another thread sharing the same Database (Arc semantics) sees the same
+    // catalog snapshot.
+    let remote = db.clone();
+    let remote_names = thread::spawn(move || remote.table_names().unwrap())
+        .join()
+        .expect("reader thread");
+    assert_eq!(remote_names, db.table_names().unwrap());
 }

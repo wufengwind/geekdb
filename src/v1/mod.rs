@@ -134,6 +134,24 @@ impl Database {
     pub fn config(&self) -> &Config {
         &self.shared.config
     }
+
+    /// Sorted names of every table currently in the catalog cache.
+    ///
+    /// Locks only `shared.catalog` and reuses [`CatalogCache::tables()`]; an
+    /// empty database returns an empty `Vec`. Committed DDL is visible here;
+    /// the snapshot follows exactly what SQL in this process can see (no
+    /// additional isolation guarantees beyond the catalog mutex).
+    pub fn table_names(&self) -> Result<Vec<String>> {
+        let catalog = self
+            .shared
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut names: Vec<String> =
+            catalog.tables().into_iter().map(|table| table.name.clone()).collect();
+        names.sort();
+        Ok(names)
+    }
 }
 
 fn lock_guard(pool: &SharedPool) -> Result<MutexGuard<'_, BufferPool>> {
