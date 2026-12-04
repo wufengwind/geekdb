@@ -67,12 +67,13 @@ Rust 单机嵌入式关系型数据库，由多 Agent 团队协作开发。`Carg
 ## 1. 现在能用什么（入口与快速上手）
 
 产品面是 **Rust API（`geekdb::v1::*`）**；CLI 是调试入口。同一个 `geekdb`
-二进制里有两个互不相通的引擎门面和两个 v1 工具（`src/main.rs` 分发，
-`src/cli/{legacy,v1,tools}.rs`）：
+二进制里有两个互不相通的引擎门面和三个 v1 工具（`src/main.rs` 分发，
+`src/cli/{legacy,v1,shell,tools}.rs`）：
 
 ```text
 geekdb --data-dir DIR [--execute SQL | --file PATH]   v0.1 历史引擎（行为不变）
 geekdb v1 <data_dir> [-c SQL | --file PATH] [-i] [--stats] [--explain SQL] [--config k=v]
+geekdb shell <data_dir> [--config k=v] [--stats]     独立 v1 交互式 shell（R17）
 geekdb migrate <v0_dir> <v1_dir>                      v0.1 catalog → 新建 v1 库
 geekdb checkpoint <data_dir>                          显式 v1 四阶段检查点
 ```
@@ -126,9 +127,18 @@ geekdb> .quit
 exit=0
 ```
 
+独立入口 `geekdb shell <data_dir> [--config k=v] [--stats]` 提供同样的 sqlite 风格
+会话（实现 `src/cli/shell.rs`）：点命令为 `.help`、`.tables`、`.read FILE`、
+`.quit`/`.exit`；管道输入不打印横幅/提示符，TTY 才显示；一行内多个顶层 `;` 逐条
+执行；任一语句或点命令报错后继续、进程最终 exit 1，全成功 exit 0，用法错误 exit 2；
+EOF 与 `.quit`/`.exit` 都正常退出并回滚未提交事务。普通文件路径（拒绝覆盖）、
+v0.1 目录（`LegacyFormat`）与第二进程占用（`DatabaseBusy`）均 exit 1。release
+逐字转录见 [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 13 节。
+
 真实 tty 自动进入（`script` 伪终端验证）、多行 TEXT 值与 `--` 注释内 `;` 的条目
-判定等全部断言见 `tests/v1_shell.rs`（7 例子进程 + `src/cli/v1.rs` 3 例词法单测，
-`cargo test --bin geekdb`）；`tests/cli.rs`（v0.1）21 例不受影响。
+判定等全部断言见 `tests/v1_shell.rs`（15 例子进程，其中 8 例覆盖独立 `shell` 入口；
+`src/cli/shell.rs` 5 例单测 + `src/cli/v1.rs` 3 例词法单测，`cargo test --bin geekdb`）；
+`tests/cli.rs`（v0.1）21 例不受影响。
 
 ### 1.3 v0.1 → v1 迁移（本轮实跑，往返一致）
 

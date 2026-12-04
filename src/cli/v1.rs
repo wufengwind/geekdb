@@ -36,6 +36,8 @@ Usage:
   geekdb v1 <data_dir> -i            interactive shell (also the default with
                                      no input source on a terminal)
   geekdb v1 --help
+  geekdb shell <data_dir> [--config k=v] [--stats]
+                                     standalone sqlite-style shell (R17)
 
 Arguments:
   <data_dir>        v1 database directory (data.gdb + wal/ + geekdb.lock).
@@ -228,7 +230,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
 /// grid still needs the rows buffered for column widths; the API keeps them
 /// lazy for applications). The batch caller treats an error as fatal; the
 /// shell reports it and keeps the session.
-fn run_statement(
+pub(crate) fn run_statement(
     out: &mut impl Write,
     session: &mut Session,
     label: &str,
@@ -396,7 +398,7 @@ fn interactive(
 /// `;` is whitespace or whole comments (so `SELECT 1; -- note` executes while
 /// `INSERT INTO t VALUES (1, 'a;` stays open until the literal closes and a
 /// top-level `;` follows).
-fn statement_terminator(buffer: &str) -> Option<usize> {
+pub(crate) fn statement_terminator(buffer: &str) -> Option<usize> {
     let chars: Vec<char> = buffer.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
@@ -456,7 +458,7 @@ fn is_select(sql: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_outcome(
+pub(crate) fn write_outcome(
     out: &mut impl Write,
     kind: OutcomeKind,
     columns: &[String],
@@ -498,7 +500,7 @@ fn write_outcome(
     Ok(())
 }
 
-fn statement_note(err: &DbError) -> Option<String> {
+pub(crate) fn statement_note(err: &DbError) -> Option<String> {
     match err {
         // Parse errors never touch state (spec/v1/sql.md §1).
         DbError::Syntax(_) => None,
@@ -522,7 +524,7 @@ fn statement_note(err: &DbError) -> Option<String> {
     }
 }
 
-fn script_note(err: &DbError) -> Option<String> {
+pub(crate) fn script_note(err: &DbError) -> Option<String> {
     match err {
         DbError::Syntax(msg) => Some(format!(
             "the whole script was rejected before execution (no statement ran): {msg}"

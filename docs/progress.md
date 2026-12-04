@@ -724,6 +724,53 @@ pub fn table_names(&self) -> Result<Vec<String>>;
 新增记录——`;` 之后的非注释文本会让条目继续等待下一个顶层 `;`，届时按「一条语句」
 规则报语法错误（不静默拆分为两条）。
 
+### 1.13 R17 独立 `geekdb shell` 入口（任务分支 `task/44453849fe9e`，2026-12-04）
+
+在 1.12 的 `geekdb v1 ... -i/--shell` 之外，R17 追加独立子命令
+`geekdb shell <data_dir> [--config k=v] [--stats]`。交付范围：
+
+- 新建 `src/cli/shell.rs`：只走公开 `Session::execute`/`query`/`execute_script`，
+  输出复用 `print_grid`/`write_outcome` 与既有 outcome 文案。缺目录由
+  `Database::open_with_config` 自动创建；已存在的普通文件在打开前明确拒绝
+  （不覆盖）；v0.1 目录报 `LegacyFormat`；第二进程报 `DatabaseBusy`（均 exit 1）。
+- 行式循环：顶层 `;` 逐条执行，字符串 `'…'`（`''` 转义）与 `--` 注释内的 `;`
+  不结束语句，支持多行续行；一行多个顶层 `;` 也逐条执行。TTY 显示横幅与
+  `geekdb> `/`   ...> ` 提示符，管道无横幅/提示符但语句、点命令与退出码一致。
+- 点命令：`.help`、`.tables`（`Database::table_names()`）、`.read FILE`
+  （`Session::execute_script`，逐条渲染结果）、`.quit`/`.exit`。语句/点命令失败
+  打印 `error:` + 可选 `note:` 到 stderr 后继续；任一失败 exit 1、全成功 exit 0、
+  用法错误 exit 2；EOF/`.quit`/`.exit` 正常退出并回滚未提交事务。
+- `src/cli/mod.rs` 声明 `shell` 模块并新增只带退出码的 `CliError::reported`
+  （main 对空 message 不额外打印）；`src/main.rs` 追加 `shell` 分发并同步未知
+  子命令提示；`src/cli/legacy.rs` 的 `USAGE` 与 `src/cli/v1.rs` 的 `V1_USAGE`
+  仅追加 `geekdb shell <data_dir> ...` 一行。v0.1 前端行为与 `tests/cli.rs`
+  断言零改动。未新增依赖。
+- 测试：`tests/v1_shell.rs` 原 7 例保留，新增 8 例子进程用例（自动创建+跨进程
+  重启持久、多行与字符串/注释内分号、单行多语句、点命令与 `.read`、错误继续与
+  三种退出码、EOF 回滚重开、普通文件/v0.1 目录/第二进程拒绝、帮助文本）；
+  `src/cli/shell.rs` 新增 5 例单测（点命令切分、词法分号、尾随注释、单行多语句、reported）。
+
+真实验证命令与结果（2026-12-04，Linux x86_64，rustc/cargo 1.100.1，本工作区）：
+
+| 命令 | 退出码 | 结果 |
+| --- | --- | --- |
+| `cargo build --release` | 0 | Finished，`target/release/geekdb` 可执行 |
+| `cargo test --test v1_shell` | 0 | 15 passed，0 failed（原 7 + 新增 8） |
+| `cargo test --bin geekdb` | 0 | 8 passed（`cli::shell` 5 + `cli::v1` 3），0 failed |
+| `cargo test --test cli`（v0.1 回归） | 0 | 21 passed，0 failed，断言未改 |
+| `cargo check --all-targets` | 0 | 仅 `v1_storage_acceptance`/`v1_recovery` 既有告警；改动文件无告警 |
+| release `geekdb shell` 管道成功/错误/拒绝转录 | 0 / 1 | 见 [docs/v1/quickstart.md](v1/quickstart.md) 第 13 节：缺目录直建、`--stats`、`.read`、一行多语句、错误 exit 1、普通文件/legacy/用法错误 exit 1/1/2 |
+| release 伪终端（`script -qec ... /dev/null`） | 0 | 横幅与 `geekdb> ` 提示符出现，`.tables` 正常；转录同第 13 节 |
+
+剩余限制（如实）：
+
+1. `.read FILE` 走 `execute_script` 的批式契约：整份语法错误时零执行；执行期首错
+   停止，之前语句保持生效（与 `--file` 一致），失败前已成功语句的结果不回显。
+2. 仓库内自动化通过管道驱动；TTY 横幅/提示符分支用 `script` 伪终端实测记录，
+   CI 不依赖 pty。
+3. 独立 shell 仍是单进程调试入口：单进程独占 flock、无网络/跨进程多写者；完整
+   产品验收状态仍以 `spec/v1/acceptance-map.md` 为准，本记录不是 R01–R16 验收。
+
 ---
 
 ## 第二部分：v0.1 历史进度记录（原样保留）
