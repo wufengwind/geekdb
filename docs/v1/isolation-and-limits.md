@@ -244,6 +244,11 @@ amount BIGINT NOT NULL CHECK (amount > 0))`）：
 | 非 durability 分级 | 每次提交都 `sync_all`（`session.rs:521-525` → `WalV1::append_commit`）；没有 `synchronous = OFF` 之类的开关 |
 | 事务 ID / LSN 上限 | `next_txn_id` 溢出报 `resource limit: transaction id overflow`（`src/v1/session.rs:465-476`） |
 | 未做真实掉电验证 | R04 只覆盖**进程中断**边界（`kill -9` / failpoint abort），见 [backup-recovery.md](backup-recovery.md) §5 |
+| 交互式 shell 是**单会话**（R17） | `geekdb shell DIR` 与 `geekdb v1 DIR -i` 每进程只建一个 `Database` + 一个 `Session`（`src/cli/shell.rs::run`、`src/cli/v1.rs::run`），没有切库/多连接点命令；同目录第二进程 `database busy` exit 1（2026-12-04 实测）。第 3 节的多会话/多线程口径**只能通过库 API 得到** |
+| shell 无行编辑 / 历史 / 补全（R17） | 输入是 `BufRead::read_line`；实测 `printf 'SELECT\x1b[C 1;\n.quit\n' \| geekdb shell DIR` 报 `syntax error: illegal character: '\u{1b}'`（exit 1）。触发：按方向键/Tab/Ctrl-R；预期：要么当作普通字符（当前行为），不应假装能编辑行 |
+| shell 无参数绑定（R17） | 第 6 节两行 CLI 限制在两个 shell 入口同样成立（实测 `?` → `parameter count mismatch`；入口 B exit 1、入口 A exit 0） |
+| shell 的 `.tables` 不参与闩/快照（R17） | 实测：`BEGIN;` + `CREATE TABLE pending_t(…)` 后 `.tables` 立即列出 `pending_t`，`ROLLBACK;` 后消失；因此它**不是**已提交表集合的一致性读取（库侧同口径见 [api-examples.md](api-examples.md) §15） |
+| shell 的 TTY 行为只人工核对（R17） | 横幅/提示符/续行提示仅在 `script -qec … /dev/null` 伪终端下验证（exit 0）；真机终端的各 `TERM`、resize、Ctrl-C/SIGINT **未验证**，`tests/v1_shell.rs` 15 例全部走管道 |
 
 ## 9. 验证记录（2026-12-03，本工作区实测）
 
@@ -265,5 +270,7 @@ amount BIGINT NOT NULL CHECK (amount > 0))`）：
 
 原始转录与探针都在仓库外 `/tmp/opencode/iso5/`（`probe-lock-rl-busy.log`、`probe-big.log`、
 `cli-xproc.log`、`cli-race.log`、`cli-boundaries.log`、`probe/`），不进 Git。
+**2026-12-04 追加**：上表五行 R17 shell 限制在 HEAD `10f4ff9` 实跑（命令与退出码见
+[quickstart.md](quickstart.md) 第 15.7 节），未改动第 1–7 节的 2026-12-03 实测值。
 R01–R16 的最终验收状态以 [spec-matrix.md](spec-matrix.md) 与
 `spec/v1/acceptance-map.md` 为准；本文只证明所列命令在当前 HEAD 可复现。

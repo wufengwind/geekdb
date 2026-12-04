@@ -436,3 +436,24 @@ git diff --check
 结果：R01–R16 共 16 个编号在本文件总表（第 0 节）与分节（第 1–16 节）一一对应，
 无遗漏、无改号、无标记不适用；产品要求情景与 acceptance-map 阈值逐字保留；
 `git diff --check` 无输出（exit 0）。本文件未改动 `spec/`、`src/`、`tests/` 任何文件。
+## 20. R17 登记（轮内新增需求，**不在冻结名单内**，2026-12-04）
+
+本文件标题与第 0 节总表仍是 **R01–R16**：R17「不存在的文件可以直接创建，可以弹出类似
+sqlite 的交互式 shell」是本轮派单追加的需求，`spec/PRODUCT_REQUIREMENTS_V1.md` 与
+`spec/v1/acceptance-map.md` **没有 R17 行**（文档任务未改动冻结件，入册权在协调者）。
+本节只做入口/证据/缺口登记，不参与第 0 节的「16 项」计数，也不参与第 19 节的编号集合
+对照（若重跑第 19 节的 `grep -oE 'R[0-9]{2}'`，`R17` 会因本节额外出现，16 项映射的
+结论不变）。**状态列同样只能是「未验证」**。
+
+| 项 | 登记内容 |
+|---|---|
+| 需求原文（派单追加） | 不存在的文件可以直接创建；可以弹出类似 sqlite 的交互式 shell |
+| 实现入口 | `geekdb v1 <data_dir> [-i\|--shell]`（`src/cli/v1.rs::interactive`；stdin 是 TTY 且无输入源时自动进入）与 `geekdb shell <data_dir> [--config k=v] [--stats]`（`src/cli/shell.rs::run`） |
+| 「不存在的文件可直建」的实现 | `Database::open_with_config` 建目录树（含多级父目录）并生成 `data.gdb` + `wal/` + `geekdb.lock`；CLI 不自己 `mkdir` |
+| 明确拒绝（均实测 exit 1） | 已存在的普通文件（`geekdb shell` 拒覆盖且不改内容；`geekdb v1 -i` 只报 `I/O error: File exists`）、v0.1 目录（`legacy v0.1 format`）、第二进程持锁（`database busy`） |
+| 现有测试入口（**实现岗自测**） | `tests/v1_shell.rs` 15 例（子进程端到端，含缺失目录/点命令/分号词法/退出码/EOF 回滚）、`src/cli/shell.rs` 5 例 + `src/cli/v1.rs` 3 例词法单测（`cargo test --bin geekdb` 8 passed）、`tests/v1_public_api.rs` 含 2 例 `table_names` |
+| 独立 QA 入口 | **不存在**——`spec/v1/acceptance-map.md` 无 R17 行，`tests/` 内无「预期从冻结规格独立推导」的 R17 套件 |
+| 本轮复跑 | 2026-12-04，HEAD `10f4ff9`，release 二进制 1,986,048 字节；逐条命令与退出码见 [quickstart.md](quickstart.md) 第 15.7 节，库侧 API 探针见 [api-examples.md](api-examples.md) 第 15 节，README 摘要见第 1.2 / 6.5 节（转写在仓库外 `/tmp/opencode/r17-docs-8d0bae643977/verify.log`，不进 Git） |
+| 已知未验证项 | 真机终端外观（各 `TERM`、resize、Ctrl-C/SIGINT）只有 `script` 伪终端人工核对；CI 与 `tests/v1_shell.rs` 全部走管道 |
+| 待控制器/协调者裁决 | (a) `spec/v1/api.md` §1/§3 的 R17 附录**未落稿**（派单口径「仅按已确认结果落文字」，而核对无批准记录，见 [progress.md](../progress.md) 第 1.15.1 节）——是否批准草案并并入正文；(b) 两个 shell 循环是否去重（`geekdb shell` 作唯一实现、`geekdb v1 -i` 委派），该改动会改变已文档化的退出码/提示符差异；(c) R17 是否入册 `PRODUCT_REQUIREMENTS_V1.md` / `acceptance-map.md` 并补独立 QA 入口 |
+| 验收状态 | **未验证**（与本文其余条目同口径；文档任务不改 `src/`、`tests/`，不标记验收） |
