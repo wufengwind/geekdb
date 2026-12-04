@@ -413,3 +413,66 @@ $ cargo run --release --example order_inventory   # exit 0，实测墙钟 2.88s
 原始转录与探针程序都在仓库外 `/tmp/opencode/docverify-e6b2cdf97e08/`，不进 Git。
 R01–R16 的最终验收状态以 [spec-matrix.md](spec-matrix.md) 与
 `spec/v1/acceptance-map.md` 为准；本文只证明所列命令在当前 HEAD 可复现。
+
+## 12. 交互式 shell 与 `Database::table_names`（R17，2026-12-04 本工作区实测）
+
+R17 新增需求：不存在的目录可直接打开（自动创建），且终端里不给输入源时弹出
+sqlite 风格的交互式 shell。实现位置 `src/cli/v1.rs`（`-i/--shell`；tty 无输入源
+自动进入），公开 API 侧新增 `geekdb::v1::Database::table_names()`（附录草案待
+协调者确认，见 progress.md 第 1.12 节；`spec/v1/api.md` 本文任务未改动）。
+
+以下输出为 release 二进制（`cargo build --release`，exit 0）在
+`/tmp/opencode/r17-doc-1108024` 的逐字转录；为可脚本化经管道喂入（`--shell`），
+行为与 tty 自动进入同一代码路径（tty 分支用 `script` 伪终端单独实测，见下）。
+
+```text
+$ printf 'CREATE TABLE orders (id BIGINT PRIMARY KEY, customer TEXT NOT NULL);\n\
+CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT UNIQUE);\n.tables\n\
+SELECT id FROM customers;\nINSERT INTO customers VALUES (1, '"'"'ann;'"'"');\n\
+.tables\n.checkpoint\n.quit\n' | ./target/release/geekdb v1 $D/shop --shell
+geekdb> table created
+geekdb> table created
+geekdb> customers
+orders
+geekdb> +----+
+| id |
++----+
+(0 rows)
+geekdb> 1 row(s) affected
+geekdb> customers
+orders
+geekdb> checkpoint complete
+geekdb> exit=0
+$ ls $D/shop          # $D/shop 此前不存在 → 直接创建
+data.gdb  geekdb.lock  wal
+exit=0
+```
+
+要点（均已按上例与 `tests/v1_shell.rs` 实测）：
+
+- 入口：`geekdb v1 <不存在的目录> -i`；`-c/--file` 输入会先执行再进入 shell；
+  `--explain` 与 `-i` 互斥（exit 2）。
+- 语句逐行累积，条目以 `;` 结尾时执行一次（一次一条语句；`TEXT` 值内的 `;`
+  不影响判定，见上例 `'ann;'` 一次插入成功）；续行提示 `   ...> `。
+- 语句错误打印到 stderr（`error: statement: …` + `note:`），shell 继续可用，
+  会话保持；`.quit`/`.exit`/EOF 退出码 0。
+- 点命令：`.help`、`.tables`（`Database::table_names()`，字典序、一行一个，
+  空库无输出，索引不出现）、`.stats [on|off]`、`.checkpoint`。
+- 历史行为不变：管道 stdin 且不带 `-i` 仍按批式脚本执行（首错即停、语法错整批
+  拒绝、无提示符）；`tests/cli.rs`（v0.1 默认引擎）不受影响，21 例通过。
+
+tty 自动进入分支的伪终端实测（`script -qec … /dev/null`，exit 0，目录
+`$D/auto` 自动创建）：
+
+```text
+CREATE TABLE tty_probe (id BIGINT PRIMARY KEY);
+.tables
+.quit
+geekdb> table created
+geekdb> tty_probe
+geekdb>
+```
+
+`Database::table_names` 的库侧行为（空库空 `Vec`、建表后有序、DROP 后消失、
+多会话/多线程可见、与 SQL 可见性一致、跨重开持久）由
+`cargo test --test v1_public_api`（2026-12-04 实测 35 passed）覆盖。

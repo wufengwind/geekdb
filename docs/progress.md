@@ -617,6 +617,66 @@ R01–R16 在 `spec/PRODUCT_REQUIREMENTS_V1.md` 与 `spec/v1/acceptance-map.md` 
 5. 本轮**未运行 M4 完整矩阵**；release 重负载命令沿用同代码已提交记录（1.11.4）。
 6. **R01–R16 未验收**：本轮是文档验收与命令复现，不是产品验收标记。
 
+### 1.12 R17 任务记录：交互式 shell 与 `Database::table_names`（任务分支 `task/57282eb697bd`，2026-12-04）
+
+新增需求 R17：不存在的文件（v1 数据目录）可直接创建，并可弹出类似 sqlite 的交互式
+shell。交付范围：
+
+- `src/cli/v1.rs`：`geekdb v1 <dir> -i/--shell` 交互式 shell；终端里无输入源时自动
+  进入（原先是用法错误 exit 2，属 R17 明确替换的行为，无既有测试断言该分支）；
+  语句逐行累积、`;` 结尾执行，错误报告后会话继续；点命令 `.help` / `.tables` /
+  `.stats [on|off]` / `.checkpoint` / `.quit`/`.exit`。管道 stdin 不带 `-i` 的批式
+  行为与退出码不变（`tests/v1_shell.rs` 有回归用例）。v0.1 默认引擎与
+  `tests/cli.rs` 未触碰。
+- `src/v1/mod.rs`：`Database::table_names(&self) -> Result<Vec<String>>`，只锁
+  `shared.catalog`、复用 `CatalogCache::tables()` 返回排序表名；空库空 `Vec`；
+  不改任何现有签名/错误变体/存储格式。
+- 测试：`tests/v1_public_api.rs` +2 例（空库/缺失路径直建、建表排序、索引不计、
+  DROP、多会话、跨线程 Arc、脚本 DDL+DML 一致性、失败 DDL 不变、事务
+  COMMIT/ROLLBACK 与 SQL 可见性一致、重开持久）；新建 `tests/v1_shell.rs` 6 例
+  （子进程真实二进制，管道 `--shell`；含批式契约回归与 `--explain` 冲突 exit 2）。
+- 文档：README 第 1 节、docs/v1/quickstart.md 第 12 节（含逐字转录与
+  `script` 伪终端 tty 自动进入实测）。
+
+#### 1.12.1 api.md §1 附录草案（提交协调者确认，未私改冻结契约）
+
+以下为拟追加到 `spec/v1/api.md` §1 `impl Database` 块的文本；**本任务未修改
+`spec/v1/api.md`**，若未获批则 `table_names` 与 `.tables` 一并回退并上报：
+
+```rust
+pub fn table_names(&self) -> Result<Vec<String>>;
+```
+
+> `table_names` 返回当前 catalog 缓存中的表名，按字典序排列；空数据库返回空
+> `Vec`。仅获取 `shared.catalog` 锁，与 SQL 绑定读取同一 `CatalogCache`
+> （`tables()`），不新增错误变体、不改存储格式；已提交 DDL 提交后即可见，显式
+> 事务内的未提交 DDL 遵循现有共享缓存/回滚语义（ROLLBACK 后回到已提交快照）。
+> 当前实现恒返回 `Ok`（无 I/O 路径），`Result` 签名保留给错误分类演进。
+> CLI `geekdb v1` 的 `.tables` 点命令（R17 交互式 shell）依赖本方法。
+
+#### 1.12.2 真实验证命令与结果（2026-12-04，Linux x86_64，rustc/cargo 1.100.1，本工作区）
+
+| 命令 | 退出码 | 结果 |
+| --- | --- | --- |
+| `cargo build` / `cargo build --release` | 0 / 0 | Finished，无新告警 |
+| `cargo test --test v1_public_api` | 0 | 35 passed（原 33 + table_names 2 例），0 failed |
+| `cargo test --test v1_shell` | 0 | 6 passed，0 failed |
+| `cargo test --test cli`（v0.1 回归） | 0 | 21 passed，0 failed |
+| `cargo test --test v1_catalog --test v1_transactions` | 0 | 17 + 10 passed，0 failed |
+| `cargo check --all-targets` | 0 | 仅 `v1_storage_acceptance` 既有告警，新改文件 0 告警 |
+| release 二进制 `--shell` 管道转录 | 0 | 见 quickstart.md 第 12 节（缺目录直建、`.tables` 排序、`'ann;'` 引号分号、`.checkpoint`） |
+| release 二进制 tty 自动进入（`script -qec … /dev/null`） | 0 | 提示符出现、目录自动创建、`.tables` 正常（第 12 节转录） |
+
+#### 1.12.3 剩余限制（如实）
+
+1. tty 自动进入分支的仓库内自动化只有伪终端手工记录，`tests/v1_shell.rs` 走
+   `-i` 强制路径（CI 无 tty）。
+2. shell 每个条目执行一条语句；一行内多条 `;` 分隔语句报错（sqlite 支持多条），
+   需多条时用 `--file`。
+3. `.tables`/`table_names` 的附录文本尚待协调者批准（1.12.1）；批准前
+   `spec/v1/api.md` 保持原样，公开表面与该契约存在一处已声明的未批增量。
+4. 本任务只跑派单相关目标；完整矩阵仍归 M4。
+
 ---
 
 ## 第二部分：v0.1 历史进度记录（原样保留）

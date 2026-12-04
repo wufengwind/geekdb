@@ -72,7 +72,7 @@ Rust 单机嵌入式关系型数据库，由多 Agent 团队协作开发。`Carg
 
 ```text
 geekdb --data-dir DIR [--execute SQL | --file PATH]   v0.1 历史引擎（行为不变）
-geekdb v1 <data_dir> [-c SQL | --file PATH] [--stats] [--explain SQL] [--config k=v]
+geekdb v1 <data_dir> [-c SQL | --file PATH] [-i] [--stats] [--explain SQL] [--config k=v]
 geekdb migrate <v0_dir> <v1_dir>                      v0.1 catalog → 新建 v1 库
 geekdb checkpoint <data_dir>                          显式 v1 四阶段检查点
 ```
@@ -97,6 +97,36 @@ $BIN checkpoint /tmp/db        # 输出 data.gdb / wal 字节数与段数
 
 目录布局：`data.gdb` + `geekdb.lock` + `wal/wal-000001.log`（第 4 节）。
 退出码：`0` 成功、`1` SQL/IO/打开恢复失败、`2` 用法错误。
+
+R17（本轮新增）：`<data_dir>` 不存在时直接创建并可进入 sqlite 风格的交互式
+shell——终端里无输入源自动进入，或用 `-i/--shell` 显式进入；语句以 `;` 结束执行，
+语句报错不退出会话。点命令：`.help`、`.tables`（走新增公开 API
+`Database::table_names()`，字典序）、`.stats [on|off]`、`.checkpoint`、
+`.quit`/`.exit`（EOF 同，均 exit 0）。2026-12-04 release 二进制经管道实测
+（转录另见 [docs/v1/quickstart.md](docs/v1/quickstart.md) 第 12 节）：
+
+```text
+$ ./target/release/geekdb v1 ./newdir --shell    # ./newdir 不存在 → 直接创建
+geekdb> CREATE TABLE orders (id BIGINT PRIMARY KEY, customer TEXT NOT NULL);
+table created
+geekdb> CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT UNIQUE);
+table created
+geekdb> .tables
+customers
+orders
+geekdb> SELECT id FROM customers;
++----+
+| id |
++----+
+(0 rows)
+geekdb> .checkpoint
+checkpoint complete
+geekdb> .quit
+exit=0
+```
+
+真实 tty 自动进入（`script` 伪终端验证）与全部断言见
+`tests/v1_shell.rs`（6 例）；`tests/cli.rs`（v0.1）21 例不受影响。
 
 ### 1.3 v0.1 → v1 迁移（本轮实跑，往返一致）
 

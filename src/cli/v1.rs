@@ -7,11 +7,18 @@
 //! `-c` single statements, `--file` scripts and stdin, executed in command line
 //! order inside one session; `--stats` adds the per-statement execution
 //! statistics and `--explain` prints a plan without running the query.
+//!
+//! R17: a missing `<data_dir>` is created directly, and with no input source
+//! on an interactive terminal the front end opens a sqlite-style shell
+//! (`-i`/`--shell` forces it on a pipe). The shell runs one statement per
+//! entry (lines accumulate until the entry ends with `;`), stays alive across
+//! statement errors and understands the dot commands `.help`, `.tables`,
+//! `.stats`, `.checkpoint`, `.quit`/`.exit`.
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use geekdb::v1::{Config, Database, ExecStats, OutcomeKind};
+use geekdb::v1::{Config, Database, ExecStats, OutcomeKind, Session};
 use geekdb::{DbError, Value};
 
 use super::{
@@ -25,16 +32,22 @@ Usage:
   geekdb v1 <data_dir> --file PATH [--file PATH ...]
   geekdb v1 <data_dir> < script.sql
   geekdb v1 <data_dir> --explain \"SELECT ...\"
+  geekdb v1 <data_dir> -i            interactive shell (also the default with
+                                     no input source on a terminal)
   geekdb v1 --help
 
 Arguments:
   <data_dir>        v1 database directory (data.gdb + wal/ + geekdb.lock).
-                    Created when missing; a v0.1 directory is refused with
+                    Created when missing — a path that does not exist can be
+                    opened directly (R17); a v0.1 directory is refused with
                     'legacy v0.1 format' (use `geekdb migrate`).
 
 Options:
   -c, --command SQL Execute exactly one statement (optional trailing ';').
   -f, --file PATH   Execute a ';' separated SQL script from a file.
+  -i, --shell       Open the interactive shell after running any -c/--file
+                    inputs; works on a terminal and on a pipe. With no input
+                    source at all on a terminal the shell starts automatically.
   --config k=v      Override a Config field for this run. Keys:
                       buffer_pool_bytes (bytes, >= 1 MiB, multiple of 4096)
                       lock_timeout (milliseconds)
@@ -44,14 +57,27 @@ Options:
   --stats           Print 'config: ...' once, then 'stats: pages_read=..
                     rows_visited=.. rows_returned=..' after every statement.
   --explain SQL     Print the plan of SQL (EXPLAIN) and exit without
-                    executing it. Mutually exclusive with -c/--file/stdin.
+                    executing it. Mutually exclusive with -c/--file/-i/stdin.
   -h, --help        Print this help and exit 0.
 
-If no input source is given and stdin is not a terminal, the whole of stdin is
-read and executed as a script (empty stdin is a no-op). A script is parsed as a
-batch: a syntax error rejects the whole script before anything runs, and an
-execution error stops at the failing statement while earlier auto-committed
+If no input source is given and stdin is a terminal, the sqlite-style
+interactive shell starts (R17). If stdin is not a terminal, the whole of stdin
+is read and executed as a script (empty stdin is a no-op). A script is parsed
+as a batch: a syntax error rejects the whole script before anything runs, and
+an execution error stops at the failing statement while earlier auto-committed
 statements stay applied.
+
+Interactive shell (R17):
+  Prompt 'geekdb> '; a statement spanning several lines uses the continuation
+  prompt '   ...> '. Entries execute when they end with ';'; errors are
+  reported and the shell stays usable. Dot commands (first token of a fresh
+  entry):
+    .help                command summary
+    .tables              print table names, sorted, one per line (uses
+                         Database::table_names)
+    .stats [on|off]      show or change per-statement execution statistics
+    .checkpoint          explicit checkpoint, prints 'checkpoint complete'
+    .quit / .exit        leave the shell (exit code 0; EOF/Ctrl-D the same)
 
 SQL surface (spec/v1/sql.md §1): BIGINT/BOOLEAN/TEXT/NULL, single-column
 PRIMARY KEY, NOT NULL, UNIQUE, CHECK, REFERENCES (RESTRICT), CREATE/DROP TABLE,
@@ -72,10 +98,11 @@ Output:
   CHECKPOINT       'checkpoint complete'.
   EXPLAIN          the operator tree, one operator per line.
 Errors go to stderr prefixed with 'error:'; a 'note:' line explains what
-happened to the state.
+happened to the state. Inside the shell, statement errors are reported the
+same way and the shell continues.
 
 Exit codes:
-  0  success
+  0  success (shell session exits 0 even after reported statement errors)
   1  SQL error, I/O error, open/recovery failure (corrupt page or WAL,
      legacy v0.1 directory, database busy from a second process, invalid
      --config values)
@@ -93,6 +120,7 @@ struct Options {
     inputs: Vec<(String, Input)>,
     stats: bool,
     explain: Option<String>,
+    shell: bool,
 }
 
 pub fn run(args: &[String]) -> Result<(), CliError> {
@@ -109,16 +137,16 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         }
     };
 
-    // No explicit source: read stdin as a script, exactly like the v0.1 front
-    // end. An interactive terminal with no input is a usage error.
-    if opts.inputs.is_empty() && opts.explain.is_none() {
+    // R17: with no explicit input source, an interactive terminal opens the
+    // sqlite-style shell; a non-terminal stdin keeps the historical batch
+    // behaviour and is read and executed as a script.
+    if opts.inputs.is_empty() && opts.explain.is_none() && !opts.shell {
         if io::stdin().is_terminal() {
-            return Err(CliError::usage(
-                "no SQL input: use -c SQL, --file PATH, --explain SQL, or pipe a script to stdin",
-            ));
+            opts.shell = true;
+        } else {
+            opts.inputs
+                .push(("stdin".to_string(), Input::Script(read_stdin()?)));
         }
-        opts.inputs
-            .push(("stdin".to_string(), Input::Script(read_stdin()?)));
     }
 
     let db = Database::open_with_config(&opts.data_dir, opts.config.clone()).map_err(|e| {
@@ -159,49 +187,7 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
     for (label, input) in &opts.inputs {
         match input {
             Input::Statement(sql) => {
-                // A SELECT goes through the streaming cursor so the CLI
-                // exercises `Rows` (the grid still needs the rows buffered for
-                // column widths; the API keeps them lazy for applications).
-                if is_select(sql) {
-                    let mut rows = session.query(sql).map_err(|e| {
-                        CliError::sql(label.clone(), &e, statement_note(&e))
-                    })?;
-                    let names: Vec<String> =
-                        rows.columns().iter().map(|c| c.label.clone()).collect();
-                    let mut buffer: Vec<Vec<Value>> = Vec::new();
-                    for row in &mut rows {
-                        buffer.push(row.map_err(|e| {
-                            CliError::sql(label.clone(), &e, statement_note(&e))
-                        })?);
-                    }
-                    let stats = rows.stats();
-                    write_outcome(
-                        &mut out,
-                        OutcomeKind::Select,
-                        &names,
-                        &buffer,
-                        0,
-                        opts.stats,
-                        &stats,
-                        None,
-                    )?;
-                } else {
-                    let outcome = session.execute(sql).map_err(|e| {
-                        CliError::sql(label.clone(), &e, statement_note(&e))
-                    })?;
-                    let names: Vec<String> =
-                        outcome.columns.iter().map(|c| c.label.clone()).collect();
-                    write_outcome(
-                        &mut out,
-                        outcome.kind,
-                        &names,
-                        &outcome.rows,
-                        outcome.affected,
-                        opts.stats,
-                        &outcome.stats,
-                        outcome.explain.as_deref(),
-                    )?;
-                }
+                run_statement(&mut out, &mut session, label, sql, opts.stats)?;
             }
             Input::Script(text) => {
                 let outcomes = session
@@ -225,8 +211,171 @@ pub fn run(args: &[String]) -> Result<(), CliError> {
         }
     }
 
+    // R17: the sqlite-style shell. Explicit `-i`/`--shell`, or the automatic
+    // terminal start decided above.
+    if opts.shell {
+        interactive(&db, &mut session, &mut out, opts.stats)?;
+    }
+
     out.flush()
         .map_err(|e| CliError::io(format!("cannot flush stdout: {e}")))
+}
+
+/// Execute exactly one statement against the session and render its result.
+/// SELECT goes through the streaming cursor so the CLI exercises `Rows` (the
+/// grid still needs the rows buffered for column widths; the API keeps them
+/// lazy for applications). The batch caller treats an error as fatal; the
+/// shell reports it and keeps the session.
+fn run_statement(
+    out: &mut impl Write,
+    session: &mut Session,
+    label: &str,
+    sql: &str,
+    stats: bool,
+) -> Result<(), CliError> {
+    if is_select(sql) {
+        let mut rows = session.query(sql).map_err(|e| {
+            CliError::sql(label.to_string(), &e, statement_note(&e))
+        })?;
+        let names: Vec<String> = rows.columns().iter().map(|c| c.label.clone()).collect();
+        let mut buffer: Vec<Vec<Value>> = Vec::new();
+        for row in &mut rows {
+            buffer.push(row.map_err(|e| {
+                CliError::sql(label.to_string(), &e, statement_note(&e))
+            })?);
+        }
+        let exec_stats = rows.stats();
+        write_outcome(
+            out,
+            OutcomeKind::Select,
+            &names,
+            &buffer,
+            0,
+            stats,
+            &exec_stats,
+            None,
+        )
+    } else {
+        let outcome = session
+            .execute(sql)
+            .map_err(|e| CliError::sql(label.to_string(), &e, statement_note(&e)))?;
+        let names: Vec<String> = outcome.columns.iter().map(|c| c.label.clone()).collect();
+        write_outcome(
+            out,
+            outcome.kind,
+            &names,
+            &outcome.rows,
+            outcome.affected,
+            stats,
+            &outcome.stats,
+            outcome.explain.as_deref(),
+        )
+    }
+}
+
+const SHELL_HELP: &str = "\
+dot commands:
+  .help                show this summary
+  .tables              list table names, sorted, one per line
+  .stats [on|off]      show or change per-statement execution statistics
+  .checkpoint          run an explicit checkpoint ('checkpoint complete')
+  .quit / .exit        leave the shell (exit code 0, same as EOF)
+SQL statements are accumulated line by line and execute when the entry ends
+with ';'; an error is reported and the shell stays usable. One statement per
+entry (a line with several ';'-separated statements is rejected, use --file).
+";
+
+/// The sqlite-style interactive shell (R17). Uses the same public API surface
+/// as the batch paths: `Session::execute`/`query` for SQL, `Database::
+/// table_names` for `.tables`, `Database::checkpoint` for `.checkpoint`.
+/// Statement errors are reported to stderr and never end the session; EOF or
+/// `.quit`/`.exit` returns cleanly with exit code 0.
+fn interactive(
+    db: &Database,
+    session: &mut Session,
+    out: &mut impl Write,
+    stats: bool,
+) -> Result<(), CliError> {
+    let io_fail = |e: io::Error| CliError::io(format!("shell I/O failure: {e}"));
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut stats_on = stats;
+    let mut buffer = String::new();
+    loop {
+        let prompt = if buffer.trim().is_empty() {
+            "geekdb> "
+        } else {
+            "   ...> "
+        };
+        write!(out, "{prompt}").map_err(io_fail)?;
+        out.flush().map_err(io_fail)?;
+        let mut line = String::new();
+        if input.read_line(&mut line).map_err(io_fail)? == 0 {
+            break; // EOF / Ctrl-D
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if buffer.trim().is_empty() && trimmed.starts_with('.') {
+            let mut tokens = trimmed.split_whitespace();
+            let command = tokens.next().unwrap_or("");
+            let argument = tokens.next();
+            match command {
+                ".quit" | ".exit" => break,
+                ".help" => write!(out, "{SHELL_HELP}").map_err(io_fail)?,
+                ".tables" => {
+                    let names = db
+                        .table_names()
+                        .map_err(|e| CliError::io(format!(".tables: {e}")))?;
+                    for name in names {
+                        writeln!(out, "{name}").map_err(io_fail)?;
+                    }
+                }
+                ".stats" => match argument {
+                    Some("on") => stats_on = true,
+                    Some("off") => stats_on = false,
+                    Some(other) => {
+                        eprintln!("error: .stats expects 'on' or 'off', got `{other}` (try .help)")
+                    }
+                    None => writeln!(out, "stats: {}", if stats_on { "on" } else { "off" })
+                        .map_err(io_fail)?,
+                },
+                ".checkpoint" => match db.checkpoint() {
+                    Ok(()) => writeln!(out, "checkpoint complete").map_err(io_fail)?,
+                    Err(e) => {
+                        eprintln!("error: .checkpoint: {e}");
+                        if matches!(e, DbError::DatabaseFaulted) {
+                            eprintln!(
+                                "note: the database is faulted after a write failure; \
+                                 reopen the directory to recover from the WAL"
+                            );
+                        }
+                    }
+                },
+                other => eprintln!("error: unknown dot command: {other} (try .help)"),
+            }
+            continue;
+        }
+        buffer.push_str(trimmed);
+        buffer.push('\n');
+        if !buffer.trim_end().ends_with(';') {
+            continue;
+        }
+        let entry = buffer.trim().to_string();
+        buffer.clear();
+        let sql = entry[..entry.len() - 1].trim().to_string();
+        if sql.is_empty() {
+            continue;
+        }
+        if let Err(err) = run_statement(out, session, "statement", &sql, stats_on) {
+            eprintln!("error: {}", err.message);
+            if let Some(note) = &err.note {
+                eprintln!("note: {note}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Route a single statement to the streaming cursor when it starts with the
@@ -340,6 +489,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, CliError> {
     let mut inputs: Vec<(String, Input)> = Vec::new();
     let mut stats = false;
     let mut explain: Option<String> = None;
+    let mut shell = false;
     let mut index = 0;
 
     // Read scripts eagerly, in command line order, so an unreadable path is
@@ -376,6 +526,12 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, CliError> {
                     return Err(CliError::usage("--stats takes no value"));
                 }
                 stats = true;
+            }
+            "-i" | "--shell" | "--interactive" => {
+                if inline_value.is_some() {
+                    return Err(CliError::usage(format!("{flag} takes no value")));
+                }
+                shell = true;
             }
             "--explain" => {
                 let value = take_value(inline_value, args, &mut index, "--explain")?;
@@ -415,9 +571,9 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, CliError> {
             "geekdb v1 requires a <data_dir> argument (see `geekdb v1 --help`)",
         ));
     };
-    if explain.is_some() && !inputs.is_empty() {
+    if explain.is_some() && (!inputs.is_empty() || shell) {
         return Err(CliError::usage(
-            "--explain cannot be combined with -c/--file; it prints the plan and exits",
+            "--explain cannot be combined with -c/--file/--shell; it prints the plan and exits",
         ));
     }
     Ok(Some(Options {
@@ -426,5 +582,6 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, CliError> {
         inputs,
         stats,
         explain,
+        shell,
     }))
 }
